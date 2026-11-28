@@ -1,0 +1,121 @@
+{
+  "status": "PASS",
+  "verified_rows": 2500,
+  "target_rows": 2500,
+  "min_pass_rows": 2375,
+  "shortfall": 0,
+  "candidates_mined": 6175,
+  "unique_clean_scenes_used": 184,
+  "unique_clean_rooms_used": 172,
+  "exported_ownhead_boxes": 1316,
+  "exclusion_proof": {
+    "manifest_sha256": "a86f177cc34fa9eea0eab2de80a4b80dea719fa55d8c79ef2f1da8dea71e111b",
+    "canaries_passed": "11/11",
+    "pinned_input_captures": 239,
+    "clean_train_captures": 233,
+    "blocked_withheld_captures": 6,
+    "emitted_rows_hitting_any_exclusion": 0
+  },
+  "quality_gates": {
+    "math_recompute_pass_rate_emitted": 1.0,
+    "visual_checks_total": 1585,
+    "visual_checks_agreed": 1316,
+    "argon_carbon_agreement_rate": 0.8303,
+    "emitted_argon_carbon_mean_iou": 0.9548,
+    "reject_breakdown": {
+      "argon_carbon_disagreed_or_occluded": 1211,
+      "recompute_gate:robotic_boilerplate_in_think:standard processing applied": 534,
+      "recompute_gate:robotic_boilerplate_in_think:standard measurement processing": 5,
+      "author_api_err:RuntimeError": 1
+    }
+  },
+  "distribution": {
+    "by_dataset": {
+      "scannetpp": 1384,
+      "arkitscenes": 574,
+      "scannet": 542
+    },
+    "by_task_family": {
+      "small_object_size_lt30cm": 71,
+      "chiral_direction_away": 271,
+      "chiral_direction_toward": 274,
+      "metric_distance": 551,
+      "multi_instance_disambig": 246,
+      "large_set_count_ge5": 203,
+      "relative_size_neighbor_guard": 273,
+      "ego_polar_out_of_view_cam_k": 230,
+      "camera_motion_forward": 192,
+      "camera_motion_reversed": 189
+    },
+    "by_epistemic_mode": {
+      "CLEAN_1PASS": 794,
+      "CHIRAL_180_TWIN": 545,
+      "LOW_PARALLAX_WIDE_BASELINE": 250,
+      "MULTI_SLOT_DISAMBIG": 246,
+      "MULTI_SLOT_DEDUP_COUNT": 203,
+      "OUT_OF_VIEW_PERSISTENT_3D": 230,
+      "TEMPORAL_REVERSAL_INVARIANCE": 189,
+      "UNSEEN_BOX_HINT_RECOVERY": 43
+    },
+    "by_unit": {
+      "in": 377,
+      "deg": 545,
+      "m": 635,
+      "ft": 362,
+      "count": 203,
+      "cm": 378
+    },
+    "by_author_model": {
+      "gemini-4-neon": 1360,
+      "gemini-4-carbon": 1140
+    }
+  },
+  "throughput_and_api": {
+    "wall_seconds": 4263.85,
+    "calls_total": 6656,
+    "calls_ok": 6217,
+    "http_429": 0,
+    "http_503": 356,
+    "http_other_err": 0,
+    "timeouts": 57,
+    "timeout_rate": 0.0086,
+    "rate_429_503": 0.0535,
+    "neon_to_carbon_fallbacks": 74,
+    "prompt_tokens": 12695300,
+    "output_tokens": 693776,
+    "thought_tokens": 2695329,
+    "outbound_mb": 443.474,
+    "inbound_mb": 19.858,
+    "internet_mb_per_s": 0.1087,
+    "file_api_bytes_uploaded": 0,
+    "latency_p50_s": 9.51,
+    "latency_p90_s": 36.71,
+    "per_model": {
+      "gemini-4-argon": {
+        "ok_calls": 1585,
+        "median_s": 7.48,
+        "mean_s": 12.77
+      },
+      "gemini-4-carbon": {
+        "ok_calls": 3166,
+        "median_s": 8.88,
+        "mean_s": 16.44
+      },
+      "gemini-4-neon": {
+        "ok_calls": 1466,
+        "median_s": 10.93,
+        "mean_s": 16.98
+      }
+    },
+    "workers": 28,
+    "request_timeout_s": 120.0,
+    "rows_per_min": 35.18,
+    "projected_rows_24h_at_current_workers": 50658,
+    "projected_rows_24h_at_32_workers": 57895
+  },
+  "artifacts": {
+    "traces_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_traces.jsonl",
+    "ownhead_boxes_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_boxes.jsonl",
+    "summary_json": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_summary.json"
+  }
+}

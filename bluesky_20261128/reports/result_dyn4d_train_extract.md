@@ -91,3 +91,70 @@ Independent audit (`/scratch/jjyeung/orch_home_distill/work_dyn4d_train/audit_ma
 3. **Reusable Artifacts:**
    - Local workspace: `/scratch/jjyeung/orch_home_distill/work_dyn4d_train/` (`build_clean_dyn4d_shard00.py`, `audit_manifest_and_canaries.py`, `extract_dyn4d_train_shard.py`, `submit_orchard_dyn4d_shard00.sh`, `clean_dyn4d_train_manifest.jsonl`, `independent_audit_receipt.json`)
    - Orchard job directory: `/project/community/jjyeung/spv2_dyn4d_s0/` (`logs/progress_176715.jsonl`, `logs/a15_cot_ap4d06_176715.{out,err}`)
+
+---
+
+## 5. Verified `shard00` Completion Receipt (`100/100` Clips, `0` Errors)
+
+**Verified:** `2026-11-28T19:26:57Z` (`bluesky28/scale_dyn4d_shard01`, coordination on `trinity-2-28` CPU-only)
+
+- **GCS Summary Receipt:** `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/SHARD_SUMMARY.json` (`548` B)
+- **Verified Archive:** `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/shard00_point4d_32f.tar.zst` (`2,413,038,659` B / **`2.25 GiB`**, `sha256: 47bc7e7fa44bddc6718f7d6082151763e665b2192d2782d6158b1728087e8c5f`)
+- **Progress Log:** `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/progress_176715.jsonl` (`29,516` B, `100` completed rows)
+- **Overall Totals:** **`100 / 100` clips completed**, **`0` failed**, `mean_valid_depth_frac = 1.0000`, `mean_flow_valid_frac = 0.8281`, `mean_p_dyn = 0.6868`, `gravity_converged_count = 35`, `mean_wall_s = 16.068 s`, `total_wall_s = 1,607.47 s` (`26.8 min`).
+
+| Dataset | Completed / Requested | `mean_valid_depth_frac` | `mean_flow_valid_frac` | `mean_p_dyn` | Median `ego_path_m` | `gravity_up` | `max_peak_gb` | `mean_wall_s` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ego4d_v1_train` | `50 / 50` | `1.0000` | `0.8281` | `0.6501` | `1.444` | `0 / 50` | `18.665` | `16.494` |
+| `argoverse2_sensor_train` | `50 / 50` | `1.0000` | `0.8281` | `0.7236` | `21.091` | `35 / 50` | `18.665` | `15.642` |
+| **Total `shard00`** | **`100 / 100`** | **`1.0000`** | **`0.8281`** | **`0.6868`** | — | **`35 / 100`** | **`18.665`** | **`16.068`** |
+
+---
+
+## 6. Clean Non-Overlapping `shard01` (`300` Brand-New Dynamic Clips, `9,600` 4D Frames)
+
+### Build, Disjointness & Zero-Leak Audit
+- **Manifest:** `/scratch/jjyeung/orch_home_distill/work_dyn4d_train/clean_dyn4d_train_manifest_shard01.jsonl` (mirrored to `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_inputs_v1/clean_dyn4d_train_manifest_shard01.jsonl`)
+- **Staged Input Archive:** `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_inputs_v1/shard01_inputs.tar` (`1,959,567,360` B / `1.82 GiB`, `sha256: 240b0bb06aa5816053b1cba117ce858a11c6ca1d5e484740f6eaca35815bc5d3`)
+- **Trinity IO Compliance:** Measured `/data3` read = **`1,510.15 MB`** @ **`1.192 MB/s`** average (`<= 6 MB/s` cap); throttled GCS stream upload via `stream_throttled.py` over persistent Orchard SSH ControlMaster at **`5.5 MiB/s`** (`359 s`, `0 B` `/home` NFS `gcloud` IO, `0 B` `/project/community` data footprint, `0` deletions, `0` Git commands, `0` Trinity GPUs touched).
+- **Cumulative Clean Dynamic 4D Scale (`shard00 + shard01`):** **`400` unique clips / `12,800` dense 4D frames** (`200` parent-video-disjoint `ego4d_v1_train` + `200` log-disjoint `argoverse2_sensor_train`).
+
+| Source Dataset | New Clips (`shard01`) | Unique Scenes / Parent Videos | Resolution (`saved_hw`) | Temporal Window (`32` frames) | Median Inter-Half L1 Motion |
+|---|---:|---:|---|---|---:|
+| **`ego4d_v1_train`** | `150` (`0` skipped) | `150` NEW distinct `parent_video_uid`s (from `162` remaining) | `388×518` (`143`), `291×518` (`7`) | `~8.0 s` continuous (`3.88 Hz` med) | `45.15` (`min 5.66`, `max 82.98`) |
+| **`argoverse2_sensor_train`** | `150` (`0` skipped) | `150` NEW distinct `train/` logs (from `650` remaining) | `392×518` (`150`) | `7.75 s` continuous (`4.00 Hz`) | `25.47` (`min 1.02`, `max 74.48`) |
+| **Total `shard01`** | **`300`** | **`300`** | Native Point4D aspect fit | `32` dense frames/clip (`9,600` frames) | Active real-world 4D motion |
+
+- **Independent Audit Receipt (`independent_audit_receipt_shard01.json`, mirrored to `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_inputs_v1/independent_audit_receipt_shard01.json`):**
+  - **`status`:** `AUDIT_PASS`
+  - **`split_guard_sha256`:** `7f7d069637b00243f297a9a8b0ac8e28084a82b8d00407a4de53797e1f152261`
+  - **`blocked_hits`:** **`0 / 300`** across all `clip_id`, `video_id`, and `scene_id`/`parent_video_uid` variants
+  - **`prior_overlap` (`shard00`):** **`0 / 300`** against all `100` `shard00` clips and `100` `shard00` parent videos/scenes
+  - **`vq3d_overlap`:** **`0 / 300`** against all `44` VQ3D registered clip UIDs
+  - **`av2_valtest_overlap`:** **`0 / 300`** against all `300` Argoverse-2 `val` (`150`) + `test` (`150`) logs
+  - **Canaries:** `100%` positive canaries blocked (`BENCH_v2`, `K1-heldout`, `R0`, `dev-S1`, `withheld-80`, `VSTI-450` `50/50`, `ReSTI/STI ScanNet` `150/150`, `Ego-Exo4D` `41/41`, `HD-EPIC` `128/128` + `12/12`, `ReSTI-Waymo`, `ReSTI-Omni6DPose`, `OSI-0002`, `DSI__hflip`); `100%` negative canaries passed (`0` hits on `ego4d_b5e55401-...`, `ego4d_f131122e-...`, `ego4d_023c466a-...`).
+
+### Orchard `1× H100 general` Extraction Job (`176740`) — Live Verification
+- **Slurm Job:** **`176740`** (`a15_cot_ap4d11`, `--account=mt01 --partition=general --qos=general_qos --gres=gpu:1 --cpus-per-task=2 --mem=64G --time=03:00:00`) — **`RUNNING` on `orchard-community-0`** (`NVIDIA H100 80GB HBM3`, `GPU-cc1ee166-903c-0ace-1afc-d66b292ef4cd`).
+- **Advanced Jobs Untouched:** `176717` (`a15_cot_ap71e4c3`, `RUNNING`, `advanced`, `4× H100`) and `176727` (`a15_cot_ap71e4c4`, `PENDING`, `advanced`, `4× H100`) remain completely untouched.
+- **Node-Local `/tmp` Staging & SHA256 Verification:**
+  - `/tmp` free space verified: **`5,633 GiB`** (`>= 250 GiB` gate passed).
+  - `point4d_final.pt` (`dacdabdd...c4950cb`): **OK**
+  - `mapanything/model.safetensors` (`981f060c...ed5a3a0`): **OK**
+  - `shard01_inputs.tar` pulled from GCS at `837.6 MiB/s` (`240b0bb0...5bc5d3`): **OK**
+- **Output Destination (EXIT-trap `.tar.zst` + SHA256 + summary + progress JSONL):**
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard01/shard01_point4d_32f.tar.zst`
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard01/SHARD_SUMMARY.json`
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard01/progress_176740.jsonl`
+
+| # | `clip_id` | Dataset | `valid_depth_frac` | `flow_valid_frac` | `mean_p_dyn` | `ego_path_m` | `peak_gb` | `wall_s` |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | `ego4d_b5e55401-1cd4-4ca8-b1aa-c827daec7b95` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.6629` | `0.3764` | `18.664` | `20.673` |
+| 2 | `ego4d_f131122e-5cea-4084-8d21-373dd22befe4` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.9516` | `16.4726` | `18.665` | `16.952` |
+| 3 | `ego4d_023c466a-2319-4655-9343-cfbe772a7782` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.2012` | `0.5306` | `18.665` | `15.854` |
+| 4 | `ego4d_f2e21b8a-5d69-43d1-8103-c9e0470261b1` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.5351` | `0.8627` | `18.666` | `15.159` |
+| 5 | `ego4d_27ff0076-1dcd-45bf-8806-1d2249d74b98` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.9503` | `8.3292` | `18.666` | `15.695` |
+
+- **Live Health & ETA:** `5/300` inline-validated clips completed with **`0` errors**, steady-state **`~15.7 s/clip`** (`~229 clips/GPU-hour`), **`18.67 GB` peak H100 VRAM**, projected completion in **`~80 min`** total wall time (vs `3:00:00` Slurm wall limit).
+- **Orchard Job Directory:** `/project/community/jjyeung/spv2_dyn4d_s1/` (`logs/progress_176740.jsonl`, `logs/a15_cot_ap4d11_176740.{out,err}`)
+
