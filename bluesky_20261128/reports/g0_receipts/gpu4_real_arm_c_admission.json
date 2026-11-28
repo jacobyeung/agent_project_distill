@@ -1,0 +1,135 @@
+{
+  "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+  "capture_id": "arkitscenes/41069175",
+  "rgb_shape": [
+    1,
+    16,
+    3,
+    280,
+    280
+  ],
+  "da3_metric_exported": false,
+  "action_loss_only_grad_norms": {
+    "qwen_oft": {
+      "arm_c_block36": 0.074096,
+      "arm_c_block39": 0.018735,
+      "arm_c_vit_norm": 0.002364,
+      "arm_c_cam_dec": 0.616926,
+      "native_depth_head": 0.524682,
+      "native_pose_scale_gravity_head": 0.184309,
+      "geo_slots_rgb_stem": 0.534795,
+      "geo_slots_box_head": 0.097608,
+      "geo_slots_masklet_conv": 0.035037,
+      "geo_slots_all": 2.619679,
+      "vla_head": 4.363019
+    },
+    "flow_expert": {
+      "arm_c_block36": 0.023136,
+      "arm_c_block39": 0.018691,
+      "arm_c_vit_norm": 0.000525,
+      "arm_c_cam_dec": 0.738929,
+      "native_depth_head": 0.879235,
+      "native_pose_scale_gravity_head": 0.22114,
+      "geo_slots_rgb_stem": 0.008487,
+      "geo_slots_box_head": 0.001737,
+      "geo_slots_masklet_conv": 0.00028,
+      "geo_slots_all": 0.05679,
+      "vla_head": 10.279139
+    },
+    "nav_head": {
+      "arm_c_block36": 0.84095,
+      "arm_c_block39": 0.270755,
+      "arm_c_vit_norm": 0.024059,
+      "arm_c_cam_dec": 11.669414,
+      "native_depth_head": 11.425378,
+      "native_pose_scale_gravity_head": 2.619813,
+      "geo_slots_rgb_stem": 3.719588,
+      "geo_slots_box_head": 0.718151,
+      "geo_slots_masklet_conv": 0.197713,
+      "geo_slots_all": 25.086475,
+      "vla_head": 29.323297
+    }
+  },
+  "finite_diff_checks": {
+    "arm_c_cam_dec_fc_t": {
+      "autograd": -0.0,
+      "finite_diff": 7e-06,
+      "abs_err": 7e-06,
+      "rel_err": 0.0745,
+      "sign_match": true
+    },
+    "native_depth_scene_scale": {
+      "autograd": -0.00129,
+      "finite_diff": -0.001289,
+      "abs_err": 1e-06,
+      "rel_err": 0.0008,
+      "sign_match": true
+    },
+    "native_depth_flow_head": {
+      "autograd": 0.002552,
+      "finite_diff": 0.002559,
+      "abs_err": 7e-06,
+      "rel_err": 0.0028,
+      "sign_match": true
+    },
+    "native_pose_delta_xi": {
+      "autograd": -0.000799,
+      "finite_diff": -0.000793,
+      "abs_err": 6e-06,
+      "rel_err": 0.0072,
+      "sign_match": true
+    },
+    "geo_slots_box_head": {
+      "autograd": -0.003937,
+      "finite_diff": -0.003934,
+      "abs_err": 3e-06,
+      "rel_err": 0.0008,
+      "sign_match": true
+    },
+    "geo_slots_masklet_conv": {
+      "autograd": -0.000183,
+      "finite_diff": -0.000183,
+      "abs_err": 1e-06,
+      "rel_err": 0.0036,
+      "sign_match": true
+    }
+  },
+  "train_step_profile_bf16_16views": {
+    "trainable_params": 141199371,
+    "total_params": 1214452809,
+    "peak_vram_gib": 19.961,
+    "step_times_ms": [
+      403.26,
+      384.28,
+      387.13
+    ],
+    "steady_step_ms": 385.7,
+    "final_loss": 0.06033
+  },
+  "inference_latency_batch1_ms": {
+    "N1": {
+      "p50": 50.38,
+      "p95": 50.46,
+      "mean": 50.39,
+      "peak_vram_gib": 12.431
+    },
+    "N4": {
+      "p50": 82.08,
+      "p95": 83.57,
+      "mean": 82.31,
+      "peak_vram_gib": 12.831
+    },
+    "N8": {
+      "p50": 141.06,
+      "p95": 144.07,
+      "mean": 141.69,
+      "peak_vram_gib": 13.494
+    },
+    "N16": {
+      "p50": 292.29,
+      "p95": 293.45,
+      "mean": 292.0,
+      "peak_vram_gib": 13.803
+    }
+  }
+}

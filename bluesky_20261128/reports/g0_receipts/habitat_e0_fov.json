@@ -1,0 +1,38 @@
+{
+  "device": "cuda",
+  "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+  "mode": "habitat_e0",
+  "habitat_e0": {
+    "eval_mode": "habitat_e0_fov",
+    "npz_path": "/scratch/jjyeung/orch_home_distill/work_nav_e0_probe/out/habitat_rand100_smoke20_rgb_gtdepth_100frames.npz",
+    "hfov_deg": 90.0,
+    "num_episodes": 20,
+    "num_frames": 100,
+    "grid_hw": [
+      20,
+      20
+    ],
+    "da3_metric_exported": false,
+    "raw": {
+      "absrel": 0.41812,
+      "si_absrel": 0.15783,
+      "delta1": 0.12598,
+      "delta2": 0.36501,
+      "median_scale_ratio": 0.5851
+    },
+    "fovfix": {
+      "absrel": 0.38957,
+      "si_absrel": 0.15608,
+      "delta1": 0.17386,
+      "delta2": 0.43145,
+      "median_scale_ratio": 0.62074
+    },
+    "median_focal_ratio_applied": 1.0905,
+    "latency_batch1_ms": {
+      "p50": 97.78,
+      "p95": 102.87,
+      "mean": 99.57
+    },
+    "peak_vram_gib": 5.47
+  }
+}
