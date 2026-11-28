@@ -1,0 +1,943 @@
+"""Single-checkpoint end-to-end differentiable Qwen3.5 Navigation VLA Policy.
+
+Supports identical backbone swap across:
+  - `N0`: Base `Qwen3.5-9B` (`backbone_type="qwen35"`)
+  - `N1`: `step-544` (`backbone_type="qwen35"`, heads dropped)
+  - `V2`: `Spatial-V2` (`backbone_type="spatial_v2"`, reading geometry-enriched taps `h_16, h_24`)
+
+Design guarantees:
+  - ZERO external depth, pose, mask, or pixel-click solver imports or subprocesses.
+  - Strictly causal multi-frame processing (`t <= now`); perturbing frame `t+1` changes
+    hidden states and action logits at `<= t` by exactly `0.0`.
+  - Preserves all 48 Qwen3.5 `GatedDeltaNet` `linear_attn.{A_log, norm.weight}` tensors
+    in strict `torch.float32` across init, dtype cast, training, export, and cold reload.
+  - `detach_backbone=False` by default so `action_loss` alone backpropagates finite
+    non-zero gradients into Qwen3.5 taps (`h_16, h_24`), LM layers, and vision encoder.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shutil
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file as safetensors_load_file
+from safetensors.torch import save_file as safetensors_save_file
+from transformers import AutoTokenizer
+from transformers.masking_utils import create_causal_mask
+from transformers.models.qwen3_5.configuration_qwen3_5 import (
+    Qwen3_5Config,
+    Qwen3_5TextConfig,
+    Qwen3_5VisionConfig,
+)
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+from nav_dataset import AUX_POLAR_DIM, NUM_ACTIONS, PROPRIO_DIM, select_causal_history_indices
+
+DEFAULT_TAP_LAYERS: Tuple[int, ...] = (16, 24)
+EXPECTED_DELTANET_FP32_COUNT: int = 48  # 24 GatedDeltaNet layers x {A_log, norm.weight}
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_fp32 = x.float()
+        inv_rms = torch.rsqrt(x_fp32.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x_fp32 * inv_rms).to(x.dtype) * self.weight.to(x.dtype)
+
+
+def collect_fp32_dtype_manifest(model: nn.Module) -> Dict[str, str]:
+    """Collect dtype strings for all GatedDeltaNet `linear_attn.{A_log, norm.weight}` parameters."""
+    manifest: Dict[str, str] = {}
+    for name, param in model.named_parameters():
+        if "linear_attn.A_log" in name or "linear_attn.norm.weight" in name:
+            manifest[name] = str(param.dtype)
+    return manifest
+
+
+def verify_gated_deltanet_fp32(
+    model: nn.Module,
+    expected_count: Optional[int] = EXPECTED_DELTANET_FP32_COUNT,
+) -> Tuple[int, List[str]]:
+    """Verify every Qwen3.5 GatedDeltaNet `linear_attn.{A_log, norm.weight}` tensor is strict fp32."""
+    manifest = collect_fp32_dtype_manifest(model)
+    bad = [k for k, dt in manifest.items() if dt != "torch.float32"]
+    if bad:
+        raise RuntimeError(f"GatedDeltaNet fp32 invariant violated on {len(bad)} tensors: {bad[:8]}")
+    if expected_count is not None and len(manifest) != expected_count:
+        raise RuntimeError(
+            f"Expected {expected_count} GatedDeltaNet fp32 tensors (`linear_attn.A_log` & "
+            f"`linear_attn.norm.weight`), found {len(manifest)}."
+        )
+    return len(manifest), sorted(manifest.keys())
+
+
+def build_tiny_qwen35_config() -> Qwen3_5Config:
+    """Exact 32-layer Qwen3.5 hybrid topology (24 GatedDeltaNet + 8 FullAttn) at tiny width for fast unit tests."""
+    tcfg = Qwen3_5TextConfig(
+        vocab_size=512,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=32,
+        full_attention_interval=4,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        rms_norm_eps=1e-6,
+        use_cache=False,
+        mamba_ssm_dtype="float32",
+    )
+    vcfg = Qwen3_5VisionConfig(
+        depth=2,
+        hidden_size=64,
+        intermediate_size=128,
+        num_heads=4,
+        in_channels=3,
+        patch_size=16,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        out_hidden_size=128,
+        num_position_embeddings=2304,
+    )
+    return Qwen3_5Config(text_config=tcfg, vision_config=vcfg)
+
+
+def patchify_qwen35_frames(
+    frames: torch.Tensor,
+    patch_size: int = 16,
+    temporal_patch_size: int = 2,
+    spatial_merge_size: int = 2,
+    target_size: Optional[int] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """Differentiable exact Qwen3.5/Qwen2VL image patchifier matching `Qwen2VLImageProcessorFast` (<6e-8 parity).
+
+    Args:
+        frames: `[N, 3, H, W]` uint8 (`0..255`) or float (`0..1` or `0..255`).
+        target_size: optional square resolution (must be divisible by `patch_size * spatial_merge_size`).
+    Returns:
+        pixel_values: `[N * (H/ps) * (W/ps), 3 * tp * ps * ps]` float32 tensor
+        grid_thw: `[N, 3]` int64 tensor (`[1, H/ps, W/ps]` per frame)
+        tokens_per_frame: int = `(H / (ps * ms)) * (W / (ps * ms))`
+    """
+    if frames.ndim != 4 or frames.shape[1] != 3:
+        raise ValueError(f"Expected frames [N, 3, H, W], got {tuple(frames.shape)}")
+    x = frames.float()
+    if frames.dtype == torch.uint8 or float(x.detach().max().item() if x.numel() > 0 else 0.0) > 1.5:
+        x = x / 255.0
+    if target_size is not None and (x.shape[2] != target_size or x.shape[3] != target_size):
+        x = F.interpolate(x, size=(target_size, target_size), mode="bilinear", align_corners=False)
+
+    n_frames, c, h, w = x.shape
+    block = patch_size * spatial_merge_size
+    if h % block != 0 or w % block != 0:
+        raise ValueError(f"Frame H={h}, W={w} must be divisible by patch_size*merge_size={block}")
+
+    # Normalize with Qwen3.5 mean=(0.5, 0.5, 0.5), std=(0.5, 0.5, 0.5)
+    x = (x - 0.5) / 0.5
+
+    # Duplicate along temporal patch dimension (single image -> T=temporal_patch_size)
+    patches = x.unsqueeze(1).repeat(1, temporal_patch_size, 1, 1, 1)  # [N, tp, C, H, W]
+    gt = 1
+    gh = h // patch_size
+    gw = w // patch_size
+    ms = spatial_merge_size
+    patches = patches.reshape(n_frames, gt, temporal_patch_size, c, gh // ms, ms, patch_size, gw // ms, ms, patch_size)
+    patches = patches.permute(0, 1, 4, 7, 5, 8, 3, 2, 6, 9).contiguous()
+    pixel_values = patches.reshape(n_frames * gt * gh * gw, c * temporal_patch_size * patch_size * patch_size)
+
+    grid_thw = torch.tensor([[gt, gh, gw]], dtype=torch.long, device=frames.device).expand(n_frames, 3).contiguous()
+    tokens_per_frame = (gh // ms) * (gw // ms)
+    return pixel_values, grid_thw, tokens_per_frame
+
+
+class _CrossAttentionBlock(nn.Module):
+    def __init__(self, d_model: int, num_heads: int) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = d_model // num_heads
+        if self.head_dim * num_heads != d_model:
+            raise ValueError(f"d_model={d_model} not divisible by num_heads={num_heads}")
+        self.q_norm = RMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.kv_proj = nn.Linear(d_model, 2 * d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.ffn_norm = RMSNorm(d_model)
+        self.w12 = nn.Linear(d_model, 4 * d_model, bias=False)
+        self.w3 = nn.Linear(2 * d_model, d_model, bias=False)
+
+    def forward(
+        self,
+        q: torch.Tensor,
+        memory: torch.Tensor,
+        memory_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        bsz, q_len, dim = q.shape
+        mem_len = memory.shape[1]
+        qh = self.q_proj(self.q_norm(q)).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k, v = self.kv_proj(memory).view(bsz, mem_len, 2, self.num_heads, self.head_dim).unbind(dim=2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+        attn_mask = None
+        if memory_mask is not None:
+            attn_mask = memory_mask[:, None, None, :].to(torch.bool)
+        ctx = F.scaled_dot_product_attention(qh, k, v, attn_mask=attn_mask, is_causal=False)
+        q = q + self.out_proj(ctx.transpose(1, 2).contiguous().view(bsz, q_len, dim))
+        u, g = self.w12(self.ffn_norm(q)).chunk(2, dim=-1)
+        return q + self.w3(F.silu(g) * u)
+
+
+@dataclass
+class NavPolicyConfig:
+    backbone_type: str = "qwen35"  # "qwen35" (N0/N1) | "spatial_v2" (V2)
+    arm_name: str = "N0"
+    init_ckpt: str = ""
+    tap_layers: Tuple[int, ...] = DEFAULT_TAP_LAYERS
+    head_dim: int = 512
+    head_num_heads: int = 8
+    head_num_layers: int = 2
+    num_actions: int = NUM_ACTIONS
+    proprio_dim: int = PROPRIO_DIM
+    aux_polar_dim: int = AUX_POLAR_DIM
+    use_aux_polar: bool = True
+    aux_polar_weight: float = 0.25
+    image_size: int = 256
+    history_frames: int = 8
+    max_text_tokens: int = 96
+    detach_backbone: bool = False
+    stop_at_max_tap: bool = True
+    tiny: bool = False
+    requires_teacher_files: bool = False
+    # Set automatically from loaded LM config
+    lm_hidden_size: int = 4096
+    vision_patch_size: int = 16
+    vision_temporal_patch_size: int = 2
+    vision_spatial_merge_size: int = 2
+
+
+class NavActionHead(nn.Module):
+    """Native end-to-end discrete navigation action/stop + auxiliary polar subgoal head.
+
+    Reads instruction-conditioned VLM taps (`h_16, h_24`) + strictly causal current-step
+    proprioception and outputs `action_logits [B, 4]` (`STOP/FWD/LEFT/RIGHT`) and
+    optional `aux_polar [B, 3]` (`log1p(r), sin_yaw, cos_yaw`).
+    """
+
+    def __init__(
+        self,
+        lm_hidden_size: int,
+        tap_layers: Sequence[int] = DEFAULT_TAP_LAYERS,
+        d_model: int = 512,
+        num_heads: int = 8,
+        num_layers: int = 2,
+        num_actions: int = NUM_ACTIONS,
+        proprio_dim: int = PROPRIO_DIM,
+        aux_polar_dim: int = AUX_POLAR_DIM,
+        use_aux_polar: bool = True,
+        detach_backbone: bool = False,
+    ) -> None:
+        super().__init__()
+        self.tap_layers = tuple(int(x) for x in tap_layers)
+        self.d_model = int(d_model)
+        self.use_aux_polar = bool(use_aux_polar)
+        self.detach_backbone = bool(detach_backbone)
+
+        self.tap_projs = nn.ModuleDict(
+            {
+                str(lid): nn.Sequential(RMSNorm(lm_hidden_size), nn.Linear(lm_hidden_size, d_model, bias=False))
+                for lid in self.tap_layers
+            }
+        )
+        self.tap_ids = nn.ParameterDict({str(lid): nn.Parameter(torch.zeros(1, 1, d_model)) for lid in self.tap_layers})
+        self.mem_norm = RMSNorm(d_model)
+
+        self.proprio_mlp = nn.Sequential(
+            nn.Linear(proprio_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.proprio_gate = nn.Parameter(torch.full((d_model,), 0.1))
+        self.nav_query = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+
+        self.blocks = nn.ModuleList([_CrossAttentionBlock(d_model, num_heads) for _ in range(num_layers)])
+        self.out_norm = RMSNorm(d_model)
+        self.action_cls_head = nn.Linear(d_model, num_actions)
+        self.polar_subgoal_head = nn.Linear(d_model, aux_polar_dim) if use_aux_polar else None
+
+    def forward(
+        self,
+        backbone_taps: Dict[int, torch.Tensor],
+        proprio_cur: Optional[torch.Tensor] = None,
+        token_mask: Optional[torch.Tensor] = None,
+        detach_backbone: Optional[bool] = None,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        do_detach = self.detach_backbone if detach_backbone is None else bool(detach_backbone)
+        mem_parts: List[torch.Tensor] = []
+        mask_parts: List[torch.Tensor] = []
+
+        for lid in self.tap_layers:
+            if lid not in backbone_taps:
+                raise KeyError(f"Missing required backbone tap layer {lid}; got {sorted(backbone_taps.keys())}")
+            feat = backbone_taps[lid].detach() if do_detach else backbone_taps[lid]
+            proj = self.tap_projs[str(lid)](feat) + self.tap_ids[str(lid)].to(feat.dtype)
+            mem_parts.append(proj)
+            if token_mask is not None:
+                mask_parts.append(token_mask)
+
+        memory = self.mem_norm(torch.cat(mem_parts, dim=1))
+        mem_mask = torch.cat(mask_parts, dim=1) if mask_parts else None
+
+        bsz = memory.shape[0]
+        q = self.nav_query.to(memory.dtype).expand(bsz, -1, -1)
+        if proprio_cur is not None:
+            p_emb = self.proprio_mlp(proprio_cur.to(memory.dtype)).unsqueeze(1)
+            q = q + self.proprio_gate.to(memory.dtype) * p_emb
+
+        for blk in self.blocks:
+            q = blk(q, memory, memory_mask=mem_mask)
+        h = self.out_norm(q).squeeze(1)
+
+        action_logits = self.action_cls_head(h)
+        aux_polar = self.polar_subgoal_head(h) if self.polar_subgoal_head is not None else None
+        return {
+            "action_logits": action_logits,
+            "aux_polar": aux_polar,
+            "nav_hidden": h,
+        }
+
+
+class _SurrogateHashTokenizer:
+    """Deterministic fallback tokenizer strictly for tiny unit tests when no HF tokenizer dir is provided."""
+
+    def __init__(self, vocab_size: int = 512) -> None:
+        self.vocab_size = int(vocab_size)
+        self.pad_token_id = 0
+
+    def encode_batch(self, texts: Sequence[str], max_length: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        ids_list: List[List[int]] = []
+        for txt in texts:
+            words = txt.strip().split()
+            toks = [1]  # BOS
+            for w in words[: max(max_length - 1, 1)]:
+                hv = int(hashlib.sha256(w.encode("utf-8")).hexdigest()[:8], 16)
+                toks.append(2 + (hv % max(self.vocab_size - 2, 1)))
+            ids_list.append(toks)
+        max_l = max(len(t) for t in ids_list)
+        ids = torch.full((len(texts), max_l), self.pad_token_id, dtype=torch.long)
+        mask = torch.zeros((len(texts), max_l), dtype=torch.bool)
+        for i, t in enumerate(ids_list):
+            ids[i, : len(t)] = torch.tensor(t, dtype=torch.long)
+            mask[i, : len(t)] = True
+        return ids, mask
+
+
+class Qwen35NavPolicy(nn.Module):
+    """Single-checkpoint end-to-end differentiable Qwen3.5 / Spatial-V2 Navigation VLA Policy."""
+
+    def __init__(
+        self,
+        cfg: NavPolicyConfig,
+        lm: Qwen3_5ForConditionalGeneration,
+        tokenizer: object,
+        spatial_v2_frontend: Optional[nn.Module] = None,
+        spatial_v2_slot_cross_attns: Optional[nn.ModuleDict] = None,
+    ) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.lm = lm
+        self.tokenizer = tokenizer
+        self.spatial_v2_frontend = spatial_v2_frontend
+        self.spatial_v2_slot_cross_attns = spatial_v2_slot_cross_attns
+
+        self.lm.config.text_config.use_cache = False
+        self.lm.model.language_model.config.use_cache = False
+
+        lm_hidden = int(self.lm.config.text_config.hidden_size)
+        self.cfg.lm_hidden_size = lm_hidden
+        vcfg = self.lm.config.vision_config
+        self.cfg.vision_patch_size = int(getattr(vcfg, "patch_size", 16))
+        self.cfg.vision_temporal_patch_size = int(getattr(vcfg, "temporal_patch_size", 2))
+        self.cfg.vision_spatial_merge_size = int(getattr(vcfg, "spatial_merge_size", 2))
+
+        self.nav_head = NavActionHead(
+            lm_hidden_size=lm_hidden,
+            tap_layers=cfg.tap_layers,
+            d_model=cfg.head_dim,
+            num_heads=cfg.head_num_heads,
+            num_layers=cfg.head_num_layers,
+            num_actions=cfg.num_actions,
+            proprio_dim=cfg.proprio_dim,
+            aux_polar_dim=cfg.aux_polar_dim,
+            use_aux_polar=cfg.use_aux_polar,
+            detach_backbone=cfg.detach_backbone,
+        )
+        self.enforce_gated_deltanet_fp32()
+
+    @classmethod
+    def from_backbone(
+        cls,
+        cfg: NavPolicyConfig,
+        param_dtype: torch.dtype = torch.bfloat16,
+        gradient_checkpointing: bool = False,
+    ) -> "Qwen35NavPolicy":
+        """Build policy from base `Qwen3.5-9B` (`N0`), `step-544` (`N1`), `Spatial-V2` (`V2`), or `tiny` config."""
+        spatial_v2_frontend: Optional[nn.Module] = None
+        spatial_v2_slot_cross_attns: Optional[nn.ModuleDict] = None
+
+        if cfg.tiny:
+            qcfg = build_tiny_qwen35_config()
+            prev_dtype = torch.get_default_dtype()
+            try:
+                if param_dtype is not None:
+                    torch.set_default_dtype(param_dtype)
+                lm = Qwen3_5ForConditionalGeneration(qcfg)
+            finally:
+                torch.set_default_dtype(prev_dtype)
+            tokenizer = _SurrogateHashTokenizer(vocab_size=int(qcfg.text_config.vocab_size))
+        elif cfg.backbone_type == "spatial_v2":
+            # Clean tap adapter for consolidated Spatial-V2 bundle (optional, offline)
+            from spatial_v2.train_stage2 import load_consolidated_spatial_v2
+
+            s2_model, _meta = load_consolidated_spatial_v2(
+                cfg.init_ckpt,
+                device="cpu",
+                param_dtype=param_dtype,
+            )
+            lm = s2_model.lm
+            spatial_v2_frontend = getattr(s2_model, "frontend", None)
+            spatial_v2_slot_cross_attns = getattr(s2_model, "slot_cross_attns", None)
+            tok_dir = Path(cfg.init_ckpt)
+            if (tok_dir / "tokenizer.json").is_file() or (tok_dir / "tokenizer_config.json").is_file():
+                tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
+            else:
+                raise FileNotFoundError(f"Spatial-V2 bundle missing tokenizer files: {tok_dir}")
+        elif cfg.backbone_type == "qwen35":
+            ckpt_dir = Path(cfg.init_ckpt)
+            if not ckpt_dir.is_dir():
+                raise FileNotFoundError(f"Qwen3.5 checkpoint directory not found: {ckpt_dir}")
+            lm = Qwen3_5ForConditionalGeneration.from_pretrained(
+                str(ckpt_dir),
+                torch_dtype=param_dtype,
+                local_files_only=True,
+            )
+            tokenizer = AutoTokenizer.from_pretrained(str(ckpt_dir), local_files_only=True)
+        else:
+            raise ValueError(f"Unsupported backbone_type: {cfg.backbone_type!r}")
+
+        policy = cls(
+            cfg=cfg,
+            lm=lm,
+            tokenizer=tokenizer,
+            spatial_v2_frontend=spatial_v2_frontend,
+            spatial_v2_slot_cross_attns=spatial_v2_slot_cross_attns,
+        )
+        if param_dtype is not None:
+            policy.nav_head = policy.nav_head.to(dtype=param_dtype)
+        policy.enforce_gated_deltanet_fp32()
+        if gradient_checkpointing:
+            policy.enable_gradient_checkpointing()
+        return policy
+
+    def enable_gradient_checkpointing(self) -> None:
+        self.lm.config.text_config.use_cache = False
+        self.lm.model.language_model.config.use_cache = False
+        self.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    def _snapshot_fp32_protected(self) -> List[Tuple[nn.Module, str, torch.Tensor]]:
+        saved: List[Tuple[nn.Module, str, torch.Tensor]] = []
+        text_model = self.lm.model.language_model
+        for layer in text_model.layers:
+            lin = getattr(layer, "linear_attn", None)
+            if lin is None:
+                continue
+            for attr in ("A_log", "norm"):
+                if attr == "A_log" and hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter):
+                    saved.append((lin, "A_log", lin.A_log.data.float().clone()))
+                elif attr == "norm" and hasattr(lin, "norm") and hasattr(lin.norm, "weight"):
+                    if isinstance(lin.norm.weight, nn.Parameter):
+                        saved.append((lin.norm, "weight", lin.norm.weight.data.float().clone()))
+        return saved
+
+    def enforce_gated_deltanet_fp32(self) -> int:
+        """Keep all 48 Qwen3.5 `linear_attn.{A_log, norm.weight}` parameters strictly in float32."""
+        count = 0
+        text_model = self.lm.model.language_model
+        for layer in text_model.layers:
+            lin = getattr(layer, "linear_attn", None)
+            if lin is None:
+                continue
+            if hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter):
+                if lin.A_log.dtype != torch.float32:
+                    lin.A_log.data = lin.A_log.data.float()
+                count += 1
+            if hasattr(lin, "norm") and hasattr(lin.norm, "weight") and isinstance(lin.norm.weight, nn.Parameter):
+                if lin.norm.weight.dtype != torch.float32:
+                    lin.norm.weight.data = lin.norm.weight.data.float()
+                count += 1
+        return count
+
+    def verify_fp32_deltanet(self, expected_count: Optional[int] = EXPECTED_DELTANET_FP32_COUNT) -> Tuple[int, List[str]]:
+        return verify_gated_deltanet_fp32(self, expected_count=expected_count)
+
+    def to(self, *args, **kwargs):  # type: ignore[override]
+        saved = self._snapshot_fp32_protected()
+        out = super().to(*args, **kwargs)
+        for mod, attr, val in saved:
+            p = getattr(mod, attr)
+            p.data = val.to(device=p.device, dtype=torch.float32)
+        self.enforce_gated_deltanet_fp32()
+        return out
+
+    def bfloat16(self):  # type: ignore[override]
+        saved = self._snapshot_fp32_protected()
+        out = super().bfloat16()
+        for mod, attr, val in saved:
+            p = getattr(mod, attr)
+            p.data = val.to(device=p.device, dtype=torch.float32)
+        self.enforce_gated_deltanet_fp32()
+        return out
+
+    def set_trainable_scope(self, scope: str = "full") -> Dict[str, int]:
+        """Configure trainable parameters cleanly for Orchard full FT vs 1-GPU 49 GB smoke."""
+        if scope == "full":
+            for p in self.parameters():
+                p.requires_grad = True
+            # If stopping at max_tap (layer 24), layers 25..32 and lm_head don't participate in action forward
+            if self.cfg.stop_at_max_tap:
+                max_tap = max(self.cfg.tap_layers)
+                for idx in range(max_tap, len(self.lm.model.language_model.layers)):
+                    self.lm.model.language_model.layers[idx].requires_grad_(False)
+                self.lm.model.language_model.norm.requires_grad_(False)
+                if hasattr(self.lm, "lm_head"):
+                    self.lm.lm_head.requires_grad_(False)
+        elif scope == "top_taps":
+            # Single-GPU 49 GB smoke mode: unfreeze visual merger + tap layers {15,16,23,24} + NavActionHead
+            for p in self.parameters():
+                p.requires_grad = False
+            if hasattr(self.lm.model.visual, "merger"):
+                self.lm.model.visual.merger.requires_grad_(True)
+            text_layers = self.lm.model.language_model.layers
+            for lid in self.cfg.tap_layers:
+                for idx in (lid - 2, lid - 1):
+                    if 0 <= idx < len(text_layers):
+                        text_layers[idx].requires_grad_(True)
+            for p in self.nav_head.parameters():
+                p.requires_grad = True
+        elif scope == "head_only":
+            for p in self.parameters():
+                p.requires_grad = False
+            for p in self.nav_head.parameters():
+                p.requires_grad = True
+        else:
+            raise ValueError(f"Unknown trainable scope: {scope!r}")
+
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        return {"total_params": total, "trainable_params": trainable}
+
+    def tokenize_instructions(self, instructions: Sequence[str], device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
+        prompts = [f"Navigate: {ins.strip()}\nAction:" for ins in instructions]
+        if isinstance(self.tokenizer, _SurrogateHashTokenizer):
+            ids, mask = self.tokenizer.encode_batch(prompts, max_length=self.cfg.max_text_tokens)
+            return ids.to(device), mask.to(device)
+        enc = self.tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.cfg.max_text_tokens,
+        )
+        return enc["input_ids"].to(device), enc["attention_mask"].to(device).bool()
+
+    def encode_frames_visual(self, frames: torch.Tensor) -> torch.Tensor:
+        """Encode `[N, 3, H, W]` frames independently through Qwen3.5's native ViT -> `[N, N_vis, D_lm]`."""
+        vis = self.lm.model.visual
+        vis_dtype = next(vis.parameters()).dtype
+        pv, grid_thw, tok_per_frame = patchify_qwen35_frames(
+            frames,
+            patch_size=self.cfg.vision_patch_size,
+            temporal_patch_size=self.cfg.vision_temporal_patch_size,
+            spatial_merge_size=self.cfg.vision_spatial_merge_size,
+            target_size=self.cfg.image_size,
+        )
+        v_out = vis(pv.to(dtype=vis_dtype), grid_thw=grid_thw)
+        v_emb = v_out.pooler_output if hasattr(v_out, "pooler_output") else v_out
+        return v_emb.view(frames.shape[0], tok_per_frame, -1)
+
+    def _run_lm_taps(
+        self,
+        inputs_embeds: torch.Tensor,
+        attention_mask: torch.Tensor,
+        geo_slots: Optional[torch.Tensor] = None,
+    ) -> Dict[int, torch.Tensor]:
+        """Run Qwen3.5 decoder layers strictly causally up to `max(tap_layers)` and return `h_16, h_24`."""
+        text_model = self.lm.model.language_model
+        bsz, seq_len, _ = inputs_embeds.shape
+        device = inputs_embeds.device
+
+        pos_1d = torch.arange(seq_len, device=device, dtype=torch.long)
+        position_ids = pos_1d.view(1, 1, -1).expand(4, bsz, -1)
+        text_position_ids = position_ids[0]
+        rope_position_ids = position_ids[1:]
+
+        attn_mask_int = attention_mask.to(dtype=torch.long)
+        causal_mask = create_causal_mask(
+            config=text_model.config,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attn_mask_int,
+            past_key_values=None,
+            position_ids=text_position_ids,
+        )
+        linear_attn_mask = text_model._update_linear_attn_mask(attn_mask_int, None)
+        position_embeddings = text_model.rotary_emb(inputs_embeds, rope_position_ids)
+
+        max_tap = max(self.cfg.tap_layers) if self.cfg.stop_at_max_tap else len(text_model.layers)
+        tap_set = set(self.cfg.tap_layers)
+        taps: Dict[int, torch.Tensor] = {}
+
+        slot_cross_attns = self.spatial_v2_slot_cross_attns
+
+        hidden_states = inputs_embeds
+        for i in range(max_tap):
+            decoder_layer = text_model.layers[i]
+            layer_type = text_model.config.layer_types[i]
+            layer_mask = linear_attn_mask if layer_type == "linear_attention" else causal_mask
+            hidden_states = decoder_layer(
+                hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=layer_mask,
+                position_ids=text_position_ids,
+                past_key_values=None,
+                use_cache=False,
+            )
+            lid = i + 1
+            if slot_cross_attns is not None and geo_slots is not None and str(lid) in slot_cross_attns:
+                hidden_states = slot_cross_attns[str(lid)](hidden_states, geo_slots)
+            if lid in tap_set:
+                taps[lid] = hidden_states
+        return taps
+
+    def forward(
+        self,
+        rgb_history: torch.Tensor,
+        frame_mask: torch.Tensor,
+        instructions: Sequence[str],
+        proprio: Optional[torch.Tensor] = None,
+        action_gt: Optional[torch.Tensor] = None,
+        aux_polar_gt: Optional[torch.Tensor] = None,
+        polar_valid: Optional[torch.Tensor] = None,
+        aux_polar_weight: Optional[float] = None,
+        return_taps: bool = False,
+        precomputed_vis_embeds: Optional[torch.Tensor] = None,
+    ) -> Dict[str, object]:
+        """Forward pass with strict temporal causality over `[B, K, 3, H, W]` RGB history.
+
+        Masked-out slots (`frame_mask == False`) are excluded BEFORE vision encoding,
+        LM attention, and action head cross-attention so future frames can never leak.
+        """
+        device = next(self.parameters()).device
+        lm_dtype = self.lm.model.language_model.embed_tokens.weight.dtype
+
+        frame_mask_b = frame_mask.to(device=device, dtype=torch.bool)
+        bsz, k_frames = frame_mask_b.shape
+
+        # 1. Encode ONLY valid frames (`frame_mask == True`) so masked/future pixels never enter the ViT
+        if precomputed_vis_embeds is not None:
+            vis_embeds = precomputed_vis_embeds.to(device=device, dtype=lm_dtype)
+            tok_per_frame = vis_embeds.shape[2]
+            vis_embeds = vis_embeds * frame_mask_b[:, :, None, None].to(lm_dtype)
+        else:
+            rgb_dev = rgb_history.to(device=device)
+            flat_mask = frame_mask_b.reshape(-1)
+            flat_rgb = rgb_dev.reshape(bsz * k_frames, *rgb_dev.shape[2:])
+            valid_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
+            if valid_idx.numel() == 0:
+                raise ValueError("Every sample must have at least one valid frame in frame_mask.")
+            valid_vis = self.encode_frames_visual(flat_rgb.index_select(0, valid_idx)).to(lm_dtype)
+            tok_per_frame = valid_vis.shape[1]
+            vis_flat = torch.zeros(
+                (bsz * k_frames, tok_per_frame, self.cfg.lm_hidden_size),
+                device=device,
+                dtype=lm_dtype,
+            )
+            vis_flat.index_copy_(0, valid_idx, valid_vis)
+            vis_embeds = vis_flat.view(bsz, k_frames, tok_per_frame, self.cfg.lm_hidden_size)
+
+        # Optional Spatial-V2 front-end geometric fusion (only when backbone_type == "spatial_v2")
+        geo_slots: Optional[torch.Tensor] = None
+        if self.spatial_v2_frontend is not None:
+            rgb_f = rgb_history.to(device=device, dtype=torch.float32)
+            if rgb_history.dtype == torch.uint8 or float(rgb_f.detach().max().item()) > 1.5:
+                rgb_f = rgb_f / 255.0
+            rgb_f = rgb_f * frame_mask_b[:, :, None, None, None].float()
+            fe_out = self.spatial_v2_frontend(rgb_f)
+            if isinstance(fe_out, dict):
+                if fe_out.get("visual_delta") is not None:
+                    delta = fe_out["visual_delta"].to(lm_dtype)
+                    if delta.shape == vis_embeds.shape:
+                        vis_embeds = vis_embeds + delta * frame_mask_b[:, :, None, None].to(lm_dtype)
+                if fe_out.get("geo_slots") is not None:
+                    geo_slots = fe_out["geo_slots"].to(lm_dtype)
+
+        # 2. Tokenize and embed instruction text
+        text_ids, text_mask = self.tokenize_instructions(instructions, device=device)
+        text_embeds = self.lm.model.language_model.embed_tokens(text_ids).to(lm_dtype)
+        text_embeds = text_embeds * text_mask.unsqueeze(-1).to(lm_dtype)
+
+        # 3. Assemble causal sequence: [instruction_tokens, frame_0_tokens, ..., frame_{K-1}_tokens]
+        vis_seq = vis_embeds.view(bsz, k_frames * tok_per_frame, self.cfg.lm_hidden_size)
+        vis_seq_mask = frame_mask_b.unsqueeze(-1).expand(bsz, k_frames, tok_per_frame).reshape(bsz, -1)
+
+        inputs_embeds = torch.cat([text_embeds, vis_seq], dim=1)
+        seq_mask = torch.cat([text_mask, vis_seq_mask], dim=1)
+
+        # 4. Run Qwen3.5 decoder layers strictly causally up to layer 24 and capture taps {16, 24}
+        taps = self._run_lm_taps(inputs_embeds=inputs_embeds, attention_mask=seq_mask, geo_slots=geo_slots)
+
+        # 5. Extract strictly causal current-step proprioception at the LAST valid frame index (<= t_now)
+        proprio_cur: Optional[torch.Tensor] = None
+        if proprio is not None:
+            proprio_dev = proprio.to(device=device, dtype=lm_dtype)
+            if proprio_dev.ndim == 3:
+                # Pick last True index per batch item
+                idx_grid = torch.arange(k_frames, device=device).unsqueeze(0).expand(bsz, -1)
+                last_valid = torch.where(frame_mask_b, idx_grid, torch.full_like(idx_grid, -1)).max(dim=1).values
+                last_valid = last_valid.clamp(min=0)
+                proprio_cur = proprio_dev[torch.arange(bsz, device=device), last_valid]
+            else:
+                proprio_cur = proprio_dev
+
+        # 6. Native end-to-end discrete action + auxiliary polar subgoal head
+        head_out = self.nav_head(backbone_taps=taps, proprio_cur=proprio_cur, token_mask=seq_mask)
+        action_logits = head_out["action_logits"]
+        aux_polar = head_out["aux_polar"]
+        assert action_logits is not None
+
+        result: Dict[str, object] = {
+            "action_logits": action_logits,
+            "aux_polar": aux_polar,
+            "text_len": int(text_ids.shape[1]),
+            "tok_per_frame": int(tok_per_frame),
+        }
+        if return_taps:
+            result["taps"] = taps
+
+        # 7. Compute training losses if targets provided
+        if action_gt is not None:
+            action_loss = F.cross_entropy(action_logits.float(), action_gt.to(device=device, dtype=torch.long))
+            w_polar = self.cfg.aux_polar_weight if aux_polar_weight is None else float(aux_polar_weight)
+            if self.cfg.use_aux_polar and aux_polar is not None and aux_polar_gt is not None and w_polar > 0.0:
+                per_elem = F.smooth_l1_loss(
+                    aux_polar.float(),
+                    aux_polar_gt.to(device=device, dtype=torch.float32),
+                    reduction="none",
+                    beta=0.25,
+                ).mean(dim=-1)
+                if polar_valid is not None:
+                    pv = polar_valid.to(device=device, dtype=torch.float32)
+                    polar_loss = (per_elem * pv).sum() / pv.sum().clamp(min=1.0)
+                else:
+                    polar_loss = per_elem.mean()
+                total_loss = action_loss + w_polar * polar_loss
+            else:
+                polar_loss = torch.zeros((), device=device, dtype=torch.float32)
+                total_loss = action_loss
+            result["loss"] = total_loss
+            result["action_loss"] = action_loss
+            result["polar_loss"] = polar_loss
+
+        return result
+
+    @torch.no_grad()
+    def act_step_cached(
+        self,
+        rgb_hwc: np.ndarray,
+        instruction: str,
+        proprio_cur: np.ndarray,
+        episode_cache: Dict[str, object],
+        temperature: float = 0.0,
+    ) -> Dict[str, object]:
+        """Batch-1 causal closed-loop action selection caching past per-frame ViT embeddings.
+
+        Mathematically identical to re-encoding all history frames (since Qwen3.5's ViT
+        encodes each frame independently), while encoding only the 1 fresh RGB frame per step.
+        """
+        device = next(self.parameters()).device
+        lm_dtype = self.lm.model.language_model.embed_tokens.weight.dtype
+
+        rgb_t = torch.from_numpy(np.ascontiguousarray(rgb_hwc)).permute(2, 0, 1).unsqueeze(0).to(device=device)
+        v_cur = self.encode_frames_visual(rgb_t).to(lm_dtype)  # [1, N_vis, D_lm]
+
+        vis_list: List[torch.Tensor] = episode_cache.setdefault("vis_embeds", [])  # type: ignore[assignment]
+        prop_list: List[np.ndarray] = episode_cache.setdefault("proprios", [])  # type: ignore[assignment]
+        rgb_list: List[torch.Tensor] = episode_cache.setdefault("rgb_frames", [])  # type: ignore[assignment]
+        vis_list.append(v_cur[0])
+        prop_list.append(np.asarray(proprio_cur, dtype=np.float32))
+        if self.spatial_v2_frontend is not None:
+            rgb_list.append(rgb_t[0].cpu())
+
+        step_t = len(vis_list) - 1
+        hist_idxs = select_causal_history_indices(step_t, self.cfg.history_frames)
+        k_valid = len(hist_idxs)
+        n_vis = v_cur.shape[1]
+
+        vis_hist = torch.zeros((1, self.cfg.history_frames, n_vis, self.cfg.lm_hidden_size), device=device, dtype=lm_dtype)
+        prop_hist = torch.zeros((1, self.cfg.history_frames, self.cfg.proprio_dim), device=device, dtype=torch.float32)
+        fmask = torch.zeros((1, self.cfg.history_frames), device=device, dtype=torch.bool)
+        if self.spatial_v2_frontend is not None:
+            rgb_hist = torch.zeros((1, self.cfg.history_frames, *rgb_t.shape[1:]), device=device, dtype=rgb_t.dtype)
+        else:
+            rgb_hist = rgb_t.unsqueeze(1)
+        for slot_i, t_idx in enumerate(hist_idxs):
+            vis_hist[0, slot_i] = vis_list[t_idx]
+            prop_hist[0, slot_i] = torch.from_numpy(prop_list[t_idx]).to(device=device)
+            fmask[0, slot_i] = True
+            if self.spatial_v2_frontend is not None:
+                rgb_hist[0, slot_i] = rgb_list[t_idx].to(device=device)
+
+        out = self.forward(
+            rgb_history=rgb_hist,
+            frame_mask=fmask,
+            instructions=[instruction],
+            proprio=prop_hist,
+            precomputed_vis_embeds=vis_hist,
+        )
+        logits = out["action_logits"].float()[0]  # type: ignore[index]
+        probs = F.softmax(logits, dim=-1)
+        if temperature > 0.0:
+            action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
+        else:
+            action_id = int(torch.argmax(logits).item())
+        aux_polar = out["aux_polar"]
+        polar_list = aux_polar.float()[0].cpu().tolist() if aux_polar is not None else None  # type: ignore[union-attr]
+        return {
+            "action_id": action_id,
+            "action_probs": probs.cpu().tolist(),
+            "action_logits": logits.cpu().tolist(),
+            "aux_polar": polar_list,
+            "history_len": k_valid,
+        }
+
+
+def save_nav_policy_bundle(
+    policy: Qwen35NavPolicy,
+    out_dir: str | Path,
+    extra_meta: Optional[Dict[str, object]] = None,
+) -> Dict[str, object]:
+    """Export one self-contained offline NavPolicy bundle with verified 48 fp32 GatedDeltaNet tensors."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    policy.enforce_gated_deltanet_fp32()
+    fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+    fp32_manifest = collect_fp32_dtype_manifest(policy)
+
+    # Save consolidated weights as safetensors (all 48 GatedDeltaNet tensors kept in strict fp32!)
+    state_dict: Dict[str, torch.Tensor] = {}
+    for k, v in policy.state_dict().items():
+        t = v.detach().cpu().contiguous().clone()
+        if "linear_attn.A_log" in k or "linear_attn.norm.weight" in k:
+            t = t.float()
+        state_dict[k] = t
+
+    weights_path = out_path / "policy_weights.safetensors"
+    safetensors_save_file(state_dict, str(weights_path))
+
+    # Save LM architecture config + tokenizer files for 100% offline cold reload
+    policy.lm.config.save_pretrained(str(out_path / "lm_config"))
+    if not isinstance(policy.tokenizer, _SurrogateHashTokenizer):
+        policy.tokenizer.save_pretrained(str(out_path / "tokenizer"))
+    else:
+        (out_path / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (out_path / "tokenizer" / "surrogate_vocab.json").write_text(
+            json.dumps({"vocab_size": policy.tokenizer.vocab_size}) + "\n",
+            encoding="utf-8",
+        )
+
+    cfg_dict = asdict(policy.cfg)
+    cfg_dict["tap_layers"] = list(policy.cfg.tap_layers)
+    cfg_dict["requires_teacher_files"] = False
+    (out_path / "nav_policy_config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+
+    h = hashlib.sha256()
+    with weights_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    weights_sha256 = h.hexdigest()
+
+    dtype_manifest = {
+        "schema": "nav_e2e_vla_bundle_v1",
+        "requires_teacher_files": False,
+        "weights_file": weights_path.name,
+        "weights_bytes": weights_path.stat().st_size,
+        "weights_sha256": weights_sha256,
+        "gated_deltanet_fp32_count": fp32_count,
+        "gated_deltanet_fp32_tensors": fp32_manifest,
+        "extra_meta": extra_meta or {},
+    }
+    (out_path / "dtype_manifest.json").write_text(json.dumps(dtype_manifest, indent=2) + "\n", encoding="utf-8")
+    return dtype_manifest
+
+
+def load_nav_policy_bundle(
+    bundle_dir: str | Path,
+    device: str | torch.device = "cuda",
+    param_dtype: torch.dtype = torch.bfloat16,
+) -> Tuple[Qwen35NavPolicy, Dict[str, object]]:
+    """Cold-load a self-contained NavPolicy bundle offline with zero teacher files or network calls."""
+    bdir = Path(bundle_dir)
+    cfg_raw = json.loads((bdir / "nav_policy_config.json").read_text(encoding="utf-8"))
+    cfg_raw["tap_layers"] = tuple(int(x) for x in cfg_raw["tap_layers"])
+    cfg = NavPolicyConfig(**cfg_raw)
+    manifest = json.loads((bdir / "dtype_manifest.json").read_text(encoding="utf-8"))
+
+    lm_cfg = Qwen3_5Config.from_pretrained(str(bdir / "lm_config"), local_files_only=True)
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(param_dtype)
+        lm = Qwen3_5ForConditionalGeneration(lm_cfg)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    surrogate_tok = bdir / "tokenizer" / "surrogate_vocab.json"
+    if surrogate_tok.is_file():
+        s_info = json.loads(surrogate_tok.read_text(encoding="utf-8"))
+        tokenizer: object = _SurrogateHashTokenizer(vocab_size=int(s_info["vocab_size"]))
+    else:
+        tokenizer = AutoTokenizer.from_pretrained(str(bdir / "tokenizer"), local_files_only=True)
+
+    policy = Qwen35NavPolicy(cfg=cfg, lm=lm, tokenizer=tokenizer)
+    policy.nav_head = policy.nav_head.to(dtype=param_dtype)
+    # CRITICAL: promote all 48 GatedDeltaNet params to fp32 BEFORE load_state_dict so
+    # PyTorch does NOT silently truncate saved fp32 tensors down to bf16 during loading!
+    policy.enforce_gated_deltanet_fp32()
+
+    weights_path = bdir / manifest["weights_file"]
+    state = safetensors_load_file(str(weights_path), device="cpu")
+    missing, unexpected = policy.load_state_dict(state, strict=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Bundle strict reload mismatch: missing={missing[:5]}, unexpected={unexpected[:5]}")
+
+    policy.to(device=device)
+    policy.enforce_gated_deltanet_fp32()
+    actual_count, _ = policy.verify_fp32_deltanet(expected_count=int(manifest["gated_deltanet_fp32_count"]))
+    loaded_manifest = collect_fp32_dtype_manifest(policy)
+    if loaded_manifest != manifest["gated_deltanet_fp32_tensors"]:
+        raise RuntimeError("Reloaded GatedDeltaNet fp32 tensor manifest does not match exported manifest.")
+
+    return policy, {"config": cfg_raw, "dtype_manifest": manifest, "verified_fp32_count": actual_count}

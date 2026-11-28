@@ -1,0 +1,150 @@
+"""Isolated PyTorch 2.10 Policy Worker for Closed-Loop Habitat R2R-CE Evaluation.
+
+Runs inside `sam3_capretry_native_v1` (Python 3.12 + PyTorch 2.10 + transformers 5.12.1).
+Loads ONLY ONE self-contained offline `Qwen35NavPolicy` bundle via `load_nav_policy_bundle`
+and communicates with `eval_nav_closed_loop.py` (`nav_habitat024`) over a RAM-backed
+`/dev/shm` RGB buffer + stdin/stdout `IPC_JSON:` protocol.
+
+Zero external depth, pose, geometry, SAM, DA3, or teacher processes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Dict
+
+import numpy as np
+import torch
+
+from nav_policy import (
+    NavPolicyConfig,
+    Qwen35NavPolicy,
+    load_nav_policy_bundle,
+)
+
+
+def emit(payload: Dict[str, object]) -> None:
+    sys.stdout.write("IPC_JSON:" + json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Closed-loop Qwen3.5 Nav VLA policy worker over /dev/shm IPC.")
+    ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy bundle directory")
+    ap.add_argument("--tiny", action="store_true", help="Use tiny random policy (unit tests only)")
+    ap.add_argument("--shm-path", type=Path, required=True, help="Path to shared uint8 RGB memmap [H,W,3]")
+    ap.add_argument("--image-size", type=int, default=256)
+    ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--warmup-steps", type=int, default=2)
+    args = ap.parse_args()
+
+    device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
+    param_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    t0 = time.time()
+    if args.tiny:
+        cfg = NavPolicyConfig(arm_name="TINY", image_size=args.image_size, tiny=True)
+        policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=param_dtype).to(device)
+        fp32_count, _ = policy.verify_fp32_deltanet()
+        meta = {"arm": "TINY", "verified_fp32_count": fp32_count}
+    else:
+        if not args.bundle_dir:
+            raise ValueError("Must pass --bundle-dir (or --tiny for unit tests).")
+        policy, meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=param_dtype)
+    policy.eval()
+
+    img_size = int(policy.cfg.image_size)
+    if img_size != args.image_size:
+        raise ValueError(f"Bundle image_size={img_size} != worker --image-size={args.image_size}")
+
+    # Open RAM-backed shared RGB buffer (read-only; parent owns writes)
+    rgb_buf = np.memmap(str(args.shm_path), dtype=np.uint8, mode="r", shape=(img_size, img_size, 3))
+
+    # Warm up CUDA kernels so step latencies reflect steady-state batch-1 inference
+    warm_cache: Dict[str, object] = {}
+    dummy_rgb = np.zeros((img_size, img_size, 3), dtype=np.uint8)
+    dummy_prop = np.zeros((policy.cfg.proprio_dim,), dtype=np.float32)
+    for _ in range(max(args.warmup_steps, 0)):
+        with torch.no_grad(), torch.autocast(
+            device_type=device.type,
+            dtype=torch.bfloat16,
+            enabled=(device.type == "cuda"),
+        ):
+            _ = policy.act_step_cached(
+                rgb_hwc=dummy_rgb,
+                instruction="Walk forward and stop.",
+                proprio_cur=dummy_prop,
+                episode_cache=warm_cache,
+            )
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    warm_cache.clear()
+
+    load_s = round(time.time() - t0, 3)
+    peak_vram_gib = (
+        round(torch.cuda.max_memory_allocated(device) / (1024.0**3), 3) if device.type == "cuda" else 0.0
+    )
+    emit(
+        {
+            "ready": True,
+            "arm": meta.get("arm", policy.cfg.arm_name),
+            "backbone_type": policy.cfg.backbone_type,
+            "verified_fp32_count": int(meta.get("verified_fp32_count", 0)),
+            "image_size": img_size,
+            "history_frames": int(policy.cfg.history_frames),
+            "load_s": load_s,
+            "peak_vram_gib": peak_vram_gib,
+        }
+    )
+
+    episode_cache: Dict[str, object] = {}
+    current_instruction = ""
+
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        cmd = req.get("cmd")
+        if cmd == "quit":
+            emit({"ok": True, "event": "quit"})
+            break
+        if cmd == "reset":
+            episode_cache = {}
+            current_instruction = str(req["instruction"])
+            emit({"ok": True, "episode_id": req.get("episode_id")})
+            continue
+        if cmd == "step":
+            proprio = np.asarray(req["proprio"], dtype=np.float32)
+            temperature = float(req.get("temperature", 0.0))
+            rgb_copy = np.array(rgb_buf, copy=True)
+
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_s = time.perf_counter()
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                act_out = policy.act_step_cached(
+                    rgb_hwc=rgb_copy,
+                    instruction=current_instruction,
+                    proprio_cur=proprio,
+                    episode_cache=episode_cache,
+                    temperature=temperature,
+                )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            policy_ms = (time.perf_counter() - t_s) * 1000.0
+            act_out["policy_ms"] = round(policy_ms, 3)
+            emit(act_out)
+            continue
+        emit({"error": f"unknown cmd: {cmd}"})
+
+
+if __name__ == "__main__":
+    main()

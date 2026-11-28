@@ -1,22 +1,22 @@
 # Clean Train-Only Dynamic 4D Video Inventory, Zero-Leak Manifest & Orchard `Point4D` Shard-00 Launch
 
-**Date:** `2026-11-28` | **Lane:** `bluesky28/discover_dyn4d_train` | **Coordination Host:** `trinity-2-28` (CPU only, 0 Trinity GPUs touched) | **Extraction Compute:** Orchard `general` (`1× H100`, Slurm Job `176708`, `a15_cot_ap4d01`, `orchard-community-0`)
+**Date:** `2026-11-28` | **Lane:** `bluesky28/discover_dyn4d_train` | **Coordination Host:** `trinity-2-28` (CPU only, 0 Trinity GPUs touched) | **Extraction Compute:** Orchard `general` (`1× H100`, Slurm Job `176715`, `a15_cot_ap4d06`, `orchard-community-4`)
 
 ---
 
 ## 1. Bounded Inventory of Dynamic Video Assets (GCS, Orchard, Trinity `/data3/shared`, Open HuggingFace)
 
-All checks used single-level bounded directory listings (`0` broad NFS scans, `0` deletions, `0` edits to `spatial_v2/`, `0` writes to `/data2` or `/home`).
+All discovery checks ran bounded single-level listings (`0` broad NFS scans, `0` deletions, `0` edits to `spatial_v2/`, `0` writes to `/data2` or `/home`, `0` Trinity GPUs used).
 
 | Source / Location | Exact Path / URI | Volume & Format | Eval-Leak / Domain Verdict | Action Taken |
 |---|---|---|---|---|
-| **GCS `gs://cmu-gpucloud-jjyeung/ae/`** | `b2__...point4d_final.pt` (`5.80 GB`), `b5__...any4d_4v_combined.pth` (`7.73 GB`), `b5__...moge_vitl_model.pt` (`1.26 GB`), `b3__...dense96_inputs_v1.tar` (`0.84 GB`) | 4D teacher weights + `OSI`/`STI` eval fixture inputs | Weights clean (`sha256: dacdabdd...`); `dense96_inputs_v1.tar` is **BLOCKED eval** (`OSI`/`STI`) | Pulled `point4d_final.pt` from GCS to Orchard `/tmp` |
+| **GCS `gs://cmu-gpucloud-jjyeung/ae/`** | `b2__...point4d_final.pt` (`5.80 GB`), `b5__...any4d_4v_combined.pth` (`7.73 GB`), `b5__...moge_vitl_model.pt` (`1.26 GB`), `b3__...dense96_inputs_v1.tar` (`0.84 GB`) | 4D teacher weights + `OSI`/`STI` eval fixture inputs | Weights clean (`point4d_final.pt` SHA256 `dacdabdd8678da9f247f6ac51aefcd1771a94af4b677166a5683b6971c4950cb`); `dense96_inputs_v1.tar` is **BLOCKED eval** (`OSI`/`STI`) | Verified weight SHA256s; blocked eval inputs |
 | **GCS `orchard_data_20261103/`, `orchard_next/`, `aws_return/`** | `orchard_next/frames/{S1..S4A}`, `orchard_data/renders_*`, `aws_return/p/*.tar` | Static indoor rooms (ScanNet/ARKit/ProcTHOR/Hypersim) | Static scenes only (no moving 3D objects) | Excluded from dynamic 4D mix |
-| **Orchard `/project/community/jjyeung/newbench_dyn4d/`** | `weights/{point4d,mapanything}`, `code_v2/`, `upstream/{Point4D,producer}`, `sources/{dinov2,map-anything}`, `pydeps/` | Complete pinned offline `Point4D + MapAnything + Gravity` stack (`17.0 s/clip` on `1× H100`); `dense96_inputs_v{1,2}` are eval `OSI`/`STI` | Producer code & weights clean; `dense96_inputs` **BLOCKED eval** | Reused pinned offline stack on Orchard `general` |
-| **Orchard `/project/community/jjyeung/45e92888780e/data/lerobot/`** | `libero_{goal,object,10,spatial}_no_noops_1.0.0_lerobot` | `428` Goal, `454` Object, `379` LIBERO-10, `432` Spatial (`256×256` AV1 MP4, 20 fps) | `libero_spatial` **BLOCKED** (downstream VLA eval); `Goal/Object/10` **QUARANTINED** (same MuJoCo Franka tabletop renderer — avoided to keep LIBERO-Spatial transfer strictly zero-domain-leak) | Not used in Stage-2 pretraining |
-| **Trinity `/data3/shared/datasets/EGO4D/v1/clips/`** | `1,723` real-world egocentric MP4 clips + `v1/annotations/` + `ego4d.json` | **`212` strict parent-video-disjoint `train`-only clips** (`1920×1440` / HD, 30 fps) after excluding all `val`/`test`/`vq_train`/`vq_val` clips & parent videos | **CLEAN TRAIN-ONLY** (`0` overlap with Ego-Exo4D, HD-EPIC, VQ3D, VSI/VSTI/ReSTI/OSI/DSI) | **SELECTED (`50` clips in `shard00`)** |
-| **Trinity `/data3/shared/datasets/ArgoVerse2/Sensor/train/`** | `700` `train/` logs (`val=150`, `test=150`, `0` overlap); `stereo_front_left` `2048×1550` 20 Hz JPGs + SE(3)/calib | **`700` strict `train`-only** multi-agent outdoor driving logs (`319` frames/log) | **CLEAN TRAIN-ONLY** (`0` overlap with `ReSTI-Waymo` or any eval set) | **SELECTED (`50` clips in `shard00`)** |
-| **Trinity `/data3/shared/datasets/{KITTI,nuscenes,tapvid_davis,waymo-sceneflow}`** | `KITTI/data_tracking_image_2.zip` (`15.8 GB`), `nuscenes_concise.tar.gz` (`56.7 GB`), `tapvid_davis.pkl` (`2.48 GB`), `waymo-sceneflow` | Outdoor driving / tracking archives | `waymo-sceneflow` **BLOCKED** (`EvalCorpus:waymo`); `tapvid_davis` skipped (tracking eval benchmark); `KITTI`/`nuScenes` kept in reserve for `shard01+` | Deferred to future shards |
+| **Orchard `/project/community/jjyeung/newbench_dyn4d/`** | `weights/{point4d,mapanything}`, `code_v2/`, `upstream/{Point4D,producer}`, `sources/{dinov2,map-anything}`, `pydeps/` | Pinned `Point4D + MapAnything + Gravity` stack (`16.4 s/clip` on `1× H100`); `dense96_inputs_v{1,2}` are eval `OSI`/`STI` | Producer code & weights verified (`point4d_final.pt` `dacdabdd...c4950cb`, `mapanything/model.safetensors` `981f060c...ed5a3a0`); `dense96_inputs` **BLOCKED eval** | Staged weights into compute-node `/tmp` (`0 B` `/project` data write) |
+| **Orchard `/project/community/jjyeung/45e92888780e/data/lerobot/`** | `libero_{goal,object,10,spatial}_no_noops_1.0.0_lerobot` | `428` Goal, `454` Object, `379` LIBERO-10, `432` Spatial (`256×256` AV1 MP4, 20 fps) | `libero_spatial` **BLOCKED** (downstream VLA eval); `Goal/Object/10` **QUARANTINED** (shared MuJoCo Franka tabletop renderer — excluded to preserve zero-domain-leak LIBERO-Spatial transfer) | Not used in Stage-2 pretraining |
+| **Trinity `/data3/shared/datasets/EGO4D/v1/clips/`** | `1,723` real-world egocentric MP4 clips + `v1/annotations/` + `ego4d.json` | **`212` strict parent-video-disjoint `train`-only clips** (`1920×1440` / HD, 30 fps) after excluding all `val`/`test`/`vq_train`/`vq_val` clips & parent videos | **CLEAN TRAIN-ONLY** (`0` overlap with Ego-Exo4D, HD-EPIC, VQ3D, VSI/VSTI/ReSTI/OSI/DSI) | **SELECTED (`50` clips in `shard00`; `162` remaining for `shard01+`)** |
+| **Trinity `/data3/shared/datasets/ArgoVerse2/Sensor/train/`** | `700` `train/` logs (`val=150`, `test=150`, `0` overlap); `stereo_front_left` `2048×1550` 20 Hz JPGs + SE(3)/calib | **`700` strict `train`-only** multi-agent outdoor driving logs (`319` frames/log) | **CLEAN TRAIN-ONLY** (`0` overlap with `ReSTI-Waymo` or any eval set) | **SELECTED (`50` clips in `shard00`; `650` remaining for `shard01+`)** |
+| **Trinity `/data3/shared/datasets/{KITTI,nuscenes,tapvid_davis,waymo-sceneflow}`** | `KITTI/data_tracking_image_2.zip` (`15.8 GB`), `nuscenes_concise.tar.gz` (`56.7 GB`), `tapvid_davis.pkl` (`2.48 GB`), `waymo-sceneflow` | Outdoor driving / tracking archives | `waymo-sceneflow` **BLOCKED** (`EvalCorpus:waymo`); `tapvid_davis` skipped (tracking eval benchmark); `KITTI`/`nuScenes` kept in reserve | Deferred to future shards |
 | **Open HuggingFace (direct Orchard pull, 0 Trinity IO)** | `geyongtao/dynamic_replica` (`train_001..020.zip`, `~19 GB` ea), `aharley/pointodyssey` (`sample.tar.gz` `3.3 GB`, `train.tar.gz.part*`), `yinloonga/HOI4D` (`23.3 GB`), `jesbu1/bridge_v2_lerobot`, `nvidia/ffs_stereo4d` | Ungated public dynamic 4D & real-world manipulation corpora | Clean public train splits (`0` eval overlap, `0` LIBERO MuJoCo overlap) | Ready for `shard01+` directly on Orchard `/tmp` |
 
 ---
@@ -34,7 +34,8 @@ All checks used single-level bounded directory listings (`0` broad NFS scans, `0
 | **Total `shard00`** | **`100`** | **`100`** | Native Point4D aspect fit | `32` dense frames/clip (`3,200` frames) | Active real-world 4D motion |
 
 ### Zero-Leak & Canary Verification Receipts
-Independent audit (`work_dyn4d_train/audit_manifest_and_canaries.py` → `work_dyn4d_train/independent_audit_receipt.json`):
+Independent audit (`/scratch/jjyeung/orch_home_distill/work_dyn4d_train/audit_manifest_and_canaries.py` → `independent_audit_receipt.json`, mirrored to `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_inputs_v1/independent_audit_receipt.json`):
+- **`status`:** `AUDIT_PASS`
 - **`split_guard_sha256`:** `65db3db30563514b3ff4f9325a2d9757a8f1d989b51bd69410981b2c7c990ad0`
 - **`blocked_hits`:** **`0 / 100`** across all `clip_id`, `video_id`, and `scene_id`/`parent_video_uid` variants in `Dynamic4DExclusionGuard`
 - **`vq3d_overlap`:** **`0 / 100`** against all `44` unique VQ3D registered clip UIDs (`trinity-0-8:/scratch/jjyeung/vq3d_poses/reg_clips/`)
@@ -46,11 +47,47 @@ Independent audit (`work_dyn4d_train/audit_manifest_and_canaries.py` → `work_d
 
 ---
 
-## 3. Orchard `1× H100 general` Extraction Job (`176708`) — Live Verification
+## 3. Orchard `1× H100 general` Extraction Job (`176715`) — Live Verification
 
-- **Slurm Job:** `176708` (`a15_cot_ap4d01`, `--partition=general --qos=general_qos --gres=gpu:1 --cpus-per-task=16 --mem=128G --time=03:00:00`)
-- **Advanced Jobs Untouched:** `176693` (`RUNNING`, `advanced`, `4× H100`) and `176694` (`PENDING`, `advanced`, `4× H100`) were never modified or disrupted.
-- **Orchard `/tmp` Staging & GCS Output:** Weights (`point4d_final.pt` `SHA256` checked + `mapanything/model.safetensors` `SHA256` checked), caches, inputs (`shard00_inputs.tar` `SHA256` checked), and active `.npz` stores live strictly on compute-node `/tmp` (`≥250 GiB` gate); final validated archive streams to:
-  `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/shard00_point4d_32f.tar.zst`
+- **Slurm Job:** `176715` (`a15_cot_ap4d06`, `--account=mt01 --partition=general --qos=general_qos --gres=gpu:1 --cpus-per-task=2 --mem=64G --time=03:00:00`) — **`RUNNING` on `orchard-community-4`** (`NVIDIA H100 80GB HBM3`).
+- **Advanced Jobs Untouched:** `176694` (`a15_cot_ap71e4c0`, `RUNNING`, `advanced`, `4× H100` on `orchard-community-0`) and `176717` (`a15_cot_ap71e4c3`, `PENDING`, `advanced`) were never modified or disrupted.
+- **Node-Local `/tmp` Staging & Integrity:**
+  - `/tmp` free space verified: **`5,444 GiB`** (`>= 250 GiB` gate passed).
+  - Weights staged to `/tmp` with strict SHA256 pass:
+    - `point4d_final.pt`: `dacdabdd8678da9f247f6ac51aefcd1771a94af4b677166a5683b6971c4950cb` (**OK**)
+    - `mapanything/model.safetensors`: `981f060c64664dff3272b5f5a823d350abe71a2f144444db4cfc325f3ed5a3a0` (**OK**)
+    - `shard00_inputs.tar` pulled from GCS at `683.1 MiB/s`: `fd68287de1862445c65dc58336543adc4c7687682542b2c79e66db18094e4d8e` (**OK**)
+- **Output Destination (EXIT-trap `.tar.zst` + SHA256 + summary + progress JSONL):**
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/shard00_point4d_32f.tar.zst`
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/SHARD_SUMMARY.json`
+  - `gs://cmu-gpucloud-jjyeung/spatial_v2/dyn4d_teachers_v1/shard00/progress_176715.jsonl`
+- **Schema Parity Verified Inline (`extract_dyn4d_train_shard.py::validate_saved_store`):**
+  - Every clip writes `point4d_32/<clip_id>.npz`, `point4d_32/tracks/<clip_id>.npz`, `gravity/stores/<clip_id>.npz`, and `receipts/<clip_id>.json` matching `spatial_v2/dynamic_4d_schema.py::load_point4d_store_to_sample` (`SO(3)` orthogonality/det `<= 1e-4`, finite positive depth, finite multi-horizon 3D flow across `(-1, 1, 4, 16)`, `p_dyn_gt + y_stat_gt == 1`, orthogonal gravity frame).
 
-*(Updating live per-clip validation telemetry below once first clips complete...)*
+### Verified Live Per-Clip Validation Telemetry (`progress_176715.jsonl`, first 7/100 clips)
+
+| # | `clip_id` | Dataset | `valid_depth_frac` | `flow_valid_frac` | `mean_p_dyn` | `ego_path_m` | `peak_gb` | `wall_s` |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | `ego4d_f642836a-c51c-4fec-93d2-5aa07c2bf35b` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.4019` | `0.8660` | `18.664` | `22.37` |
+| 2 | `ego4d_c57728b8-84f4-49cf-ab06-6f8eb70a4f93` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.6279` | `1.1276` | `18.665` | `17.45` |
+| 3 | `ego4d_1c4caad1-19d2-450f-89e5-d894f45dc1e4` | `ego4d_v1_train` | `1.0000` | `0.8281` | `1.0000` | `17.0131` | `18.665` | `16.45` |
+| 4 | `ego4d_fb8968f8-f72e-48b7-86f0-bf12306ca8e9` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.3283` | `1.2917` | `18.665` | `16.36` |
+| 5 | `ego4d_982edbf9-2ed2-401d-8b55-d5308dc9e2f6` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.9864` | `1.2095` | `18.665` | `16.39` |
+| 6 | `ego4d_bbdbfff8-3046-42f3-9ae5-c53b46fa94b5` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.4905` | `0.4634` | `18.665` | `16.40` |
+| 7 | `ego4d_ce68d7bd-202c-437f-ba43-9d51a6f93f23` | `ego4d_v1_train` | `1.0000` | `0.8281` | `0.9813` | `8.6123` | `18.665` | `16.58` |
+
+- **Steady-state throughput:** **`~16.4 s/clip`** (`~219 clips/GPU-hour`), **`18.67 GB` peak H100 VRAM**, **`0` errors**.
+- **`flow_valid_frac = 0.8281`** equals the exact theoretical maximum for `T=32` frames across horizons `(-1, +1, +4, +16)`: `(31 + 31 + 28 + 16) / (4 × 32) = 106 / 128 = 0.828125`.
+- **Projected completion:** Full `100`-clip `shard00` finishes and uploads `.tar.zst` to GCS in **`~28 min`** total wall time (vs `3:00:00` Slurm wall limit).
+
+---
+
+## 4. Immediate Scaling Path (`shard01+`)
+
+1. **Zero-Trinity-IO Expansion (Direct Orchard `/tmp` Pull from HuggingFace):**
+   - `geyongtao/dynamic_replica` (`train_001..020.zip`, clean multi-view dynamic indoor/outdoor scenes), `yinloonga/HOI4D` (`23.3 GB` RGB-D hand-object interaction), `aharley/pointodyssey`, and `jesbu1/bridge_v2_lerobot` (real-world WidowX manipulation, zero LIBERO MuJoCo domain overlap) can stream directly onto Orchard compute-node `/tmp` (`5.4+ TiB` free) at zero Trinity IO cost.
+2. **Remaining Audited Trinity `/data3` Train Pools (Lightweight Throttled Staging):**
+   - `162` additional strict parent-video-disjoint `ego4d_v1_train` clips + `650` additional `argoverse2_sensor_train` logs (`~6.8 GB` total `/data3` read at `<= 4 MB/s`), yielding **`~912` real-world dynamic 4D clips (~4.2 GPU-hours on 1× H100)** before touching `KITTI`/`nuScenes`.
+3. **Reusable Artifacts:**
+   - Local workspace: `/scratch/jjyeung/orch_home_distill/work_dyn4d_train/` (`build_clean_dyn4d_shard00.py`, `audit_manifest_and_canaries.py`, `extract_dyn4d_train_shard.py`, `submit_orchard_dyn4d_shard00.sh`, `clean_dyn4d_train_manifest.jsonl`, `independent_audit_receipt.json`)
+   - Orchard job directory: `/project/community/jjyeung/spv2_dyn4d_s0/` (`logs/progress_176715.jsonl`, `logs/a15_cot_ap4d06_176715.{out,err}`)

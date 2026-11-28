@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+#SBATCH --account=mt01
+#SBATCH --job-name=a15_cot_apnav01
+#SBATCH --partition=advanced
+#SBATCH --qos=adv_4gpu_qos
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=64
+#SBATCH --mem=480G
+#SBATCH --time=1-00:00:00
+#SBATCH --no-requeue
+#SBATCH --output=/tmp/a15_cot_apnav_%j.out
+#SBATCH --error=/tmp/a15_cot_apnav_%j.err
+# ==============================================================================
+# Orchard 4x H100 80GB Launcher for Native End-to-End R2R-CE Navigation VLA
+# (DeepSpeed ZeRO-3 bf16, sub_group_size=1e9, stage3_gather_16bit_weights_on_model_save=true)
+#
+# Matches proven vla_libero Job 176685 stability & storage hygiene recipe:
+#   - All staging, caches, and checkpoints strictly on compute-node /tmp (>=250 GiB free)
+#   - Zero /home or /project cache writes
+#   - Consolidated offline single-checkpoint bundle uploaded to GCS before /tmp teardown
+#
+# Usage:
+#   # N0 (base Qwen3.5-9B):
+#   sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2000 17
+#   # N1 (step-544, heads dropped, artifact SHA verified):
+#   sbatch -J a15_cot_apnav02 orchard_train_nav_vla.sh N1 2000 17
+#   # V2 (Spatial-V2 consolidated GCS bundle):
+#   V2_GCS_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/<RUN>/final_bundle \
+#     sbatch -J a15_cot_apnav03 orchard_train_nav_vla.sh V2 2000 17
+# ==============================================================================
+
+set -euo pipefail
+
+ARM="${1:-N0}"
+STEPS="${2:-2000}"
+SEED="${3:-17}"
+
+BATCH_SIZE="${BATCH_SIZE:-4}"
+GRAD_ACCUM="${GRAD_ACCUM:-4}"     # 4 GPUs x bs=4 x ga=4 = global batch 64
+HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
+IMAGE_SIZE="${IMAGE_SIZE:-256}"
+LM_LR="${LM_LR:-2e-5}"
+HEAD_LR="${HEAD_LR:-2e-4}"
+AUX_POLAR_WEIGHT="${AUX_POLAR_WEIGHT:-0.25}"
+WARMUP_STEPS="${WARMUP_STEPS:-60}"
+
+JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_ID="${RUN_ID:-nav_e2e_${ARM}_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+WORK_ROOT="/tmp/a15_nav_${JOB_TAG}"
+CACHE_ROOT="${WORK_ROOT}/cache"
+STAGE_ROOT="${WORK_ROOT}/stage"
+OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
+GCS_DST="${GCS_DST:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/${RUN_ID}}"
+
+mkdir -p "${CACHE_ROOT}" "${STAGE_ROOT}" "${OUT_DIR}"
+
+# 1. Redirect ALL caches & temp dirs to compute-node /tmp
+export TMPDIR="${CACHE_ROOT}/tmp"
+export XDG_CACHE_HOME="${CACHE_ROOT}/xdg"
+export HF_HOME="${CACHE_ROOT}/hf"
+export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/hf/hub"
+export TORCH_HOME="${CACHE_ROOT}/torch"
+export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
+export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
+export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/project/community/jjyeung/gcloud}"
+export TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS=8
+export NCCL_DEBUG=WARN
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
+
+echo "[$(date -u +%FT%TZ)] Starting Nav E2E VLA on $(hostname -s) job=${JOB_TAG} arm=${ARM} steps=${STEPS} seed=${SEED}"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv
+df -h /tmp
+
+# 2. Enforce >= 250 GiB free on node-local /tmp
+FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
+if [ "${FREE_TMP_GIB:-0}" -lt 250 ]; then
+  echo "FATAL: /tmp has only ${FREE_TMP_GIB} GiB free (< 250 GiB required)" >&2
+  exit 1
+fi
+
+# 3. Stage R2R-CE 10% causal trajectory shards on node-local /tmp
+SHARD_DIR="${STAGE_ROOT}/r2rce_train_10pct_s0"
+SHARDS_GCS_URI="${SHARDS_GCS_URI:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_train_10pct_s0.tar.zst}"
+if [ -n "${LOCAL_SHARD_DIR:-}" ] && [ -f "${LOCAL_SHARD_DIR}/DONE.json" ]; then
+  SHARD_DIR="${LOCAL_SHARD_DIR}"
+elif [ ! -f "${SHARD_DIR}/DONE.json" ]; then
+  mkdir -p "${SHARD_DIR}"
+  echo "[$(date -u +%FT%TZ)] Staging R2R-CE 10% shards from ${SHARDS_GCS_URI} -> ${SHARD_DIR}"
+  gcloud storage cp "${SHARDS_GCS_URI}" "${STAGE_ROOT}/shards.tar.zst"
+  tar --zstd -xf "${STAGE_ROOT}/shards.tar.zst" -C "${SHARD_DIR}"
+fi
+[ -f "${SHARD_DIR}/index.json" ] && [ -f "${SHARD_DIR}/DONE.json" ] || { echo "FATAL: incomplete SHARD_DIR=${SHARD_DIR}" >&2; exit 2; }
+
+# 4. Stage frozen-lineage backbone checkpoint (`N0`, `N1`, or `V2`) cleanly into /tmp
+BASE_HF_DIR="${BASE_HF_DIR:-/project/community/jjyeung/cache/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a}"
+M544_TAR="${M544_TAR:-/project/community/jjyeung/okh7/i_bb09a77d/m.tar}"
+M544_PRE="${M544_PRE:-ap/8865619b/runs/469ddece/m544}"
+M544_ART="${M544_ART:-ap/93ccadab/m544/artifact.json}"
+M544_ART_SHA="${M544_ART_SHA:-1d6eeb28f51688c414cfe069d3d9da2f9308a4d8cc7b80261b14a5973c5f15ef}"
+
+INIT_CKPT="${STAGE_ROOT}/backbone_${ARM}"
+BACKBONE_TYPE="qwen35"
+
+case "${ARM}" in
+  N0)
+    mkdir -p "${INIT_CKPT}"
+    for f in "${BASE_HF_DIR}"/*; do cp -L "$f" "${INIT_CKPT}/$(basename "$f")"; done
+    ;;
+  N1)
+    mkdir -p "${INIT_CKPT}" "${STAGE_ROOT}/m544_extract"
+    for f in "${BASE_HF_DIR}"/*; do
+      bn="$(basename "$f")"
+      case "$bn" in model*.safetensors*) ;; *) cp -L "$f" "${INIT_CKPT}/${bn}" ;; esac
+    done
+    tar xf "${M544_TAR}" -C "${STAGE_ROOT}/m544_extract" "${M544_PRE}/full_weights" "${M544_ART}"
+    got_sha=$(sha256sum "${STAGE_ROOT}/m544_extract/${M544_ART}" | cut -d' ' -f1)
+    [ "${got_sha}" = "${M544_ART_SHA}" ] || { echo "REFUSED: m544 artifact sha ${got_sha} != ${M544_ART_SHA}" >&2; exit 4; }
+    [ ! -e "${STAGE_ROOT}/m544_extract/${M544_PRE}/heads.pt" ] || { echo "REFUSED: heads.pt extracted" >&2; exit 4; }
+    cp "${STAGE_ROOT}/m544_extract/${M544_PRE}/full_weights/"* "${INIT_CKPT}/"
+    cp "${STAGE_ROOT}/m544_extract/${M544_ART}" "${INIT_CKPT}/student_artifact.json"
+    ;;
+  V2)
+    BACKBONE_TYPE="spatial_v2"
+    : "${V2_GCS_URI:?Must set V2_GCS_URI=gs://... for ARM=V2}"
+    mkdir -p "${INIT_CKPT}"
+    gcloud storage cp -r "${V2_GCS_URI}/*" "${INIT_CKPT}/"
+    ;;
+  *)
+    echo "REFUSED: unknown ARM=${ARM} (expected N0|N1|V2)" >&2
+    exit 4
+    ;;
+esac
+
+# 5. Launch 4x H100 DeepSpeed ZeRO-3 bf16 training
+CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+export PYTHONPATH="${CODE_DIR}:$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
+DEEPSPEED_BIN="${DEEPSPEED_BIN:-$(command -v deepspeed)}"
+
+"${DEEPSPEED_BIN}" --num_gpus="${NGPUS:-4}" --master_port=29527 \
+  "${CODE_DIR}/train_nav_vla.py" \
+  --arm "${ARM}" \
+  --backbone-type "${BACKBONE_TYPE}" \
+  --init-ckpt "${INIT_CKPT}" \
+  --shard-dir "${SHARD_DIR}" \
+  --split-manifest "${CODE_DIR}/manifests/r2rce_g4_split_manifest.json" \
+  --out-dir "${OUT_DIR}" \
+  --deepspeed "${CODE_DIR}/ds_z3_nav.json" \
+  --trainable-scope full \
+  --gradient-checkpointing \
+  --steps "${STEPS}" \
+  --batch-size "${BATCH_SIZE}" \
+  --grad-accum "${GRAD_ACCUM}" \
+  --history-frames "${HISTORY_FRAMES}" \
+  --image-size "${IMAGE_SIZE}" \
+  --lm-lr "${LM_LR}" \
+  --head-lr "${HEAD_LR}" \
+  --aux-polar-weight "${AUX_POLAR_WEIGHT}" \
+  --warmup-steps "${WARMUP_STEPS}" \
+  --seed "${SEED}"
+
+rc=$?
+
+# 6. Upload consolidated offline bundle + logs to GCS before Slurm tears down /tmp
+if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
+  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
+  gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
+  gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
+  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST}"
+fi
+exit "${rc}"
