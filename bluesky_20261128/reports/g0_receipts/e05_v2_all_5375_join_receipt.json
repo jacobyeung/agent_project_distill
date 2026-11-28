@@ -1,0 +1,145 @@
+{
+  "status": "PASS",
+  "elapsed_sec": 6.134,
+  "merged_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/e05_v2_all_verified.jsonl",
+  "merged_sha256": "30e4063147336a18b53e3fa1fff5457f5fb4f06e7dd4d2996c4d5ad1d547ce96",
+  "merged_size_bytes": 24126327,
+  "source_shards_raw_rows": {
+    "v2_s1": 500,
+    "v2_s2": 2500,
+    "v2_s3": 2500
+  },
+  "raw_rows_sum": 5500,
+  "duplicates_removed": {
+    "by_row_id": 24,
+    "by_content": 0
+  },
+  "total_unique_rows": 5476,
+  "room_exclusion_guard_heldout_hits": 0,
+  "exclusion_sha256_values": [
+    "a86f177cc34fa9eea0eab2de80a4b80dea719fa55d8c79ef2f1da8dea71e111b"
+  ],
+  "max_contact_frames_len": 6,
+  "k1_train_total_captures": 233,
+  "join_stats_num_views_16": {
+    "total_e05_rows": 5476,
+    "matched": 5476,
+    "matched_captures": 213,
+    "rejected": 0,
+    "geometry_only": 20,
+    "rejection_reasons": {}
+  },
+  "join_stats_num_views_8": {
+    "total_e05_rows": 5476,
+    "matched": 5476,
+    "matched_captures": 213,
+    "rejected": 0,
+    "geometry_only": 20,
+    "rejection_reasons": {}
+  },
+  "tokenizer_source": "/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights",
+  "zero_tool_encoding_verified": {
+    "encoded_rows": 5476,
+    "tool_telemetry_leaks": 0,
+    "assistant_tokens_min": 8,
+    "assistant_tokens_max": 14,
+    "sequence_tokens_max": 63
+  },
+  "by_dataset": {
+    "arkitscenes": 1245,
+    "scannet": 1305,
+    "scannetpp": 2926
+  },
+  "by_task_family": {
+    "camera_motion_forward": 421,
+    "camera_motion_reversed": 414,
+    "chiral_direction_away": 546,
+    "chiral_direction_toward": 561,
+    "ego_polar_out_of_view_cam_k": 502,
+    "large_set_count_ge5": 511,
+    "metric_distance": 1189,
+    "multi_instance_disambig": 541,
+    "relative_size_neighbor_guard": 611,
+    "small_object_size_lt30cm": 180
+  },
+  "sampled_k1_getitem_checks": [
+    {
+      "capture_id": "arkitscenes/41069076",
+      "has_lm_target": true,
+      "supervised_label_tokens": 9,
+      "contact_frames_0idx": [
+        0,
+        5,
+        10,
+        19,
+        20,
+        23
+      ],
+      "sampled_frame_ids": [
+        0,
+        1,
+        5,
+        10,
+        19,
+        20,
+        23,
+        31
+      ],
+      "all_contact_frames_present": true,
+      "crop_k_hash": "c4cad8f01aefe071",
+      "timestamps_finite": true
+    },
+    {
+      "capture_id": "arkitscenes/41098061",
+      "has_lm_target": true,
+      "supervised_label_tokens": 12,
+      "contact_frames_0idx": [
+        0,
+        5,
+        10,
+        15,
+        16,
+        20
+      ],
+      "sampled_frame_ids": [
+        0,
+        1,
+        5,
+        10,
+        15,
+        16,
+        20,
+        31
+      ],
+      "all_contact_frames_present": true,
+      "crop_k_hash": "c4cad8f01aefe071",
+      "timestamps_finite": true
+    },
+    {
+      "capture_id": "arkitscenes/41098085",
+      "has_lm_target": true,
+      "supervised_label_tokens": 9,
+      "contact_frames_0idx": [
+        0,
+        5,
+        7,
+        10,
+        23,
+        24
+      ],
+      "sampled_frame_ids": [
+        0,
+        1,
+        5,
+        7,
+        10,
+        23,
+        24,
+        31
+      ],
+      "all_contact_frames_present": true,
+      "crop_k_hash": "4d7b4f8ccb8c1e71",
+      "timestamps_finite": true
+    }
+  ]
+}
