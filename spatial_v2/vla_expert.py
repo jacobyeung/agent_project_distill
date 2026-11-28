@@ -155,12 +155,15 @@ class FlowExpert(nn.Module):
         memory_cache: FlowMemoryCache,
         t_goal: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        t_emb = self.time_mlp(_sinusoidal_time_embedding(flow_t, self.time_freqs, self.cfg.d_model))
-        prop_tok = self.proprio_proj(proprio).unsqueeze(1)
+        w_dtype = self.action_in.weight.dtype
+        noisy_a = noisy_actions.to(w_dtype)
+        prop_in = proprio.to(w_dtype)
+        t_emb = self.time_mlp(_sinusoidal_time_embedding(flow_t.to(w_dtype), self.time_freqs, self.cfg.d_model))
+        prop_tok = self.proprio_proj(prop_in).unsqueeze(1)
         if t_goal is not None:
-            g_vec = self._encode_subgoal(t_goal).to(proprio.dtype)
-            prop_tok = prop_tok + (self.subgoal_gate.to(proprio.dtype) * self.subgoal_proj(g_vec)).unsqueeze(1)
-        act_tok = self.action_in(noisy_actions) + self.action_pos[:, : noisy_actions.shape[1], :].to(noisy_actions.dtype)
+            g_vec = self._encode_subgoal(t_goal).to(w_dtype)
+            prop_tok = prop_tok + (self.subgoal_gate.to(w_dtype) * self.subgoal_proj(g_vec)).unsqueeze(1)
+        act_tok = self.action_in(noisy_a) + self.action_pos[:, : noisy_a.shape[1], :].to(w_dtype)
         x = torch.cat([prop_tok, act_tok], dim=1)
         for blk, kv in zip(self.blocks, memory_cache.layer_kvs):
             x = blk(x, t_emb=t_emb, kv_cache=kv, memory_mask=memory_cache.memory_mask)
@@ -315,8 +318,15 @@ class QwenOFTHead(nn.Module):
             memory_mask=memory_mask,
             detach_backbone=detach_backbone,
         )
-        assert dist_out.actions_mean is not None
-        l_act = F.smooth_l1_loss(dist_out.actions_mean.float(), actions_gt.float())
+        assert dist_out.actions_mean is not None and dist_out.actions_log_std is not None
+        mean = dist_out.actions_mean.float()
+        log_std = dist_out.actions_log_std.float()
+        target = actions_gt.float()
+        l_l1 = F.smooth_l1_loss(mean, target)
+        # Heteroscedastic Gaussian NLL supervises `action_log_std_head` directly from action_loss
+        inv_var = torch.exp(-2.0 * log_std)
+        l_nll = 0.5 * ((target - mean).pow(2) * inv_var + 2.0 * log_std).mean()
+        l_act = l_l1 + 0.1 * l_nll
         return l_act, dist_out
 
 

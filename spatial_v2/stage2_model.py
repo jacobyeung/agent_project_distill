@@ -26,16 +26,19 @@ Architecture contract:
 
 from __future__ import annotations
 
+import json
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
+from safetensors.torch import load_file as safetensors_load_file
+from safetensors.torch import save_file as safetensors_save_file
 from torch.utils.checkpoint import checkpoint
 from transformers.masking_utils import create_causal_mask
 from transformers.models.qwen3_5.configuration_qwen3_5 import (
@@ -46,6 +49,7 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import (
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from .arm_c_loader import (
+    DEFAULT_DA3_ARCH_CONFIG,
     DEFAULT_DA3_DIR,
     ArmCLoadManifest,
     ArmCPretrainedTrunk,
@@ -96,27 +100,55 @@ VLAHeadMode = Literal["none", "qwen_oft", "flow_expert", "nav_head"]
 
 
 # ---------------------------------------------------------------------------
-# Strict 48-Tensor GatedDeltaNet FP32 Enforcement & Dtype Manifest
+# Strict FP32 Protection (72 GatedDeltaNet Params + Rotary inv_freq + Geometry)
+# & Uniform-Dtype FSDP2 Mixed-Precision Sharding (P0.3 & P0.4)
 # ---------------------------------------------------------------------------
+
+_DELTANET_FP32_SUFFIXES = (
+    "linear_attn.A_log",
+    "linear_attn.dt_bias",
+    "linear_attn.norm.weight",
+)
+
+
+def is_gated_deltanet_fp32_param(name: str) -> bool:
+    return any(s in name for s in _DELTANET_FP32_SUFFIXES)
 
 
 def collect_fp32_dtype_manifest(model: nn.Module) -> Dict[str, str]:
-    """Collect dtype strings for all GatedDeltaNet `linear_attn.{A_log, norm.weight}` tensors."""
+    """Collect dtype strings for ALL Qwen3.5 GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}` params."""
     manifest: Dict[str, str] = {}
     for name, p in model.named_parameters():
-        if "linear_attn.A_log" in name or "linear_attn.norm.weight" in name:
+        if is_gated_deltanet_fp32_param(name):
             manifest[name] = str(p.dtype)
+    return manifest
+
+
+def collect_all_fp32_protected_manifest(model: nn.Module) -> Dict[str, str]:
+    """Collect dtypes for GatedDeltaNet params, rotary inv_freq buffers, and FP32 geometry submodules."""
+    manifest = collect_fp32_dtype_manifest(model)
+    for name, buf in model.named_buffers():
+        if name.endswith("rotary_emb.inv_freq") or name.endswith("rotary_pos_emb.inv_freq"):
+            manifest[f"buffer:{name}"] = str(buf.dtype)
+    front = getattr(model, "frontend", None)
+    if front is not None and hasattr(front, "fp32_geometry_submodules"):
+        for sub_name, sub in front.fp32_geometry_submodules():
+            for pname, p in sub.named_parameters():
+                manifest[f"frontend.{sub_name}.{pname}"] = str(p.dtype)
     return manifest
 
 
 def verify_gated_deltanet_fp32(
     model: nn.Module,
-    expected_count: Optional[int] = 48,
+    expected_count: Optional[int] = 72,
+    check_rotary_buffers: bool = True,
+    check_geometry_heads: bool = True,
 ) -> Tuple[int, List[str]]:
-    """Verify every Qwen3.5 GatedDeltaNet `linear_attn.{A_log, norm.weight}` parameter is strict fp32.
+    """Verify Qwen3.5 GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}`, rotary `inv_freq`,
+    and native FP32 geometry submodules are strict `torch.float32`.
 
-    Raises `RuntimeError` if any tensor drifted out of `torch.float32` or if `expected_count`
-    does not match (default 48 = 24 linear_attn layers x 2 tensors in Qwen3.5-9B 32L).
+    Default `expected_count=72` = 24 `linear_attn` layers x 3 protected params (`A_log`, `dt_bias`, `norm.weight`)
+    in Qwen3.5-9B 32L.
     """
     manifest = collect_fp32_dtype_manifest(model)
     bad = [k for k, dt in manifest.items() if dt != "torch.float32"]
@@ -126,10 +158,176 @@ def verify_gated_deltanet_fp32(
         )
     if expected_count is not None and len(manifest) != expected_count:
         raise RuntimeError(
-            f"Expected {expected_count} GatedDeltaNet fp32 tensors (`linear_attn.A_log` & "
-            f"`linear_attn.norm.weight`), found {len(manifest)}."
+            f"Expected {expected_count} GatedDeltaNet fp32 tensors (`linear_attn.A_log`, "
+            f"`linear_attn.dt_bias`, `linear_attn.norm.weight`), found {len(manifest)}."
         )
+
+    if check_rotary_buffers:
+        bad_bufs: List[str] = []
+        for name, buf in model.named_buffers():
+            if (name.endswith("rotary_emb.inv_freq") or name.endswith("rotary_pos_emb.inv_freq")) and buf.dtype != torch.float32:
+                bad_bufs.append(f"{name}={buf.dtype}")
+        if bad_bufs:
+            raise RuntimeError(f"Rotary inv_freq fp32 invariant violated: {bad_bufs}")
+
+    if check_geometry_heads:
+        front = getattr(model, "frontend", None)
+        if front is not None and hasattr(front, "fp32_geometry_submodules"):
+            bad_geo: List[str] = []
+            for sub_name, sub in front.fp32_geometry_submodules():
+                for pname, p in sub.named_parameters():
+                    if p.dtype != torch.float32:
+                        bad_geo.append(f"frontend.{sub_name}.{pname}={p.dtype}")
+            if bad_geo:
+                raise RuntimeError(f"FP32 geometry submodule invariant violated on {len(bad_geo)} params: {bad_geo[:8]}")
+
     return len(manifest), sorted(manifest.keys())
+
+
+_PYTREE_DATACLASSES_REGISTERED = False
+
+
+def _register_fsdp2_pytree_dataclasses() -> None:
+    """Register Spatial-V2 output dataclasses and `addict.Dict` (returned by DA3 `DualDPT`) as PyTorch
+    PyTree nodes so FSDP2 (`fully_shard`) and non-reentrant activation checkpointing attach backward
+    unshard hooks to every nested tensor field."""
+    global _PYTREE_DATACLASSES_REGISTERED
+    if _PYTREE_DATACLASSES_REGISTERED:
+        return
+    from torch.utils._pytree import SUPPORTED_NODES, register_dataclass, register_pytree_node
+
+    for dc_cls in (
+        ArmCTrunkOutput,
+        GeoDepthOutput,
+        GeoPoseOutput,
+        NativeGeometryOutput,
+        GeoSlotStreamState,
+        GeoControlSlotsOutput,
+        FrontendOutput,
+        ActionDistributionOutput,
+        Stage2ForwardOutput,
+    ):
+        if dc_cls not in SUPPORTED_NODES:
+            register_dataclass(dc_cls)
+
+    try:
+        from addict import Dict as AddictDict  # type: ignore[import-not-found]
+
+        if AddictDict not in SUPPORTED_NODES:
+            register_pytree_node(
+                AddictDict,
+                lambda d: (list(d.values()), list(d.keys())),
+                lambda values, keys: AddictDict(zip(keys, values)),
+            )
+    except Exception:
+        pass
+
+    _PYTREE_DATACLASSES_REGISTERED = True
+
+
+def apply_fsdp2_mixed_precision(
+    model: nn.Module,
+    mesh: Optional[object] = None,
+    reshard_after_forward: bool = True,
+) -> Dict[str, int]:
+    """Shard `SpatialV2Stage2Model` with PyTorch FSDP2 (`fully_shard`) preserving uniform dtype per FSDPParamGroup.
+
+    Separates FP32-protected modules (`linear_attn.{A_log, dt_bias, norm.weight}` and FP32 geometry heads
+    `da3.cam_dec`, `da3.head`/`rel_dpt`, `depth_head`, `pose_head`, `geo_slots`) into dedicated FP32
+    `MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False)`
+    groups while sharding all BF16 weights with `MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)`.
+
+    Zero parameter-key renaming; zero BF16 downcast of protected FP32 tensors inside forward().
+    """
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    _register_fsdp2_pytree_dataclasses()
+
+    if hasattr(model, "enforce_gated_deltanet_fp32"):
+        model.enforce_gated_deltanet_fp32()
+
+    # Never downcast FP32 inputs (e.g., Qwen3.5 vision/text rotary (cos, sin) embeddings, masks, or
+    # geometry metadata) inside FSDP2 pre-forward hooks; autocast handles BF16 compute while
+    # preserving exact parity between FSDP2 training and cold-reloaded BF16 deployment!
+    bf16_mp = MixedPrecisionPolicy(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=False,
+    )
+    bf16_nocast_mp = bf16_mp
+    fp32_mp = MixedPrecisionPolicy(
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=False,
+    )
+    fsdp_kw: Dict[str, Any] = {"reshard_after_forward": reshard_after_forward}
+    if mesh is not None:
+        fsdp_kw["mesh"] = mesh
+
+    counts = {"bf16_groups": 0, "fp32_groups": 0}
+
+    def _shard(mod: nn.Module, mp: MixedPrecisionPolicy, key: str) -> None:
+        fully_shard(mod, mp_policy=mp, **fsdp_kw)
+        counts[key] += 1
+
+    # 1. Qwen3.5 language model layers: split each linear_attn into BF16 child projections + FP32 core
+    lm = getattr(model, "lm", None)
+    if lm is not None and hasattr(lm, "model") and hasattr(lm.model, "language_model"):
+        lm_text = lm.model.language_model
+        for layer in lm_text.layers:
+            lin = getattr(layer, "linear_attn", None)
+            if lin is not None:
+                for child_name, child in lin.named_children():
+                    child_params = list(child.parameters())
+                    if not child_params:
+                        continue
+                    child_dtypes = {p.dtype for p in child_params}
+                    if child_dtypes == {torch.bfloat16}:
+                        _shard(child, bf16_mp, "bf16_groups")
+                    elif child_dtypes == {torch.float32}:
+                        # Keep FP32 children (e.g., norm) sharded in FP32
+                        _shard(child, fp32_mp, "fp32_groups")
+                    else:
+                        raise RuntimeError(
+                            f"Unexpected mixed dtypes in linear_attn.{child_name}: {child_dtypes}"
+                        )
+                # Remaining direct params on `lin` are strictly FP32 (`A_log`, `dt_bias`)
+                _shard(lin, fp32_mp, "fp32_groups")
+            _shard(layer, bf16_mp, "bf16_groups")
+
+        # Visual encoder blocks (all BF16)
+        visual = getattr(lm.model, "visual", None)
+        if visual is not None and hasattr(visual, "blocks"):
+            for blk in visual.blocks:
+                if any(True for _ in blk.parameters()):
+                    _shard(blk, bf16_mp, "bf16_groups")
+
+    # 2. Frontend: shard FP32 geometry heads FIRST, then BF16 trunk blocks & frontend container
+    front = getattr(model, "frontend", None)
+    if front is not None:
+        if hasattr(front, "fp32_geometry_submodules"):
+            for _, geo_sub in front.fp32_geometry_submodules():
+                if any(True for _ in geo_sub.parameters()):
+                    _shard(geo_sub, fp32_mp, "fp32_groups")
+        trunk = getattr(front, "trunk", None)
+        if trunk is not None:
+            # Shard DA3 ViT-G/14 backbone blocks in BF16 when present
+            da3_mod = getattr(trunk, "da3", None)
+            vit_blocks = None
+            if da3_mod is not None and hasattr(da3_mod, "backbone") and hasattr(da3_mod.backbone, "pretrained"):
+                vit_blocks = getattr(da3_mod.backbone.pretrained, "blocks", None)
+            elif hasattr(trunk, "blocks"):
+                vit_blocks = trunk.blocks
+            if vit_blocks is not None:
+                for blk in vit_blocks:
+                    if any(True for _ in blk.parameters()):
+                        _shard(blk, bf16_mp, "bf16_groups")
+        if any(True for _ in front.parameters()):
+            _shard(front, bf16_nocast_mp, "bf16_groups")
+
+    # 3. Root model: all remaining unsharded params are BF16 (preserve FP32 K_supplied/timestamps/world_to_base_T inputs!)
+    _shard(model, bf16_nocast_mp, "bf16_groups")
+    return counts
 
 try:
     from liger_kernel.transformers.fused_linear_cross_entropy import (  # type: ignore[import-not-found]
@@ -280,6 +478,7 @@ class CorrespStemFrontend(nn.Module):
         gradient_checkpointing: bool = True,
         tiny: bool = False,
         freeze_encoder: bool = False,
+        allow_compact_fallback: bool = False,
     ) -> None:
         super().__init__()
         self.epi_cfg = epi_cfg
@@ -289,12 +488,27 @@ class CorrespStemFrontend(nn.Module):
         self.tiny = tiny
 
         use_real_dinov2 = False
+        import_err: Optional[Exception] = None
         if (not tiny) and da3_ckpt is not None and os.path.isfile(str(da3_ckpt)):
             try:
+                _ensure_da3_importable()
                 import depth_anything_3  # noqa: F401
                 use_real_dinov2 = True
-            except ImportError:
+            except Exception as exc:
+                import_err = exc
                 use_real_dinov2 = False
+
+        if (not tiny) and (not use_real_dinov2) and (not allow_compact_fallback):
+            if import_err is not None:
+                raise ImportError(
+                    f"CorrespStemFrontend refuses silent tiny fallback when tiny=False "
+                    f"(depth_anything_3 import failed: {import_err})."
+                ) from import_err
+            raise FileNotFoundError(
+                f"CorrespStemFrontend refuses silent tiny fallback when tiny=False "
+                f"(da3_ckpt={da3_ckpt!r} missing). Pass a valid DA3 checkpoint, set tiny=True for unit tests, "
+                f"or pass allow_compact_fallback=True explicitly."
+            )
 
         self.encoder = DA3CorrespStemEncoder(
             out_layers=(7, 15, 23),
@@ -568,9 +782,27 @@ class DA3NestedBridge(nn.Module):
         hm, wm = h2 // 2, w2 // 2
 
         if self.use_real_da3:
-            feats, _ = self.backbone(rgb_da3)
-            patch_toks = feats[0][0].reshape(bsz, n_views, h2 * w2, self.da3_cat_dim)
-            cam_toks = feats[0][1].reshape(bsz, n_views, self.da3_cat_dim)
+            vm = viewset.view_mask
+            if vm is None or bool(vm.bool().all()):
+                feats, _ = self.backbone(rgb_da3)
+                patch_toks = feats[0][0].reshape(bsz, n_views, h2 * w2, self.da3_cat_dim)
+                cam_toks = feats[0][1].reshape(bsz, n_views, self.da3_cat_dim)
+            else:
+                vm_b = vm.bool()
+                out_dtype = self.fine_proj.weight.dtype
+                patch_toks = torch.zeros(
+                    (bsz, n_views, h2 * w2, self.da3_cat_dim), device=rgb_da3.device, dtype=out_dtype
+                )
+                cam_toks = torch.zeros(
+                    (bsz, n_views, self.da3_cat_dim), device=rgb_da3.device, dtype=out_dtype
+                )
+                for b in range(bsz):
+                    v_idx = vm_b[b].nonzero(as_tuple=False).squeeze(-1)
+                    if v_idx.numel() == 0:
+                        continue
+                    sub_feats, _ = self.backbone(rgb_da3[b : b + 1, v_idx])
+                    patch_toks[b, v_idx] = sub_feats[0][0].reshape(v_idx.numel(), h2 * w2, self.da3_cat_dim).to(out_dtype)
+                    cam_toks[b, v_idx] = sub_feats[0][1].reshape(v_idx.numel(), self.da3_cat_dim).to(out_dtype)
         else:
             patch_toks, cam_toks, h2, w2 = self.backbone(rgb_da3, view_mask=viewset.view_mask)
 
@@ -640,6 +872,7 @@ class ArmCNativeFrontend(nn.Module):
         geo_slots_cfg: GeoControlSlotsConfig,
         lm_hidden_size: int,
         da3_ckpt: Optional[str | Path] = DEFAULT_DA3_DIR,
+        da3_arch_config: Optional[Dict[str, Any]] = None,
         arm_c_ckpt: Optional[str | Path] = None,
         trunk_mode: Literal["last4", "lora16", "frozen"] = "last4",
         rope_max_coord: int = 27,
@@ -664,6 +897,8 @@ class ArmCNativeFrontend(nn.Module):
                 hidden_size=epi_cfg.vit_hidden_size,
                 num_heads=epi_cfg.num_heads,
                 patch_size=14,
+                trunk_mode=trunk_mode,
+                lora_rank=min(lora_rank, max(2, epi_cfg.vit_hidden_size // 4)),
             )
             self.load_manifest = self.trunk.load_manifest
             d_in = self.trunk.d_cat
@@ -671,6 +906,7 @@ class ArmCNativeFrontend(nn.Module):
             da3_src = da3_ckpt if da3_ckpt is not None else DEFAULT_DA3_DIR
             self.trunk = ArmCPretrainedTrunk(
                 da3_path=da3_src,
+                da3_arch_config=da3_arch_config,
                 delta_ckpt=None,
                 trunk_mode=trunk_mode,
                 rope_max_coord=rope_max_coord,
@@ -737,18 +973,116 @@ class ArmCNativeFrontend(nn.Module):
 
         self.fusion_gate = nn.Parameter(torch.zeros(1))
 
-        if arm_c_ckpt is not None and str(arm_c_ckpt) != "" and os.path.isfile(str(arm_c_ckpt)):
+        # P0.2: Fail closed if an explicit arm_c_ckpt path was provided and is missing!
+        if arm_c_ckpt is not None and str(arm_c_ckpt) != "":
+            if not os.path.isfile(str(arm_c_ckpt)):
+                raise FileNotFoundError(
+                    f"Explicit arm_c_ckpt path does not exist (refusing silent skip): {arm_c_ckpt!r}"
+                )
             self.load_arm_c_checkpoint(arm_c_ckpt)
 
+    def fp32_geometry_submodules(self) -> List[Tuple[str, nn.Module]]:
+        """All geometry/camera/depth/slot submodules whose storage & compute MUST stay strict fp32."""
+        subs: List[Tuple[str, nn.Module]] = []
+        if hasattr(self.trunk, "fp32_protected_submodules"):
+            for idx, item in enumerate(self.trunk.fp32_protected_submodules()):
+                if isinstance(item, tuple) and len(item) == 2:
+                    sub_name, sub_mod = item
+                    subs.append((f"trunk.{sub_name}", sub_mod))
+                elif isinstance(item, nn.Module):
+                    # Resolve attribute name inside self.trunk if possible
+                    resolved = f"fp32_sub_{idx}"
+                    for cand_name, cand_mod in self.trunk.named_modules():
+                        if cand_mod is item and cand_name:
+                            resolved = cand_name
+                            break
+                    subs.append((f"trunk.{resolved}", item))
+        subs.append(("depth_head", self.depth_head))
+        subs.append(("pose_head", self.pose_head))
+        if self.geo_slots is not None:
+            subs.append(("geo_slots", self.geo_slots))
+        return subs
+
+    def _snapshot_fp32_geometry(self) -> List[Tuple[nn.Parameter, torch.Tensor]]:
+        saved: List[Tuple[nn.Parameter, torch.Tensor]] = []
+        for _, sub in self.fp32_geometry_submodules():
+            for p in sub.parameters():
+                saved.append((p, p.data.float().clone()))
+        return saved
+
+    def _restore_fp32_geometry(self, saved: List[Tuple[nn.Parameter, torch.Tensor]]) -> None:
+        for p, orig_fp32 in saved:
+            p.data = orig_fp32.to(device=p.device, dtype=torch.float32)
+
+    def enforce_fp32_geometry(self) -> "ArmCNativeFrontend":
+        for _, sub in self.fp32_geometry_submodules():
+            for p in sub.parameters():
+                if p.dtype != torch.float32:
+                    p.data = p.data.to(dtype=torch.float32)
+            for b_name, buf in list(sub.named_buffers()):
+                if buf is not None and buf.is_floating_point() and buf.dtype != torch.float32:
+                    # Navigate parent module for nested buffers
+                    parts = b_name.split(".")
+                    parent = sub
+                    for part in parts[:-1]:
+                        parent = getattr(parent, part)
+                    parent._buffers[parts[-1]] = buf.to(dtype=torch.float32)
+        return self
+
+    def to(self, *args, **kwargs) -> "ArmCNativeFrontend":
+        saved = self._snapshot_fp32_geometry()
+        super().to(*args, **kwargs)
+        self._restore_fp32_geometry(saved)
+        return self.enforce_fp32_geometry()
+
+    def bfloat16(self) -> "ArmCNativeFrontend":
+        saved = self._snapshot_fp32_geometry()
+        super().bfloat16()
+        self._restore_fp32_geometry(saved)
+        return self.enforce_fp32_geometry()
+
+    def half(self) -> "ArmCNativeFrontend":
+        saved = self._snapshot_fp32_geometry()
+        super().half()
+        self._restore_fp32_geometry(saved)
+        return self.enforce_fp32_geometry()
+
     def load_arm_c_checkpoint(self, ckpt_path: str | Path) -> ArmCLoadManifest:
-        """Load trained Stage-1A Arm C checkpoint (`train_arm_c.py` format) with strict key checks."""
+        """Load trained Stage-1A Arm C (`train_arm_c.py`) or Stage-1B native checkpoint with strict trunk checks."""
         if not isinstance(self.trunk, ArmCPretrainedTrunk):
             raise RuntimeError("Cannot load real Arm C checkpoint into TinyArmCTrunk.")
+        self.enforce_fp32_geometry()
+
+        # Stage-1A `train_arm_c.py` checkpoints store `vlm_bridge.*` and Stage-1A `ArmCGeoDepthHead`/`ArmCGeoPoseHead`
+        # (different schema/hidden width from Stage-1B `NativeMetricDepthHead`/`NativePoseScaleGravityHead`).
+        # Only bind `aux_modules` when the checkpoint's depth_head/pose_head schema matches Stage-1B native heads;
+        # otherwise strictly verify & load ALL `da3.*` trunk delta keys and defer Stage-1A heads cleanly.
+        raw_obj = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        raw_sd = raw_obj.get("trainable_state_dict", raw_obj.get("model_state_dict", raw_obj)) if isinstance(raw_obj, dict) else {}
+        depth_sd = self.depth_head.state_dict()
+        pose_sd = self.pose_head.state_dict()
+
+        def _has_legacy_head_incompat(sd: Dict[str, Any]) -> bool:
+            if any(k.startswith("vlm_bridge.") for k in sd.keys()):
+                return True
+            for pfx, target_sd in (("depth_head.", depth_sd), ("pose_head.", pose_sd)):
+                for raw_k, t in sd.items():
+                    norm_k = raw_k[len("model.") :] if raw_k.startswith("model.") else raw_k
+                    if norm_k.startswith(pfx) and torch.is_tensor(t):
+                        sub_k = norm_k[len(pfx) :]
+                        if sub_k not in target_sd or tuple(t.shape) != tuple(target_sd[sub_k].shape):
+                            return True
+            return False
+
+        is_stage1a_schema = isinstance(raw_sd, dict) and _has_legacy_head_incompat(raw_sd)
+        aux_mods = None if is_stage1a_schema else {"depth_head": self.depth_head, "pose_head": self.pose_head}
+
         manifest = self.trunk.load_arm_c_delta(
-            ckpt_path=ckpt_path,
-            aux_modules={"depth_head": self.depth_head, "pose_head": self.pose_head},
+            delta_ckpt=ckpt_path,
+            aux_modules=aux_mods,
             strict_trunk_keys=True,
         )
+        self.enforce_fp32_geometry()
         self.load_manifest = manifest
         return manifest
 
@@ -767,6 +1101,7 @@ class ArmCNativeFrontend(nn.Module):
         rgb_da3: torch.Tensor,
         viewset: ViewSetBatch,
         text_embeds: Optional[torch.Tensor] = None,
+        text_attention_mask: Optional[torch.Tensor] = None,
         K_supplied: Optional[torch.Tensor] = None,
         K_ref_hw: Optional[Tuple[int, int]] = None,
         fk_baseline_m: Optional[torch.Tensor] = None,
@@ -779,8 +1114,8 @@ class ArmCNativeFrontend(nn.Module):
         bsz, n_views = rgb_da3.shape[:2]
         vm = viewset.view_mask
 
-        # 1. Exact Arm C trunk (calibrated RoPE + CameraDec + relative DualDPT)
-        trunk_out = self.trunk(rgb_da3, streaming_causal=streaming_causal)
+        # 1. Exact Arm C trunk (calibrated RoPE + CameraDec + relative DualDPT + view_mask isolation)
+        trunk_out = self.trunk(rgb_da3, streaming_causal=streaming_causal, view_mask=vm)
         h2, w2 = trunk_out.grid_hw
         hm, wm = h2 // 2, w2 // 2
 
@@ -796,7 +1131,7 @@ class ArmCNativeFrontend(nn.Module):
             streaming_causal=streaming_causal,
         )
 
-        # 3. Live end-to-end GeoControlSlots (K=32: 1 cam/scale + 31 entities)
+        # 3. Live end-to-end GeoControlSlots (K=32: 1 cam/scale + 31 entities; strictly prompt-only text!)
         slots_out: Optional[GeoControlSlotsOutput] = None
         if self.use_geo_slots and self.geo_slots is not None:
             slots_out = self.geo_slots(
@@ -804,7 +1139,9 @@ class ArmCNativeFrontend(nn.Module):
                 patch_tokens=trunk_out.patch_tokens,
                 geo_out=geo_out,
                 text_embeds=text_embeds,
+                text_attention_mask=text_attention_mask,
                 view_mask=vm,
+                timestamps=viewset.timestamps,
                 world_to_base_T=world_to_base_T,
                 base_transform_valid=base_transform_valid,
                 prev_state=prev_slot_state,
@@ -1005,6 +1342,8 @@ class SpatialV2Stage2Model(nn.Module):
         init_ckpt: Optional[str | Path] = None,
         qwen_visual_ckpt: Optional[str | Path] = DEFAULT_QWEN_VISUAL_CKPT,
         da3_ckpt: Optional[str | Path] = DEFAULT_DA3_CKPT,
+        da3_arch_config: Optional[Dict[str, Any]] = None,
+        qwen_config: Optional[Qwen3_5Config] = None,
         stage1a_ckpt: Optional[str | Path] = None,
         arm_c_ckpt: Optional[str | Path] = None,
         teacher_dim: int = 3072,
@@ -1021,8 +1360,12 @@ class SpatialV2Stage2Model(nn.Module):
         use_geo_slots: bool = True,
         depth_fov_norm: bool = True,
         use_scale_anchor: bool = True,
+        use_4d_flow: bool = True,
         use_vla_aux: bool = False,
         vla_head_mode: VLAHeadMode = "none",
+        vla_chunk_size: Optional[int] = None,
+        vla_action_dim: Optional[int] = None,
+        vla_proprio_dim: Optional[int] = None,
         detach_vla_backbone: bool = False,
         allow_compact_fallback: bool = False,
         skip_pretrained_load: bool = False,
@@ -1053,6 +1396,7 @@ class SpatialV2Stage2Model(nn.Module):
         self.tap_layers = tuple(tap_layers)
         self.slot_inject_layers = tuple(slot_inject_layers)
         self.freeze_scale_donor = freeze_scale_donor
+        self.freeze_qwen_vision = freeze_qwen_vision
         self.arm_c_trunk_mode = arm_c_trunk_mode
         self.rope_max_coord = rope_max_coord
         self.lora_rank = lora_rank
@@ -1062,9 +1406,11 @@ class SpatialV2Stage2Model(nn.Module):
         self.use_geo_slots = bool(use_geo_slots and frontend == "arm_c_native")
         self.depth_fov_norm = bool(depth_fov_norm)
         self.use_scale_anchor = bool(use_scale_anchor)
+        self.use_4d_flow = bool(use_4d_flow)
         self.use_vla_aux = bool(use_vla_aux)
         self.vla_head_mode: VLAHeadMode = vla_head_mode
         self.detach_vla_backbone = bool(detach_vla_backbone)
+        self.teacher_dim = int(teacher_dim)
         self.lm_loss_weight = lm_loss_weight
         self.geo_loss_weight = geo_loss_weight
         self.sf2_loss_weight = sf2_loss_weight
@@ -1081,12 +1427,20 @@ class SpatialV2Stage2Model(nn.Module):
             self.cfg.geo_heads.flow_horizons = (-1, 1, 4, 16)
             self.cfg.flow_expert.detach_backbone = self.detach_vla_backbone
             self.cfg.flow_expert.ca_gate_init = 0.1
+            if vla_chunk_size is not None:
+                self.cfg.flow_expert.chunk_size = int(vla_chunk_size)
+            if vla_action_dim is not None:
+                self.cfg.flow_expert.action_dim = int(vla_action_dim)
+            if vla_proprio_dim is not None:
+                self.cfg.flow_expert.proprio_dim = int(vla_proprio_dim)
             self.native_depth_cfg = NativeDepthConfig(
                 d_in=self.cfg.epi.vit_hidden_size * 2,
                 d_hidden=64,
                 flow_horizons=(-1, 1, 4, 16),
                 depth_fov_norm=self.depth_fov_norm,
                 use_scale_anchor=self.use_scale_anchor,
+                use_4d_flow=self.use_4d_flow,
+                rope_max_coord=self.rope_max_coord,
             )
             self.geo_slots_cfg = GeoControlSlotsConfig(
                 num_slots=32,
@@ -1110,6 +1464,13 @@ class SpatialV2Stage2Model(nn.Module):
             )
         else:
             enc_dim = 1024 if frontend == "corresp_stem" else 3072
+            flow_cfg = FlowExpertConfig(
+                chunk_size=int(vla_chunk_size) if vla_chunk_size is not None else 16,
+                action_dim=int(vla_action_dim) if vla_action_dim is not None else 7,
+                proprio_dim=int(vla_proprio_dim) if vla_proprio_dim is not None else 14,
+                detach_backbone=self.detach_vla_backbone,
+                ca_gate_init=0.1,
+            )
             self.cfg = SpatialV2Config(
                 l_geo=16,
                 stem_type="epi_adapter",
@@ -1141,7 +1502,7 @@ class SpatialV2Stage2Model(nn.Module):
                     probe_hidden_dim=1024,
                     gram_num_samples=512,
                 ),
-                flow_expert=FlowExpertConfig(detach_backbone=self.detach_vla_backbone, ca_gate_init=0.1),
+                flow_expert=flow_cfg,
                 loss_weights=LossWeightsConfig(),
             )
             self.native_depth_cfg = NativeDepthConfig(
@@ -1150,6 +1511,8 @@ class SpatialV2Stage2Model(nn.Module):
                 flow_horizons=(-1, 1, 4, 16),
                 depth_fov_norm=self.depth_fov_norm,
                 use_scale_anchor=self.use_scale_anchor,
+                use_4d_flow=self.use_4d_flow,
+                rope_max_coord=self.rope_max_coord,
             )
             self.geo_slots_cfg = GeoControlSlotsConfig(
                 num_slots=32,
@@ -1165,35 +1528,63 @@ class SpatialV2Stage2Model(nn.Module):
                 vla_head_mode=self.vla_head_mode,
                 d_model=512,
                 num_heads=8,
-                chunk_size=16,
-                action_dim=7,
-                proprio_dim=14,
+                chunk_size=flow_cfg.chunk_size,
+                action_dim=flow_cfg.action_dim,
+                proprio_dim=flow_cfg.proprio_dim,
                 tap_layers=(12, 16, 24),
                 detach_backbone=self.detach_vla_backbone,
             )
 
         # 2. Initialize Qwen3.5-9B Backbone (`step-544` / base `Qwen3.5-9B` OR synthetic exact 9B config)
-        qwen_cfg = build_qwen35_config(tiny=tiny)
+        qwen_cfg = qwen_config if qwen_config is not None else build_qwen35_config(tiny=tiny)
         prev_dtype = torch.get_default_dtype()
         try:
             if param_dtype is not None:
                 torch.set_default_dtype(param_dtype)
             if init_ckpt is not None and str(init_ckpt).lower() not in ("", "none", "synthetic"):
                 ckpt_p = Path(str(init_ckpt))
+                if not ckpt_p.exists():
+                    raise FileNotFoundError(
+                        f"Explicit init_ckpt path does not exist (refusing silent random init): {ckpt_p}"
+                    )
                 if ckpt_p.is_dir():
-                    self.lm = Qwen3_5ForConditionalGeneration.from_pretrained(
+                    self.lm, loading_info = Qwen3_5ForConditionalGeneration.from_pretrained(
                         str(ckpt_p),
                         torch_dtype=param_dtype or torch.bfloat16,
+                        local_files_only=True,
+                        output_loading_info=True,
                     )
+                    tied_embeds = bool(getattr(self.lm.config, "tie_word_embeddings", False))
+                    bad_missing = [
+                        k
+                        for k in loading_info.get("missing_keys", [])
+                        if not k.endswith(".inv_freq")
+                        and not (tied_embeds and k == "lm_head.weight")
+                    ]
+                    bad_mismatched = list(loading_info.get("mismatched_keys", []))
+                    if bad_missing or bad_mismatched:
+                        raise RuntimeError(
+                            f"Refusing incomplete Qwen3.5 pretrained directory {ckpt_p}: "
+                            f"missing={len(bad_missing)} ({bad_missing[:8]}), "
+                            f"mismatched={len(bad_mismatched)} ({bad_mismatched[:8]})."
+                        )
+                    # P0.3: Re-read protected GatedDeltaNet params directly in fp32 from safetensors shards
+                    # (zero BF16 round-trip!) & recompute rotary inv_freq buffers in exact fp32.
+                    self._restore_fp32_from_pretrained_dir(ckpt_p)
                 else:
                     self.lm = Qwen3_5ForConditionalGeneration(qwen_cfg)
+                    self.enforce_gated_deltanet_fp32()
                     self._load_qwen_safetensors(ckpt_p)
             else:
                 self.lm = Qwen3_5ForConditionalGeneration(qwen_cfg)
+                self._recompute_fp32_rotary_inv_freq()
                 if (not tiny) and qwen_visual_ckpt is not None and os.path.isfile(str(qwen_visual_ckpt)):
                     self._load_qwen_visual_safetensors(Path(str(qwen_visual_ckpt)))
         finally:
             torch.set_default_dtype(prev_dtype)
+
+        # Sync hidden_size from actual loaded Qwen3.5 config (supports custom configs on cold reload)
+        self.cfg.hidden_size = int(self.lm.config.text_config.hidden_size)
 
         # Ensure language model training & use_reentrant=False gradient checkpointing compatibility
         self.lm.config.text_config.use_cache = False
@@ -1221,6 +1612,7 @@ class SpatialV2Stage2Model(nn.Module):
                 geo_slots_cfg=self.geo_slots_cfg,
                 lm_hidden_size=d_lm,
                 da3_ckpt=None if tiny else da3_ckpt,
+                da3_arch_config=da3_arch_config,
                 arm_c_ckpt=arm_c_ckpt,
                 trunk_mode=arm_c_trunk_mode,
                 rope_max_coord=rope_max_coord,
@@ -1236,6 +1628,7 @@ class SpatialV2Stage2Model(nn.Module):
                 da3_ckpt=None if tiny else da3_ckpt,
                 gradient_checkpointing=gradient_checkpointing,
                 tiny=tiny,
+                allow_compact_fallback=allow_compact_fallback,
             )
         else:
             self.frontend = DA3NestedBridge(
@@ -1311,15 +1704,78 @@ class SpatialV2Stage2Model(nn.Module):
             NavActionHead(self.vla_head_cfg, lm_hidden_size=d_lm) if self.vla_head_mode == "nav_head" else None
         )
 
-        if stage1a_ckpt is not None and os.path.isfile(str(stage1a_ckpt)):
+        # P0.2: Fail closed if explicit stage1a_ckpt path does not exist!
+        if stage1a_ckpt is not None and str(stage1a_ckpt) != "":
+            if not os.path.isfile(str(stage1a_ckpt)):
+                raise FileNotFoundError(
+                    f"Explicit stage1a_ckpt path does not exist (refusing silent skip): {stage1a_ckpt!r}"
+                )
             self.load_stage1a_checkpoint(stage1a_ckpt)
 
+        # Cast non-protected submodules to param_dtype if requested while keeping protected tensors strict fp32
+        if param_dtype is not None and param_dtype != torch.float32:
+            self.to(dtype=param_dtype)
         self.enforce_gated_deltanet_fp32()
+
+    def _recompute_fp32_rotary_inv_freq(self) -> None:
+        """Recompute exact fp32 `rotary_emb.inv_freq` and `visual.rotary_pos_emb.inv_freq` (zero BF16 drift)."""
+        prev = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float32)
+            lm_text = self.lm.model.language_model
+            rot = getattr(lm_text, "rotary_emb", None)
+            if rot is not None and hasattr(rot, "inv_freq"):
+                fresh_rot = type(rot)(config=lm_text.config)
+                rot.inv_freq = fresh_rot.inv_freq.to(device=rot.inv_freq.device, dtype=torch.float32)
+            visual = self.lm.model.visual
+            for attr in ("rotary_pos_emb", "rotary_emb"):
+                vrot = getattr(visual, attr, None)
+                if vrot is not None and hasattr(vrot, "inv_freq"):
+                    dim = int(vrot.inv_freq.numel() * 2)
+                    fresh_vrot = type(vrot)(dim=dim)
+                    vrot.inv_freq = fresh_vrot.inv_freq.to(device=vrot.inv_freq.device, dtype=torch.float32)
+        finally:
+            torch.set_default_dtype(prev)
+
+    def _restore_fp32_from_pretrained_dir(self, ckpt_dir: Path) -> int:
+        """Directly re-read GatedDeltaNet `{A_log, dt_bias, norm.weight}` in fp32 from safetensors shards (zero BF16 round-trip!)."""
+        restored = 0
+        index_p = ckpt_dir / "model.safetensors.index.json"
+        shard_to_keys: Dict[Path, List[str]] = {}
+        if index_p.is_file():
+            idx_data = json.loads(index_p.read_text(encoding="utf-8"))
+            wmap: Dict[str, str] = idx_data.get("weight_map", {})
+            for k, fname in wmap.items():
+                if is_gated_deltanet_fp32_param(k):
+                    shard_to_keys.setdefault(ckpt_dir / fname, []).append(k)
+        else:
+            single_p = ckpt_dir / "model.safetensors"
+            candidates = [single_p] if single_p.is_file() else sorted(ckpt_dir.glob("*.safetensors"))
+            for sp in candidates:
+                with safe_open(str(sp), framework="pt", device="cpu") as f:
+                    keys = [k for k in f.keys() if is_gated_deltanet_fp32_param(k)]
+                    if keys:
+                        shard_to_keys[sp] = keys
+
+        if shard_to_keys:
+            param_map = dict(self.lm.named_parameters())
+            for shard_p, keys in shard_to_keys.items():
+                with safe_open(str(shard_p), framework="pt", device="cpu") as f:
+                    for k in keys:
+                        target_k = k if k in param_map else (k[len("model.") :] if k.startswith("model.") else f"model.{k}")
+                        if target_k in param_map:
+                            raw_t = f.get_tensor(k)
+                            p = param_map[target_k]
+                            p.data = raw_t.to(device=p.device, dtype=torch.float32)
+                            restored += 1
+
+        self._recompute_fp32_rotary_inv_freq()
+        return restored
 
     def fp32_dtype_manifest(self) -> Dict[str, str]:
         return collect_fp32_dtype_manifest(self)
 
-    def verify_fp32_deltanet(self, expected_count: Optional[int] = 48) -> Tuple[int, List[str]]:
+    def verify_fp32_deltanet(self, expected_count: Optional[int] = 72) -> Tuple[int, List[str]]:
         return verify_gated_deltanet_fp32(self, expected_count=expected_count)
 
     def set_all_gates_zero(self) -> None:
@@ -1327,29 +1783,36 @@ class SpatialV2Stage2Model(nn.Module):
         for sca in self.slot_cross_attns.values():
             sca.set_gate_zero()
 
-    def _snapshot_fp32_protected_tensors(self) -> List[Tuple[nn.Module, str, torch.Tensor, bool]]:
-        """Snapshot exact fp32 GatedDeltaNet params & rotary inv_freq buffers BEFORE dtype casts."""
+    def _snapshot_fp32_protected_tensors(self) -> Tuple[List[Tuple[nn.Module, str, torch.Tensor, bool]], List[Tuple[nn.Parameter, torch.Tensor]]]:
+        """Snapshot exact fp32 GatedDeltaNet params, rotary inv_freq buffers, and geometry params BEFORE dtype casts."""
         saved: List[Tuple[nn.Module, str, torch.Tensor, bool]] = []
         lm_text = self.lm.model.language_model
         for layer in lm_text.layers:
             lin = getattr(layer, "linear_attn", None)
             if lin is None:
                 continue
-            if hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter):
-                saved.append((lin, "A_log", lin.A_log.data.float().clone(), True))
+            for attr in ("A_log", "dt_bias"):
+                if hasattr(lin, attr) and isinstance(getattr(lin, attr), nn.Parameter):
+                    saved.append((lin, attr, getattr(lin, attr).data.float().clone(), True))
             norm = getattr(lin, "norm", None)
             if norm is not None and hasattr(norm, "weight") and isinstance(norm.weight, nn.Parameter):
                 saved.append((norm, "weight", norm.weight.data.float().clone(), True))
         for mod in (lm_text, self.lm.model.visual):
-            rot = getattr(mod, "rotary_emb", None)
-            if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
-                saved.append((rot, "inv_freq", rot.inv_freq.data.float().clone(), False))
-        return saved
+            for rot_attr in ("rotary_emb", "rotary_pos_emb"):
+                rot = getattr(mod, rot_attr, None)
+                if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
+                    saved.append((rot, "inv_freq", rot.inv_freq.data.float().clone(), False))
+        geo_saved: List[Tuple[nn.Parameter, torch.Tensor]] = []
+        if hasattr(self.frontend, "_snapshot_fp32_geometry"):
+            geo_saved = self.frontend._snapshot_fp32_geometry()
+        return saved, geo_saved
 
     def _restore_fp32_protected_tensors(
-        self, saved: List[Tuple[nn.Module, str, torch.Tensor, bool]]
+        self,
+        saved_pair: Tuple[List[Tuple[nn.Module, str, torch.Tensor, bool]], List[Tuple[nn.Parameter, torch.Tensor]]],
     ) -> None:
         """Restore exact fp32 values onto current device without ever truncating mantissa via bf16/fp16."""
+        saved, geo_saved = saved_pair
         for mod, attr, orig_fp32, is_param in saved:
             cur = getattr(mod, attr)
             restored = orig_fp32.to(device=cur.device, dtype=torch.float32)
@@ -1357,25 +1820,32 @@ class SpatialV2Stage2Model(nn.Module):
                 cur.data = restored
             else:
                 setattr(mod, attr, restored)
+        if geo_saved and hasattr(self.frontend, "_restore_fp32_geometry"):
+            self.frontend._restore_fp32_geometry(geo_saved)
 
     def enforce_gated_deltanet_fp32(self) -> "SpatialV2Stage2Model":
-        """Keep Qwen3.5 GatedDeltaNet `linear_attn.{A_log, norm.weight}` & `rotary_emb.inv_freq` in float32."""
+        """Keep GatedDeltaNet `{A_log, dt_bias, norm.weight}`, rotary `inv_freq` (text & vision), and geometry heads in fp32."""
         lm_text = self.lm.model.language_model
         for layer in lm_text.layers:
             lin = getattr(layer, "linear_attn", None)
             if lin is None:
                 continue
-            if hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter) and lin.A_log.dtype != torch.float32:
-                lin.A_log.data = lin.A_log.data.to(dtype=torch.float32)
+            for attr in ("A_log", "dt_bias"):
+                p = getattr(lin, attr, None)
+                if isinstance(p, nn.Parameter) and p.dtype != torch.float32:
+                    p.data = p.data.to(dtype=torch.float32)
             norm = getattr(lin, "norm", None)
             if norm is not None and hasattr(norm, "weight") and isinstance(norm.weight, nn.Parameter):
                 if norm.weight.dtype != torch.float32:
                     norm.weight.data = norm.weight.data.to(dtype=torch.float32)
         for mod in (lm_text, self.lm.model.visual):
-            rot = getattr(mod, "rotary_emb", None)
-            if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
-                if rot.inv_freq.dtype != torch.float32:
-                    rot.inv_freq = rot.inv_freq.to(dtype=torch.float32)
+            for rot_attr in ("rotary_emb", "rotary_pos_emb"):
+                rot = getattr(mod, rot_attr, None)
+                if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
+                    if rot.inv_freq.dtype != torch.float32:
+                        rot.inv_freq = rot.inv_freq.to(dtype=torch.float32)
+        if hasattr(self.frontend, "enforce_fp32_geometry"):
+            self.frontend.enforce_fp32_geometry()
         return self
 
     def to(self, *args, **kwargs) -> "SpatialV2Stage2Model":
@@ -1397,6 +1867,8 @@ class SpatialV2Stage2Model(nn.Module):
         return self.enforce_gated_deltanet_fp32()
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):  # type: ignore[override]
+        # P0.3: Promote protected target params to fp32 BEFORE copy_ so fp32 checkpoint values NEVER truncate!
+        self.enforce_gated_deltanet_fp32()
         res = super().load_state_dict(state_dict, strict=strict, assign=assign)
         self.enforce_gated_deltanet_fp32()
         return res
@@ -1407,19 +1879,47 @@ class SpatialV2Stage2Model(nn.Module):
             for k in f.keys():
                 if k.startswith("model.visual."):
                     sd[k[len("model.visual.") :]] = f.get_tensor(k)
-        self.lm.model.visual.load_state_dict(sd, strict=False)
+        if not sd:
+            raise RuntimeError(f"Qwen visual checkpoint {ckpt_path} contains 0 'model.visual.*' tensors.")
+        res = self.lm.model.visual.load_state_dict(sd, strict=False)
+        bad_missing = [k for k in res.missing_keys if not k.endswith(".inv_freq")]
+        if bad_missing or res.unexpected_keys:
+            raise RuntimeError(
+                f"Incomplete/mismatched Qwen visual safetensors {ckpt_path}: "
+                f"missing={len(bad_missing)} ({bad_missing[:8]}), unexpected={len(res.unexpected_keys)} ({res.unexpected_keys[:8]})."
+            )
+        self._recompute_fp32_rotary_inv_freq()
         return len(sd)
 
     def _load_qwen_safetensors(self, ckpt_path: Path) -> int:
+        self.enforce_gated_deltanet_fp32()
         sd: Dict[str, torch.Tensor] = {}
         with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
             for k in f.keys():
                 sd[k] = f.get_tensor(k)
-        self.lm.load_state_dict(sd, strict=False)
+        if not sd:
+            raise RuntimeError(f"Qwen safetensors file {ckpt_path} contains 0 tensors.")
+        res = self.lm.load_state_dict(sd, strict=False)
+        tied_embeds = bool(getattr(self.lm.config, "tie_word_embeddings", False))
+        bad_missing = [
+            k
+            for k in res.missing_keys
+            if not k.endswith(".inv_freq") and not (tied_embeds and k == "lm_head.weight")
+        ]
+        if bad_missing or res.unexpected_keys:
+            raise RuntimeError(
+                f"Refusing partial or mismatched Qwen safetensors file {ckpt_path}: "
+                f"missing={len(bad_missing)} ({bad_missing[:8]}), "
+                f"unexpected={len(res.unexpected_keys)} ({res.unexpected_keys[:8]})."
+            )
+        if tied_embeds and "lm_head.weight" in res.missing_keys and hasattr(self.lm, "tie_weights"):
+            self.lm.tie_weights()
+        self.enforce_gated_deltanet_fp32()
+        self._recompute_fp32_rotary_inv_freq()
         return len(sd)
 
     def load_stage1a_checkpoint(self, ckpt_path: str | Path) -> Tuple[int, List[str]]:
-        """Load trained Stage-1A front-end & front-end GeoHeads weights while keeping fusion_gate=0."""
+        """Load trained Stage-1A front-end weights while keeping fusion_gate=0 (fails closed if 0 keys loaded)."""
         payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
         raw_sd: Dict[str, torch.Tensor] = payload.get("model_state_dict", payload)
         loaded = 0
@@ -1432,6 +1932,10 @@ class SpatialV2Stage2Model(nn.Module):
                 loaded += 1
             else:
                 skipped.append(k)
+        if loaded == 0:
+            raise RuntimeError(f"load_stage1a_checkpoint loaded 0 matching keys from {ckpt_path!r}; refusing silent no-op.")
+        if hasattr(self.frontend, "enforce_fp32_geometry"):
+            self.frontend.enforce_fp32_geometry()
         self.frontend.load_state_dict(front_sd, strict=False)
         self.frontend.set_gate_zero()
         return loaded, skipped
@@ -1501,12 +2005,40 @@ class SpatialV2Stage2Model(nn.Module):
             view_mask=view_mask,
         )
         if self.freeze_scale_donor:
-            # Anchor scene scale bias to frozen step-544 scale donor reference
-            donor_shift = self.scale_donor.log_gamma_donor.to(depth_out.log_depth.dtype) * 0.0
+            # Anchor scene scale bias to frozen step-544 scale donor reference (live frozen value, no *0.0 no-op)
+            donor_shift = self.scale_donor.log_gamma_donor.to(depth_out.log_depth.dtype)
             depth_out.log_depth = depth_out.log_depth + donor_shift
+            depth_out.depth = torch.exp(depth_out.log_depth.float()).to(depth_out.depth.dtype)
         k_pred_fine = build_intrinsics_matrix(pose_out.log_fx_w, pose_out.log_fy_h, width=w2, height=h2)
         pmap_pred = unproject_depth(depth_out.depth, k_pred_fine, pose_out.rot_canon, pose_out.trans_canon)
         return Stage2TapOutputs(pose_out=pose_out, depth_out=depth_out, pmap_pred=pmap_pred)
+
+    @staticmethod
+    def _resolve_prompt_only_mask(
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        labels: Optional[torch.Tensor],
+        prompt_attention_mask: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Compute strict prompt-only mask `[B, T]` bool excluding ALL assistant/answer tokens (`labels != -100`)."""
+        bsz, t_len = input_ids.shape
+        device = input_ids.device
+        if prompt_attention_mask is not None:
+            mask = prompt_attention_mask.to(device=device).bool()
+            if attention_mask is not None:
+                mask = mask & attention_mask.to(device=device).bool()
+            return mask
+        base_mask = (
+            attention_mask.to(device=device).bool()
+            if attention_mask is not None
+            else torch.ones((bsz, t_len), dtype=torch.bool, device=device)
+        )
+        if labels is not None:
+            lbl_text = labels[:, -t_len:].to(device=device) if labels.shape[1] >= t_len else labels.to(device=device)
+            is_asst = lbl_text != -100
+            at_or_after_asst = is_asst.long().cumsum(dim=-1) > 0
+            return base_mask & (~at_or_after_asst)
+        return base_mask
 
     def forward(
         self,
@@ -1514,8 +2046,10 @@ class SpatialV2Stage2Model(nn.Module):
         rgb_da3: torch.Tensor,
         input_ids: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
+        prompt_attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         timestamps: Optional[torch.Tensor] = None,
+        stream_ids: Optional[torch.Tensor] = None,
         view_mask: Optional[torch.Tensor] = None,
         batch: Optional[Dict[str, torch.Tensor]] = None,
         teacher_feats: Optional[torch.Tensor] = None,
@@ -1527,6 +2061,7 @@ class SpatialV2Stage2Model(nn.Module):
         world_to_base_T: Optional[torch.Tensor] = None,
         base_transform_valid: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
+        t_goal: Optional[torch.Tensor] = None,
         prev_state: Optional[GeoSlotStreamState] = None,
         streaming_causal: bool = False,
         return_action_distribution: bool = False,
@@ -1538,11 +2073,12 @@ class SpatialV2Stage2Model(nn.Module):
             mode="video",
             batch_size=bsz,
             num_views=n_views,
+            stream_ids=stream_ids,
             timestamps=timestamps,
             device=device,
         )
         if view_mask is not None:
-            viewset.view_mask = view_mask.bool()
+            viewset.view_mask = view_mask.to(device=device).bool()
 
         # Pull optional calibrated metadata from `batch` if not passed directly
         if batch is not None:
@@ -1558,17 +2094,41 @@ class SpatialV2Stage2Model(nn.Module):
                 base_transform_valid = batch["base_transform_valid"]
             if proprio is None and "proprio" in batch:
                 proprio = batch["proprio"]
+            if t_goal is None and "t_goal" in batch:
+                t_goal = batch["t_goal"]
+            if prompt_attention_mask is None and "prompt_attention_mask" in batch:
+                prompt_attention_mask = batch["prompt_attention_mask"]
 
-        # 1. Text embeddings (computed first so GeoControlSlots can condition entity queries on instruction)
+        effective_labels = labels if labels is not None else (batch.get("labels") if batch is not None else None)
+
+        # 1. Text embeddings & P0.5 strict prompt-only mask (ZERO assistant/answer leakage into GeoControlSlots!)
         text_embeds = self.lm.model.language_model.embed_tokens(input_ids)
+        slot_text_mask = self._resolve_prompt_only_mask(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            labels=effective_labels,
+            prompt_attention_mask=prompt_attention_mask,
+        )
+        slot_text_embeds = text_embeds * slot_text_mask.unsqueeze(-1).to(text_embeds.dtype)
 
-        # 2. Base Qwen3.5 visual stream + multi-view correspondence/native front-end
-        vis_base, hm, wm = self.encode_qwen_visual_base(rgb_qwen)
+        # 2. Base Qwen3.5 visual stream + multi-view correspondence/native front-end (P1.5 invalid view isolation)
+        vm_bool = viewset.view_mask
+        rgb_qwen_in = rgb_qwen
+        rgb_da3_in = rgb_da3
+        if not bool(vm_bool.all().item()):
+            rgb_qwen_in = rgb_qwen * vm_bool[:, :, None, None, None].to(rgb_qwen.dtype)
+            rgb_da3_in = rgb_da3 * vm_bool[:, :, None, None, None].to(rgb_da3.dtype)
+
+        vis_base, hm, wm = self.encode_qwen_visual_base(rgb_qwen_in)
+        if not bool(vm_bool.all().item()):
+            vis_base = vis_base * vm_bool[:, :, None, None].to(vis_base.dtype)
+
         if isinstance(self.frontend, ArmCNativeFrontend):
             front_out = self.frontend(
-                rgb_da3,
+                rgb_da3_in,
                 viewset=viewset,
-                text_embeds=text_embeds,
+                text_embeds=slot_text_embeds,
+                text_attention_mask=slot_text_mask,
                 K_supplied=K_supplied,
                 K_ref_hw=K_ref_hw,
                 fk_baseline_m=fk_baseline_m,
@@ -1579,26 +2139,38 @@ class SpatialV2Stage2Model(nn.Module):
                 streaming_causal=streaming_causal,
             )
         else:
-            front_out = self.frontend(rgb_da3, viewset=viewset)
+            front_out = self.frontend(rgb_da3_in, viewset=viewset)
 
         # Zero-init gated fusion: when fusion_gate == 0.0, vis_delta == 0.0 and vis_fused == vis_base
         vis_fused = vis_base + front_out.vis_delta.to(vis_base.dtype)
+        if not bool(vm_bool.all().item()):
+            vis_fused = vis_fused * vm_bool[:, :, None, None].to(vis_fused.dtype)
         l_vis = n_views * hm * wm
         vis_flat = vis_fused.reshape(bsz, l_vis, self.cfg.hidden_size)
 
         # 3. Concatenate visual prefix embeddings + text embeddings for Qwen3.5 language model
         inputs_embeds = torch.cat([vis_flat, text_embeds.to(vis_flat.dtype)], dim=1)
 
-        if attention_mask is not None:
-            vis_attn = (
-                viewset.view_mask.unsqueeze(-1)
-                .expand(bsz, n_views, hm * wm)
-                .reshape(bsz, l_vis)
-                .to(attention_mask.dtype)
+        vis_attn_bool = vm_bool.unsqueeze(-1).expand(bsz, n_views, hm * wm).reshape(bsz, l_vis)
+        if attention_mask is not None or not bool(vm_bool.all().item()):
+            txt_attn_long = (
+                attention_mask.to(device=device, dtype=torch.long)
+                if attention_mask is not None
+                else torch.ones((bsz, input_ids.shape[1]), dtype=torch.long, device=device)
             )
-            full_attention_mask: Optional[torch.Tensor] = torch.cat([vis_attn, attention_mask], dim=1)
+            full_attention_mask: Optional[torch.Tensor] = torch.cat(
+                [vis_attn_bool.to(dtype=txt_attn_long.dtype), txt_attn_long], dim=1
+            )
         else:
             full_attention_mask = None
+
+        # P1.7: Valid-visual + prompt-only memory mask for VLA heads (no invalid views, no padding, no answer leakage)
+        vla_base_mask = torch.cat([vis_attn_bool, slot_text_mask], dim=1)  # [B, l_vis + T] bool
+        # Guard against all-False row so SDPA never produces NaN
+        empty_vla_row = ~vla_base_mask.any(dim=-1, keepdim=True)
+        if empty_vla_row.any():
+            vla_base_mask = vla_base_mask.clone()
+            vla_base_mask[:, 0:1] = vla_base_mask[:, 0:1] | empty_vla_row
 
         # 4. Run Qwen3.5 LM layers with checkpoint-safe slot cross-attention injection (layers 16 & 24)
         #    and tap capture directly OUTSIDE each GradientCheckpointingLayer call (zero hook mismatch!).
@@ -1618,6 +2190,8 @@ class SpatialV2Stage2Model(nn.Module):
         slots_out = front_out.slots_out
         vis_per_view = hm * wm
 
+        # P1.6: Flat 1D position_ids matches Qwen3_5TextModel.forward(inputs_embeds=...) (decoder-level
+        # parent parity), distinct from HF processor 2D/3D grid `get_rope_index` multimodal MRoPE.
         lm_text = self.lm.model.language_model
         seq_total = inputs_embeds.shape[1]
         pos_1d = torch.arange(seq_total, device=inputs_embeds.device)
@@ -1686,6 +2260,8 @@ class SpatialV2Stage2Model(nn.Module):
             k = str(lid)
             h_tap_seq = captured_taps[lid]
             h_tap_vis_flat = h_tap_seq[:, :l_vis, :].reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
+            if not bool(vm_bool.all().item()):
+                h_tap_vis_flat = h_tap_vis_flat * vm_bool[:, :, None, None].to(h_tap_vis_flat.dtype)
             llm_taps_vis[lid] = h_tap_vis_flat
             h_tap_vis = h_tap_vis_flat.reshape(bsz, n_views, hm, wm, self.cfg.hidden_size)
             h_tap_cam = h_tap_vis.mean(dim=(2, 3)) + self.tap_cam_projs[k](front_out.h_cam_front)
@@ -1703,22 +2279,37 @@ class SpatialV2Stage2Model(nn.Module):
         if return_action_distribution or (batch is None and labels is None and self.vla_head_mode != "none"):
             if self.qwen_oft_head is not None:
                 vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
+                vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps))
                 action_dist = self.qwen_oft_head(
                     backbone_taps=vla_taps,
                     proprio=proprio,
+                    memory_mask=vla_mem_mask,
                     detach_backbone=self.detach_vla_backbone,
                 )
             elif self.nav_action_head is not None:
                 vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
+                vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps))
                 action_dist = self.nav_action_head(
                     backbone_taps=vla_taps,
+                    memory_mask=vla_mem_mask,
                     detach_backbone=self.detach_vla_backbone,
                 )
             elif self.flow_expert is not None and proprio is not None:
-                vla_taps = {lid: captured_taps[lid] for lid in self.cfg.flow_expert.tap_layers if lid in captured_taps}
+                vla_taps, geo_toks, flow_t_goal, flow_mem_mask = self._build_flow_expert_conditioning(
+                    tap_outputs=tap_outputs,
+                    h_vis_front=front_out.h_vis_front,
+                    last_hidden=last_hidden,
+                    captured_taps=captured_taps,
+                    vla_base_mask=vla_base_mask,
+                    vis_attn_bool=vis_attn_bool,
+                    t_goal_override=t_goal,
+                )
                 sampled = self.flow_expert.sample_actions(
                     proprio=proprio.to(last_hidden.dtype),
                     backbone_taps=vla_taps,
+                    geo_tokens=geo_toks,
+                    t_goal=flow_t_goal,
+                    memory_mask=flow_mem_mask,
                     num_steps=2,
                 )
                 action_dist = ActionDistributionOutput(mode="flow_expert", actions_mean=sampled)
@@ -1745,11 +2336,13 @@ class SpatialV2Stage2Model(nn.Module):
                 out=out,
                 last_hidden=last_hidden,
                 l_vis=l_vis,
-                labels=labels if labels is not None else batch.get("labels") if batch is not None else None,
+                labels=effective_labels,
                 batch=batch,
                 teacher_feats=teacher_feats,
                 captured_taps=captured_taps,
                 view_mask=viewset.view_mask,
+                vla_base_mask=vla_base_mask,
+                vis_attn_bool=vis_attn_bool,
                 proprio=proprio,
             )
             return out, loss, loss_dict
@@ -1829,12 +2422,14 @@ class SpatialV2Stage2Model(nn.Module):
             pmap_valid=depth_valid,
         )
 
-        # Tiny zero-prior stabilization on 4D flow log-variance & rigidity logits so static-only batches
-        # (`has_4d_teacher=False`) still give finite non-zero gradients to all 4D head parameters under DDP/FSDP2
-        reg_4d = 1e-4 * (
-            tap_out.depth_out.log_var_flow.float().pow(2).mean()
-            + tap_out.depth_out.rigidity_logits.float().pow(2).mean()
-        )
+        # Tiny zero-prior stabilization on 4D flow log-variance & rigidity logits when 4D flow is active
+        if tap_name == "front" and self.frontend_type == "arm_c_native" and not self.use_4d_flow:
+            reg_4d = tap_out.depth_out.log_depth.new_zeros((), dtype=torch.float32)
+        else:
+            reg_4d = 1e-4 * (
+                tap_out.depth_out.log_var_flow.float().pow(2).mean()
+                + tap_out.depth_out.rigidity_logits.float().pow(2).mean()
+            )
 
         w = self.cfg.loss_weights
         tap_total = (
@@ -1861,6 +2456,55 @@ class SpatialV2Stage2Model(nn.Module):
         }
         return tap_total, metrics
 
+    def _build_flow_expert_conditioning(
+        self,
+        tap_outputs: Dict[str, Stage2TapOutputs],
+        h_vis_front: torch.Tensor,
+        last_hidden: torch.Tensor,
+        captured_taps: Dict[int, torch.Tensor],
+        vla_base_mask: Optional[torch.Tensor],
+        vis_attn_bool: Optional[torch.Tensor],
+        t_goal_override: Optional[torch.Tensor] = None,
+    ) -> Tuple[Dict[int, torch.Tensor], torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Shared FlowExpert conditioning contract used identically by training AND inference (P1.7)."""
+        tap16_out = tap_outputs.get("16", tap_outputs["front"])
+        hm_f, wm_f = h_vis_front.shape[2], h_vis_front.shape[3]
+        h2_f, w2_f = tap16_out.pmap_pred.shape[2], tap16_out.pmap_pred.shape[3]
+        pmap_m = F.adaptive_avg_pool2d(
+            tap16_out.pmap_pred.float().permute(0, 1, 4, 2, 3).reshape(-1, 3, h2_f, w2_f),
+            (hm_f, wm_f),
+        )
+        dp_m = F.adaptive_avg_pool2d(
+            tap16_out.depth_out.delta_p_obj[..., 0, :]
+            .float()
+            .permute(0, 1, 4, 2, 3)
+            .reshape(-1, 3, h2_f, w2_f),
+            (hm_f, wm_f),
+        )
+        ps_m = F.adaptive_avg_pool2d(
+            tap16_out.depth_out.p_stat.float().reshape(-1, 1, h2_f, w2_f),
+            (hm_f, wm_f),
+        )
+        geo_toks = (
+            torch.cat([pmap_m, dp_m, ps_m], dim=1)
+            .permute(0, 2, 3, 1)
+            .reshape(last_hidden.shape[0], -1, 7)
+            .to(last_hidden.dtype)
+        )
+        vla_taps = {lid: captured_taps[lid] for lid in self.cfg.flow_expert.tap_layers if lid in captured_taps}
+        flow_mem_mask: Optional[torch.Tensor] = None
+        if vla_base_mask is not None and vis_attn_bool is not None:
+            flow_mem_mask = torch.cat([vla_base_mask.repeat(1, len(vla_taps)), vis_attn_bool], dim=1)
+        if t_goal_override is not None:
+            t_goal = t_goal_override
+        else:
+            tap24_out = tap_outputs.get("24", tap16_out)
+            bsz_vla = last_hidden.shape[0]
+            t_goal = torch.eye(4, device=last_hidden.device, dtype=torch.float32).unsqueeze(0).repeat(bsz_vla, 1, 1)
+            t_goal[:, :3, :3] = tap24_out.pose_out.rot_canon[:, -1]
+            t_goal[:, :3, 3] = tap24_out.pose_out.trans_canon[:, -1]
+        return vla_taps, geo_toks, t_goal, flow_mem_mask
+
     def compute_joint_loss(
         self,
         out: Stage2ForwardOutput,
@@ -1871,6 +2515,8 @@ class SpatialV2Stage2Model(nn.Module):
         teacher_feats: Optional[torch.Tensor],
         captured_taps: Dict[int, torch.Tensor],
         view_mask: torch.Tensor,
+        vla_base_mask: Optional[torch.Tensor] = None,
+        vis_attn_bool: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         metrics: Dict[str, torch.Tensor] = {}
@@ -1927,63 +2573,165 @@ class SpatialV2Stage2Model(nn.Module):
         # 4. L_vla_aux: Modular VLA action readout (`qwen_oft`, `flow_expert`, or `nav_head`) with detach_backbone=False default
         l_vla = last_hidden.new_zeros((), dtype=torch.float32)
         if self.use_vla_aux and batch is not None:
-            if self.qwen_oft_head is not None and "actions_gt" in batch:
-                vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
-                l_vla, dist_out = self.qwen_oft_head.compute_loss(
-                    actions_gt=batch["actions_gt"],
-                    backbone_taps=vla_taps,
-                    proprio=proprio if proprio is not None else batch.get("proprio"),
-                    detach_backbone=self.detach_vla_backbone,
-                )
-                out.action_distribution = dist_out
-            elif self.nav_action_head is not None and "nav_action_gt" in batch:
-                vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
-                l_vla, dist_out = self.nav_action_head.compute_loss(
-                    nav_action_gt=batch["nav_action_gt"],
-                    backbone_taps=vla_taps,
-                    polar_subgoal_gt=batch.get("polar_subgoal_gt"),
-                    detach_backbone=self.detach_vla_backbone,
-                )
-                out.action_distribution = dist_out
-            elif self.flow_expert is not None and "actions_gt" in batch:
-                tap16_out = out.tap_outputs.get("16", out.tap_outputs["front"])
-                pmap_m = F.adaptive_avg_pool2d(
-                    tap16_out.pmap_pred.float().permute(0, 1, 4, 2, 3).reshape(-1, 3, *tap16_out.pmap_pred.shape[2:4]),
-                    (out.frontend_out.h_vis_front.shape[2], out.frontend_out.h_vis_front.shape[3]),
-                )
-                dp_m = F.adaptive_avg_pool2d(
-                    tap16_out.depth_out.delta_p_obj[..., 0, :]
-                    .float()
-                    .permute(0, 1, 4, 2, 3)
-                    .reshape(-1, 3, *tap16_out.pmap_pred.shape[2:4]),
-                    (out.frontend_out.h_vis_front.shape[2], out.frontend_out.h_vis_front.shape[3]),
-                )
-                ps_m = F.adaptive_avg_pool2d(
-                    tap16_out.depth_out.p_stat.float().reshape(-1, 1, *tap16_out.pmap_pred.shape[2:4]),
-                    (out.frontend_out.h_vis_front.shape[2], out.frontend_out.h_vis_front.shape[3]),
-                )
-                geo_toks = (
-                    torch.cat([pmap_m, dp_m, ps_m], dim=1)
-                    .permute(0, 2, 3, 1)
-                    .reshape(last_hidden.shape[0], -1, 7)
-                    .to(last_hidden.dtype)
-                )
-                vla_taps = {lid: captured_taps[lid] for lid in self.cfg.flow_expert.tap_layers if lid in captured_taps}
-                t_goal = batch.get("t_goal")
-                if t_goal is None:
-                    tap24_out = out.tap_outputs.get("24", tap16_out)
-                    bsz_vla = last_hidden.shape[0]
-                    t_goal = torch.eye(4, device=last_hidden.device, dtype=torch.float32).unsqueeze(0).repeat(bsz_vla, 1, 1)
-                    t_goal[:, :3, :3] = tap24_out.pose_out.rot_canon[:, -1]
-                    t_goal[:, :3, 3] = tap24_out.pose_out.trans_canon[:, -1]
-                l_vla = self.flow_expert.compute_loss(
-                    actions_gt=batch["actions_gt"],
-                    proprio=proprio if proprio is not None else batch["proprio"],
-                    backbone_taps=vla_taps,
-                    geo_tokens=geo_toks,
-                    t_goal=t_goal,
-                    detach_backbone=self.detach_vla_backbone,
-                )
+            vla_valid_t = batch.get("vla_valid")
+            vla_keep_mask: Optional[torch.Tensor] = (
+                vla_valid_t.to(device=device).bool().reshape(-1) if vla_valid_t is not None else None
+            )
+            has_any_vla_valid = True if vla_keep_mask is None else bool(vla_keep_mask.any().item())
+            bsz_vla = last_hidden.shape[0]
+
+            if self.qwen_oft_head is not None:
+                if "actions_gt" not in batch:
+                    if self.vla_loss_weight > 0.0:
+                        raise ValueError(
+                            "vla_head_mode='qwen_oft' requires 'actions_gt' in batch when vla_loss_weight > 0 "
+                            "(refusing silent l_vla_aux=0.0)."
+                        )
+                else:
+                    act_gt = batch["actions_gt"]
+                    exp_act = (bsz_vla, self.vla_head_cfg.chunk_size, self.vla_head_cfg.action_dim)
+                    if tuple(act_gt.shape) != exp_act:
+                        raise ValueError(f"qwen_oft actions_gt shape {tuple(act_gt.shape)} != expected {exp_act}")
+                    prop_src = proprio if proprio is not None else batch.get("proprio")
+                    if prop_src is not None and tuple(prop_src.shape) != (bsz_vla, self.vla_head_cfg.proprio_dim):
+                        raise ValueError(
+                            f"qwen_oft proprio shape {tuple(prop_src.shape)} != expected {(bsz_vla, self.vla_head_cfg.proprio_dim)}"
+                        )
+                    vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
+                    vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps)) if vla_base_mask is not None else None
+                    if has_any_vla_valid:
+                        if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
+                            sel = vla_keep_mask
+                            sub_taps = {k: v[sel] for k, v in vla_taps.items()}
+                            l_vla, dist_out = self.qwen_oft_head.compute_loss(
+                                actions_gt=act_gt[sel],
+                                backbone_taps=sub_taps,
+                                proprio=prop_src[sel] if prop_src is not None else None,
+                                memory_mask=vla_mem_mask[sel] if vla_mem_mask is not None else None,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                        else:
+                            l_vla, dist_out = self.qwen_oft_head.compute_loss(
+                                actions_gt=act_gt,
+                                backbone_taps=vla_taps,
+                                proprio=prop_src,
+                                memory_mask=vla_mem_mask,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                        out.action_distribution = dist_out
+                    else:
+                        dist_out = self.qwen_oft_head(
+                            backbone_taps=vla_taps,
+                            proprio=prop_src,
+                            memory_mask=vla_mem_mask,
+                            detach_backbone=self.detach_vla_backbone,
+                        )
+                        assert dist_out.actions_mean is not None and dist_out.actions_log_std is not None
+                        l_vla = (dist_out.actions_mean.float().sum() + dist_out.actions_log_std.float().sum()) * 0.0
+                        out.action_distribution = dist_out
+            elif self.nav_action_head is not None:
+                if "nav_action_gt" not in batch:
+                    if self.vla_loss_weight > 0.0:
+                        raise ValueError(
+                            "vla_head_mode='nav_head' requires 'nav_action_gt' in batch when vla_loss_weight > 0 "
+                            "(refusing silent l_vla_aux=0.0)."
+                        )
+                else:
+                    nav_gt = batch["nav_action_gt"]
+                    if nav_gt.ndim != 1 or nav_gt.shape[0] != bsz_vla:
+                        raise ValueError(f"nav_head nav_action_gt shape {tuple(nav_gt.shape)} != expected {(bsz_vla,)}")
+                    vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
+                    vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps)) if vla_base_mask is not None else None
+                    if has_any_vla_valid:
+                        if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
+                            sel = vla_keep_mask
+                            sub_taps = {k: v[sel] for k, v in vla_taps.items()}
+                            pgt = batch.get("polar_subgoal_gt")
+                            l_vla, dist_out = self.nav_action_head.compute_loss(
+                                nav_action_gt=nav_gt[sel],
+                                backbone_taps=sub_taps,
+                                polar_subgoal_gt=pgt[sel] if pgt is not None else None,
+                                memory_mask=vla_mem_mask[sel] if vla_mem_mask is not None else None,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                        else:
+                            l_vla, dist_out = self.nav_action_head.compute_loss(
+                                nav_action_gt=nav_gt,
+                                backbone_taps=vla_taps,
+                                polar_subgoal_gt=batch.get("polar_subgoal_gt"),
+                                memory_mask=vla_mem_mask,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                        out.action_distribution = dist_out
+                    else:
+                        dist_out = self.nav_action_head(
+                            backbone_taps=vla_taps,
+                            memory_mask=vla_mem_mask,
+                            detach_backbone=self.detach_vla_backbone,
+                        )
+                        assert dist_out.nav_logits is not None and dist_out.nav_polar_subgoal is not None
+                        l_vla = (dist_out.nav_logits.float().sum() + dist_out.nav_polar_subgoal.float().sum()) * 0.0
+                        out.action_distribution = dist_out
+            elif self.flow_expert is not None:
+                if "actions_gt" not in batch:
+                    if self.vla_loss_weight > 0.0:
+                        raise ValueError(
+                            "vla_head_mode='flow_expert' requires 'actions_gt' in batch when vla_loss_weight > 0 "
+                            "(refusing silent l_vla_aux=0.0)."
+                        )
+                else:
+                    act_gt = batch["actions_gt"]
+                    exp_act = (bsz_vla, self.cfg.flow_expert.chunk_size, self.cfg.flow_expert.action_dim)
+                    if tuple(act_gt.shape) != exp_act:
+                        raise ValueError(f"flow_expert actions_gt shape {tuple(act_gt.shape)} != expected {exp_act}")
+                    prop_src = proprio if proprio is not None else batch.get("proprio")
+                    if prop_src is None:
+                        raise ValueError("vla_head_mode='flow_expert' requires 'proprio' in batch or args.")
+                    if tuple(prop_src.shape) != (bsz_vla, self.cfg.flow_expert.proprio_dim):
+                        raise ValueError(
+                            f"flow_expert proprio shape {tuple(prop_src.shape)} != expected {(bsz_vla, self.cfg.flow_expert.proprio_dim)}"
+                        )
+                    vla_taps, geo_toks, t_goal, flow_mem_mask = self._build_flow_expert_conditioning(
+                        tap_outputs=out.tap_outputs,
+                        h_vis_front=out.frontend_out.h_vis_front,
+                        last_hidden=last_hidden,
+                        captured_taps=captured_taps,
+                        vla_base_mask=vla_base_mask,
+                        vis_attn_bool=vis_attn_bool,
+                        t_goal_override=batch.get("t_goal"),
+                    )
+                    if has_any_vla_valid:
+                        if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
+                            sel = vla_keep_mask
+                            l_vla = self.flow_expert.compute_loss(
+                                actions_gt=act_gt[sel],
+                                proprio=prop_src[sel],
+                                backbone_taps={k: v[sel] for k, v in vla_taps.items()},
+                                geo_tokens=geo_toks[sel],
+                                t_goal=t_goal[sel],
+                                memory_mask=flow_mem_mask[sel] if flow_mem_mask is not None else None,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                        else:
+                            l_vla = self.flow_expert.compute_loss(
+                                actions_gt=act_gt,
+                                proprio=prop_src,
+                                backbone_taps=vla_taps,
+                                geo_tokens=geo_toks,
+                                t_goal=t_goal,
+                                memory_mask=flow_mem_mask,
+                                detach_backbone=self.detach_vla_backbone,
+                            )
+                    else:
+                        l_vla = self.flow_expert.compute_loss(
+                            actions_gt=act_gt,
+                            proprio=prop_src,
+                            backbone_taps=vla_taps,
+                            geo_tokens=geo_toks,
+                            t_goal=t_goal,
+                            memory_mask=flow_mem_mask,
+                            detach_backbone=self.detach_vla_backbone,
+                        ) * 0.0
         metrics["l_vla_aux"] = l_vla.detach()
 
         total_loss = (
@@ -2107,9 +2855,11 @@ class SpatialV2Stage2Model(nn.Module):
         view_ids: Optional[torch.Tensor] = None,
         valid: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
+        prompt_attention_mask: Optional[torch.Tensor] = None,
         K: Optional[torch.Tensor] = None,
         K_ref_hw: Optional[Tuple[int, int]] = None,
         proprio: Optional[torch.Tensor] = None,
+        t_goal: Optional[torch.Tensor] = None,
         state: Optional[GeoSlotStreamState] = None,
         fk_baseline_m: Optional[torch.Tensor] = None,
         cam_height_m: Optional[torch.Tensor] = None,
@@ -2117,54 +2867,120 @@ class SpatialV2Stage2Model(nn.Module):
         base_transform_valid: Optional[torch.Tensor] = None,
         streaming_causal: bool = False,
         return_logits: bool = True,
+        rgb_space: Literal["auto", "unit", "qwen_norm", "pre_normalized"] = "auto",
     ) -> Stage2ForwardOutput:
         """Single-checkpoint unified SpatialV2 contract (ZERO external tool calls!).
 
         `(RGB, timestamps, view_ids, valid, text, K?, proprio?, state?)`
           -> `Stage2ForwardOutput(logits, geometry, slots, action_distribution, next_state)`
+
+        Honest preprocessing contract (P1.6):
+          - Applies separate Qwen (`mean=0.5, std=0.5`) and DA3 (`IMAGENET_MEAN/STD`) normalizations
+            when `rgb` is uint8 `[0,255]`, unit float `[0,1]` (`rgb_space="unit"`), or Qwen-normalized
+            (`rgb_space="qwen_norm"`). `rgb_space="auto"` auto-detects uint8 / `[0,1]` vs Qwen-norm.
+          - Validates and wires `view_ids` into `stream_ids` on `ViewSetBatch`.
+          - Resizes cleanly while preserving exact normalized intrinsics relative to `K_ref_hw`.
         """
-        _ = view_ids  # Accepted by unified contract for multi-camera ordering
         bsz, n_views, c, h, w = rgb.shape
+        if view_ids is not None:
+            v_t = torch.as_tensor(view_ids, device=rgb.device, dtype=torch.long)
+            if v_t.ndim == 1:
+                if v_t.shape[0] != n_views:
+                    raise ValueError(f"view_ids length {v_t.shape[0]} != num_views {n_views}")
+                v_t = v_t.unsqueeze(0).expand(bsz, -1)
+            elif tuple(v_t.shape) != (bsz, n_views):
+                raise ValueError(f"view_ids shape {tuple(v_t.shape)} != {(bsz, n_views)}")
+            stream_ids_t: Optional[torch.Tensor] = v_t
+        else:
+            stream_ids_t = None
+
+        # Separate Qwen vs DA3 image normalization (P1.6)
+        qwen_mean = torch.tensor((0.5, 0.5, 0.5), device=rgb.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        qwen_std = torch.tensor((0.5, 0.5, 0.5), device=rgb.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        img_mean = torch.tensor((0.485, 0.456, 0.406), device=rgb.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+        img_std = torch.tensor((0.229, 0.224, 0.225), device=rgb.device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+
+        out_dtype = self.lm.model.visual.patch_embed.proj.weight.dtype if hasattr(self.lm.model.visual, "patch_embed") else (
+            torch.float32 if rgb.dtype == torch.uint8 else rgb.dtype
+        )
+
+        if rgb.dtype == torch.uint8 or rgb_space in ("uint8", "uint8_255", "pixel_255") or (
+            rgb_space == "auto"
+            and float(rgb.detach().min().item()) >= 0.0
+            and float(rgb.detach().max().item()) > 1.5
+            and float(rgb.detach().max().item()) <= 255.0
+        ):
+            rgb_unit = rgb.float() / 255.0
+            rgb_q_src = ((rgb_unit - qwen_mean) / qwen_std).to(out_dtype)
+            rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
+        elif rgb_space in ("unit", "unit_01") or (
+            rgb_space == "auto" and float(rgb.detach().min().item()) >= 0.0 and float(rgb.detach().max().item()) <= 1.0
+        ):
+            rgb_unit = rgb.float()
+            rgb_q_src = ((rgb_unit - qwen_mean) / qwen_std).to(out_dtype)
+            rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
+        elif rgb_space == "qwen_norm":
+            rgb_q_src = rgb.to(out_dtype)
+            rgb_unit = (rgb.float() * qwen_std + qwen_mean).clamp(0.0, 1.0)
+            rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
+        else:
+            # `pre_normalized` or synthetic Gaussian inputs in auto mode: apply exact affine Qwen->ImageNet map for DA3
+            rgb_q_src = rgb.to(out_dtype)
+            rgb_d_src = ((rgb.float() * qwen_std + qwen_mean - img_mean) / img_std).to(out_dtype)
+
         # Auto-align rgb to Qwen (patch 16, merge 2 -> mult 32) and DA3 (patch 14, merge 2 -> mult 28) grids
-        # preserving exact patch grid `(grid_h, grid_w)` when divisible by 16 or 14.
         if h % 32 == 0 and w % 32 == 0:
-            rgb_qwen = rgb
+            rgb_qwen = rgb_q_src
             grid_h, grid_w = h // 16, w // 16
         else:
-            grid_h = max(2, (h // 32) * 2)
-            grid_w = max(2, (w // 32) * 2)
+            grid_h = max(2, int(round(h / 32.0)) * 2)
+            grid_w = max(2, int(round(w / 32.0)) * 2)
             rgb_qwen = F.interpolate(
-                rgb.reshape(bsz * n_views, c, h, w).float(),
+                rgb_q_src.reshape(bsz * n_views, c, h, w).float(),
                 size=(grid_h * 16, grid_w * 16),
                 mode="bilinear",
                 align_corners=False,
-            ).reshape(bsz, n_views, c, grid_h * 16, grid_w * 16).to(rgb.dtype)
+            ).reshape(bsz, n_views, c, grid_h * 16, grid_w * 16).to(out_dtype)
 
         da3_h, da3_w = grid_h * 14, grid_w * 14
         if h == da3_h and w == da3_w:
-            rgb_da3 = rgb
+            rgb_da3 = rgb_d_src
         else:
             rgb_da3 = F.interpolate(
-                rgb.reshape(bsz * n_views, c, h, w).float(),
+                rgb_d_src.reshape(bsz * n_views, c, h, w).float(),
                 size=(da3_h, da3_w),
                 mode="bilinear",
                 align_corners=False,
-            ).reshape(bsz, n_views, c, da3_h, da3_w).to(rgb.dtype)
+            ).reshape(bsz, n_views, c, da3_h, da3_w).to(out_dtype)
+
+        # When image was resized from (h, w) to (da3_h, da3_w), scale K proportionally if K was defined at (h, w)
+        eff_K = K
+        eff_K_ref_hw = K_ref_hw if K_ref_hw is not None else (h, w)
+        if eff_K is not None and eff_K_ref_hw == (h, w) and (h != da3_h or w != da3_w):
+            eff_K = eff_K.float().clone()
+            eff_K[..., 0, 0] = eff_K[..., 0, 0] * (float(da3_w) / float(w))
+            eff_K[..., 0, 2] = eff_K[..., 0, 2] * (float(da3_w) / float(w))
+            eff_K[..., 1, 1] = eff_K[..., 1, 1] * (float(da3_h) / float(h))
+            eff_K[..., 1, 2] = eff_K[..., 1, 2] * (float(da3_h) / float(h))
+            eff_K_ref_hw = (da3_h, da3_w)
 
         out = self.forward(
             rgb_qwen=rgb_qwen,
             rgb_da3=rgb_da3,
             input_ids=input_ids,
             attention_mask=attention_mask,
+            prompt_attention_mask=prompt_attention_mask,
             timestamps=timestamps,
+            stream_ids=stream_ids_t,
             view_mask=valid,
-            K_supplied=K,
-            K_ref_hw=K_ref_hw if K_ref_hw is not None else (h, w),
+            K_supplied=eff_K,
+            K_ref_hw=eff_K_ref_hw,
             fk_baseline_m=fk_baseline_m,
             cam_height_m=cam_height_m,
             world_to_base_T=world_to_base_T,
             base_transform_valid=base_transform_valid,
             proprio=proprio,
+            t_goal=t_goal,
             prev_state=state,
             streaming_causal=streaming_causal,
             return_logits=return_logits,
@@ -2172,6 +2988,164 @@ class SpatialV2Stage2Model(nn.Module):
         )
         assert isinstance(out, Stage2ForwardOutput)
         return out
+
+    def export_config_dict(self) -> Dict[str, Any]:
+        """Serialize complete self-contained architecture config (zero Trinity YAML/path dependencies, P0.8)."""
+        da3_arch_cfg: Optional[Dict[str, Any]] = None
+        if isinstance(self.frontend, ArmCNativeFrontend) and hasattr(self.frontend.trunk, "arch_config"):
+            da3_arch_cfg = dict(getattr(self.frontend.trunk, "arch_config"))
+        elif self.frontend_type == "arm_c_native" and not self.tiny:
+            da3_arch_cfg = dict(DEFAULT_DA3_ARCH_CONFIG)
+
+        qwen_cfg_dict = dict(self.lm.config.to_dict())
+        qwen_cfg_dict["_name_or_path"] = ""
+        for sub_k in ("text_config", "vision_config"):
+            if isinstance(qwen_cfg_dict.get(sub_k), dict):
+                qwen_cfg_dict[sub_k] = dict(qwen_cfg_dict[sub_k])
+                qwen_cfg_dict[sub_k]["_name_or_path"] = ""
+
+        return {
+            "schema_version": "spatial_v2_unified_bundle_v2",
+            "frontend": self.frontend_type,
+            "tiny": bool(self.tiny),
+            "teacher_dim": int(self.teacher_dim),
+            "tap_layers": [int(x) for x in self.tap_layers],
+            "slot_inject_layers": [int(x) for x in self.slot_inject_layers],
+            "freeze_scale_donor": bool(self.freeze_scale_donor),
+            "freeze_qwen_vision": bool(self.freeze_qwen_vision),
+            "lora_rank": int(self.lora_rank),
+            "lora_alpha": float(self.lora_alpha),
+            "lora_start_block": int(self.lora_start_block),
+            "unfreeze_last_k": int(self.unfreeze_last_k),
+            "arm_c_trunk_mode": str(self.arm_c_trunk_mode),
+            "rope_max_coord": int(self.rope_max_coord),
+            "use_geo_slots": bool(self.use_geo_slots),
+            "depth_fov_norm": bool(self.depth_fov_norm),
+            "use_scale_anchor": bool(self.use_scale_anchor),
+            "use_4d_flow": bool(self.use_4d_flow),
+            "use_vla_aux": bool(self.use_vla_aux),
+            "vla_head_mode": str(self.vla_head_mode),
+            "vla_chunk_size": int(self.vla_head_cfg.chunk_size),
+            "vla_action_dim": int(self.vla_head_cfg.action_dim),
+            "vla_proprio_dim": int(self.vla_head_cfg.proprio_dim),
+            "detach_vla_backbone": bool(self.detach_vla_backbone),
+            "qwen_config": qwen_cfg_dict,
+            "da3_arch_config": da3_arch_cfg,
+            "native_depth_cfg": asdict(self.native_depth_cfg),
+            "geo_slots_cfg": asdict(self.geo_slots_cfg),
+            "vla_head_cfg": asdict(self.vla_head_cfg),
+            "requires_teacher_files": False,
+        }
+
+    def save_unified_bundle(
+        self,
+        bundle_dir: str | Path,
+        tokenizer: Optional[object] = None,
+        extra_metadata: Optional[Dict[str, Any]] = None,
+    ) -> Path:
+        """Export a 100% self-contained single-checkpoint bundle (safetensors + full config + FP32 manifest, P0.8)."""
+        out_dir = Path(bundle_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Materialize full CPU tensors cleanly even when wrapped in FSDP2 (DTensor)
+        raw_sd = self.state_dict()
+        cpu_sd: Dict[str, torch.Tensor] = {}
+        seen_ptrs: set[Tuple[int, Tuple[int, ...], torch.dtype]] = set()
+        for k, v in raw_sd.items():
+            t = v.full_tensor() if hasattr(v, "full_tensor") else v
+            t_cpu = t.detach().cpu().contiguous()
+            # Clone aliased/tied storages (e.g., tied lm_head.weight) so safetensors save succeeds cleanly
+            ptr_key = (int(t_cpu.untyped_storage().data_ptr()), tuple(t_cpu.shape), t_cpu.dtype)
+            if ptr_key in seen_ptrs:
+                t_cpu = t_cpu.clone()
+            else:
+                seen_ptrs.add(ptr_key)
+            cpu_sd[k] = t_cpu
+
+        weights_path = out_dir / "model.safetensors"
+        safetensors_save_file(cpu_sd, str(weights_path))
+
+        cfg_dict = self.export_config_dict()
+        if extra_metadata:
+            cfg_dict["extra_metadata"] = extra_metadata
+        (out_dir / "bundle_config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+
+        fp32_manifest = collect_all_fp32_protected_manifest(self)
+        (out_dir / "fp32_manifest.json").write_text(json.dumps(fp32_manifest, indent=2), encoding="utf-8")
+
+        if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
+            tokenizer.save_pretrained(str(out_dir))
+
+        return out_dir
+
+    @classmethod
+    def load_unified_bundle(
+        cls,
+        bundle_dir: str | Path,
+        device: str | torch.device = "cpu",
+        param_dtype: Optional[torch.dtype] = None,
+        gradient_checkpointing: bool = False,
+        strict: bool = True,
+    ) -> "SpatialV2Stage2Model":
+        """Cold-load a unified bundle 100% offline with ZERO Trinity/external checkpoint or YAML paths (P0.8)."""
+        in_dir = Path(bundle_dir)
+        cfg_path = in_dir / "bundle_config.json"
+        weights_path = in_dir / "model.safetensors"
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Missing bundle_config.json in {in_dir}")
+        if not weights_path.is_file():
+            raise FileNotFoundError(f"Missing model.safetensors in {in_dir}")
+
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        qwen_cfg = Qwen3_5Config.from_dict(cfg["qwen_config"])
+
+        model = cls(
+            frontend=cfg["frontend"],
+            init_ckpt=None,
+            qwen_visual_ckpt=None,
+            da3_ckpt=None,
+            da3_arch_config=cfg.get("da3_arch_config"),
+            qwen_config=qwen_cfg,
+            stage1a_ckpt=None,
+            arm_c_ckpt=None,
+            teacher_dim=int(cfg.get("teacher_dim", 3072)),
+            tap_layers=tuple(int(x) for x in cfg.get("tap_layers", (16, 24))),
+            slot_inject_layers=tuple(int(x) for x in cfg.get("slot_inject_layers", (16, 24))),
+            freeze_scale_donor=bool(cfg.get("freeze_scale_donor", True)),
+            freeze_qwen_vision=bool(cfg.get("freeze_qwen_vision", False)),
+            lora_rank=int(cfg.get("lora_rank", 16)),
+            lora_alpha=float(cfg.get("lora_alpha", 32.0)),
+            lora_start_block=int(cfg.get("lora_start_block", 24)),
+            unfreeze_last_k=int(cfg.get("unfreeze_last_k", 4)),
+            arm_c_trunk_mode=cfg.get("arm_c_trunk_mode", "last4"),
+            rope_max_coord=int(cfg.get("rope_max_coord", 27)),
+            use_geo_slots=bool(cfg.get("use_geo_slots", True)),
+            depth_fov_norm=bool(cfg.get("depth_fov_norm", True)),
+            use_scale_anchor=bool(cfg.get("use_scale_anchor", True)),
+            use_4d_flow=bool(cfg.get("use_4d_flow", True)),
+            use_vla_aux=bool(cfg.get("use_vla_aux", False)),
+            vla_head_mode=cfg.get("vla_head_mode", "none"),
+            vla_chunk_size=cfg.get("vla_chunk_size"),
+            vla_action_dim=cfg.get("vla_action_dim"),
+            vla_proprio_dim=cfg.get("vla_proprio_dim"),
+            detach_vla_backbone=bool(cfg.get("detach_vla_backbone", False)),
+            allow_compact_fallback=True,
+            skip_pretrained_load=True,
+            gradient_checkpointing=gradient_checkpointing,
+            tiny=bool(cfg.get("tiny", False)),
+            param_dtype=param_dtype,
+        )
+
+        # Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
+        model.enforce_gated_deltanet_fp32()
+        sd = safetensors_load_file(str(weights_path), device="cpu")
+        model.load_state_dict(sd, strict=strict)
+        if param_dtype is not None:
+            model.to(device=device, dtype=param_dtype)
+        else:
+            model.to(device=device)
+        model.enforce_gated_deltanet_fp32()
+        return model
 
     @classmethod
     def from_unified_config(cls, cfg: SpatialV2UnifiedConfig, **overrides: object) -> "SpatialV2Stage2Model":
@@ -2188,7 +3162,11 @@ class SpatialV2Stage2Model(nn.Module):
             use_geo_slots=cfg.use_geo_slots,
             depth_fov_norm=cfg.depth_fov_norm,
             use_scale_anchor=cfg.native_depth.use_scale_anchor,
+            use_4d_flow=cfg.native_depth.use_4d_flow,
             vla_head_mode=cfg.vla_head_mode,
+            vla_chunk_size=cfg.vla_head.chunk_size,
+            vla_action_dim=cfg.vla_head.action_dim,
+            vla_proprio_dim=cfg.vla_head.proprio_dim,
             detach_vla_backbone=cfg.vla_head.detach_backbone,
             allow_compact_fallback=cfg.allow_compact_fallback,
             tiny=cfg.tiny,

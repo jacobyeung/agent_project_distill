@@ -36,6 +36,8 @@ import shutil
 from safetensors.torch import load_file as load_safetensors_file
 from safetensors.torch import save_file as save_safetensors_file
 
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
 from .arm_c_loader import DEFAULT_DA3_DIR
 from .data_k1_local import DEFAULT_EXCL_DIR, DEFAULT_FRAMES_ROOT, DEFAULT_MANIFEST_PATH
 from .stage1a_model import DEFAULT_DA3_CKPT, DEFAULT_QWEN_VISUAL_CKPT, DA3GiantTeacher
@@ -49,6 +51,8 @@ from .stage2_model import (
     HAS_LIGER_FLCE,
     FrontendType,
     SpatialV2Stage2Model,
+    apply_fsdp2_mixed_precision,
+    collect_all_fp32_protected_manifest,
     collect_fp32_dtype_manifest,
     verify_gated_deltanet_fp32,
 )
@@ -124,18 +128,9 @@ class StatelessLowMemAdamW(torch.optim.Optimizer):
         return loss
 
 
-def apply_fsdp2_sharding(model: SpatialV2Stage2Model) -> None:
-    """Apply PyTorch composable FSDP2 (`fully_shard`) across Qwen3.5 vision, decoder layers, and front-end."""
-    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
-
-    mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    for blk in model.lm.model.visual.blocks:
-        fully_shard(blk, mp_policy=mp_policy)
-    fully_shard(model.lm.model.visual, mp_policy=mp_policy)
-    for layer in model.lm.model.language_model.layers:
-        fully_shard(layer, mp_policy=mp_policy)
-    fully_shard(model.frontend, mp_policy=mp_policy)
-    fully_shard(model, mp_policy=mp_policy)
+def apply_fsdp2_sharding(model: SpatialV2Stage2Model, mesh: Optional[object] = None) -> Dict[str, int]:
+    """Apply PyTorch composable FSDP2 (`fully_shard`) with uniform-dtype FP32/BF16 param groups (P0.4)."""
+    return apply_fsdp2_mixed_precision(model, mesh=mesh)
 
 
 def project_4xh100_fsdp2_vram(
@@ -143,18 +138,20 @@ def project_4xh100_fsdp2_vram(
     trainable_params: int,
     measured_activation_gib: float,
     world_size: int = 4,
-) -> Dict[str, float]:
-    """Compute exact 4x H100 80GB FSDP2 (`fully_shard`) per-GPU VRAM breakdown from measured components."""
+    fp32_protected_params: int = 0,
+) -> Dict[str, object]:
+    """Analytical 4x H100 80GB FSDP2 (`fully_shard`) per-GPU VRAM estimate from measured activations (P2)."""
     gib = 1024.0**3
-    sharded_params_bf16_gib = (total_params * 2.0) / (world_size * gib)
+    bf16_params = max(0, int(total_params) - int(fp32_protected_params))
+    sharded_params_gib = (bf16_params * 2.0 + int(fp32_protected_params) * 4.0) / (world_size * gib)
     sharded_grads_bf16_gib = (trainable_params * 2.0) / (world_size * gib)
-    # FP32 master weight shard (4B) + exp_avg (4B) + exp_avg_sq (4B) = 12 bytes / trainable param / world_size
-    sharded_adamw_fp32_gib = (trainable_params * 12.0) / (world_size * gib)
-    # 2x all-gather prefetch buffer for a single Qwen3_5DecoderLayer (~0.25B params * 2B * 2 = ~0.95 GiB)
+    # AdamW m + v in FP32 (8B/trainable param) + FP32 master copy (4B for BF16 trainable params)
+    bf16_trainable = max(0, int(trainable_params) - int(fp32_protected_params))
+    sharded_adamw_fp32_gib = (trainable_params * 8.0 + bf16_trainable * 4.0) / (world_size * gib)
     allgather_buffer_gib = 1.10
     cuda_nccl_context_gib = 2.40
     projected_peak_gib = (
-        sharded_params_bf16_gib
+        sharded_params_gib
         + sharded_grads_bf16_gib
         + sharded_adamw_fp32_gib
         + allgather_buffer_gib
@@ -162,8 +159,10 @@ def project_4xh100_fsdp2_vram(
         + cuda_nccl_context_gib
     )
     return {
+        "is_analytical_projection": True,
         "world_size": world_size,
-        "sharded_params_bf16_gib": round(sharded_params_bf16_gib, 3),
+        "fp32_protected_params": int(fp32_protected_params),
+        "sharded_params_bf16_gib": round(sharded_params_gib, 3),
         "sharded_grads_bf16_gib": round(sharded_grads_bf16_gib, 3),
         "sharded_adamw_fp32_gib": round(sharded_adamw_fp32_gib, 3),
         "allgather_buffer_gib": round(allgather_buffer_gib, 3),
@@ -204,7 +203,7 @@ def _gather_full_state_dict(
     is_dist: bool = False,
     sharding: str = "none",
 ) -> Dict[str, torch.Tensor]:
-    """Gather a full CPU state dict across all ranks (handles single-GPU, DDP, and FSDP2 cleanly)."""
+    """Gather a full CPU state dict across all ranks (handles single-GPU, DDP, and FSDP2/DTensor cleanly)."""
     if is_dist and sharding == "fsdp2":
         from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
@@ -212,16 +211,20 @@ def _gather_full_state_dict(
         raw_sd = get_model_state_dict(model, options=opts)
     else:
         raw_sd = model.state_dict()
-    return {k: v.detach().cpu().contiguous() for k, v in raw_sd.items()}
+    out: Dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        t = v.full_tensor() if hasattr(v, "full_tensor") else v
+        out[k] = t.detach().cpu().contiguous()
+    return out
 
 
 def _detach_shared_storages(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     """Clone any tensor sharing storage (e.g., tied lm_head/embed_tokens) for safetensors compatibility."""
-    seen_ptrs: set[Tuple[int, int]] = set()
+    seen_ptrs: set[Tuple[int, Tuple[int, ...], torch.dtype]] = set()
     clean: Dict[str, torch.Tensor] = {}
     for k, t in state_dict.items():
         t_cpu = t.detach().cpu().contiguous()
-        ptr_key = (int(t_cpu.untyped_storage().data_ptr()), int(t_cpu.numel()))
+        ptr_key = (int(t_cpu.untyped_storage().data_ptr()), tuple(t_cpu.shape), t_cpu.dtype)
         if ptr_key in seen_ptrs:
             t_cpu = t_cpu.clone()
         else:
@@ -241,18 +244,26 @@ def export_consolidated_bundle(
     rank: int = 0,
     extra_metadata: Optional[Dict[str, object]] = None,
 ) -> Dict[str, object]:
-    """Export a self-contained single-checkpoint Spatial-V2 deployment bundle.
+    """Export a self-contained single-checkpoint Spatial-V2 deployment bundle (P0.3, P0.4, P0.8).
 
     Must be called on ALL ranks when `sharding == "fsdp2"` so full state dict gathering does not deadlock.
     Saves:
       - `model_consolidated.safetensors` (full trained LM + Arm C + native heads + slots + VLA head; ZERO `da3_metric`)
-      - `model_config.json` (complete reconstruction spec)
-      - `dtype_manifest.json` (48 GatedDeltaNet fp32 tensor manifest + SHA256 + `requires_teacher_files=False`)
+      - `model_config.json` (complete self-contained Qwen3.5 + DA3 + Spatial-V2 config; ZERO Trinity paths!)
+      - `dtype_manifest.json` (72 GatedDeltaNet + rotary + geometry fp32 tensor manifest + SHA256)
       - `tokenizer/` (when tokenizer or `tokenizer_dir` is provided)
     """
-    model.enforce_gated_deltanet_fp32()
-    fp32_count, _ = verify_gated_deltanet_fp32(model, expected_count=48)
+    if sharding != "fsdp2":
+        model.enforce_gated_deltanet_fp32()
+    lm_layers = getattr(getattr(getattr(model, "lm", None), "model", None), "language_model", None)
+    expected_fp32_cnt = (
+        3 * sum(1 for lyr in lm_layers.layers if getattr(lyr, "linear_attn", None) is not None)
+        if lm_layers is not None and hasattr(lm_layers, "layers")
+        else 72
+    )
+    fp32_count, _ = verify_gated_deltanet_fp32(model, expected_count=expected_fp32_cnt)
     fp32_manifest = collect_fp32_dtype_manifest(model)
+    all_fp32_manifest = collect_all_fp32_protected_manifest(model)
 
     full_sd = _gather_full_state_dict(model, is_dist=is_dist, sharding=sharding)
 
@@ -262,13 +273,15 @@ def export_consolidated_bundle(
     out_dir = Path(bundle_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Guarantee zero exported da3_metric teacher weights and strict fp32 on all 48 GatedDeltaNet tensors
+    # Guarantee zero exported da3_metric teacher weights and strict fp32 on all protected tensors
     forbidden = [k for k in full_sd.keys() if "da3_metric" in k]
     if forbidden:
         raise RuntimeError(f"Refusing to export da3_metric teacher weights in deployment bundle: {forbidden[:5]}")
     for k in fp32_manifest.keys():
         if k in full_sd and full_sd[k].dtype != torch.float32:
-            full_sd[k] = full_sd[k].float()
+            raise RuntimeError(
+                f"Exported GatedDeltaNet parameter {k!r} drifted to {full_sd[k].dtype} before serialization!"
+            )
 
     clean_sd = _detach_shared_storages(full_sd)
     weights_path = out_dir / "model_consolidated.safetensors"
@@ -277,29 +290,10 @@ def export_consolidated_bundle(
     os.replace(tmp_weights, weights_path)
     weights_sha256 = _sha256_file(weights_path)
 
-    model_cfg: Dict[str, object] = {
-        "format": "spatial_v2_consolidated_v1",
-        "frontend": model.frontend_type,
-        "tiny": bool(model.tiny),
-        "teacher_dim": int(model.cfg.sf2.teacher_dim),
-        "tap_layers": list(model.tap_layers),
-        "slot_inject_layers": list(model.slot_inject_layers),
-        "freeze_scale_donor": bool(model.freeze_scale_donor),
-        "arm_c_trunk_mode": str(model.arm_c_trunk_mode),
-        "rope_max_coord": int(model.rope_max_coord),
-        "lora_rank": int(model.lora_rank),
-        "lora_alpha": float(model.lora_alpha),
-        "lora_start_block": int(model.lora_start_block),
-        "unfreeze_last_k": int(model.unfreeze_last_k),
-        "use_geo_slots": bool(model.use_geo_slots),
-        "depth_fov_norm": bool(model.depth_fov_norm),
-        "use_scale_anchor": bool(model.use_scale_anchor),
-        "use_vla_aux": bool(model.use_vla_aux),
-        "vla_head_mode": str(model.vla_head_mode),
-        "detach_vla_backbone": bool(model.detach_vla_backbone),
-        "requires_teacher_files": False,
-        "external_tool_calls_at_inference": False,
-    }
+    model_cfg: Dict[str, object] = dict(model.export_config_dict())
+    model_cfg["format"] = "spatial_v2_consolidated_v2"
+    model_cfg["requires_teacher_files"] = False
+    model_cfg["external_tool_calls_at_inference"] = False
     (out_dir / "model_config.json").write_text(json.dumps(model_cfg, indent=2) + "\n")
 
     dtype_manifest_payload: Dict[str, object] = {
@@ -308,6 +302,7 @@ def export_consolidated_bundle(
         "total_tensors": len(clean_sd),
         "gated_deltanet_fp32_count": fp32_count,
         "gated_deltanet_fp32_tensors": fp32_manifest,
+        "all_fp32_protected_tensors": all_fp32_manifest,
         "requires_teacher_files": False,
         "metrics": metrics or {},
         "extra_metadata": extra_metadata or {},
@@ -354,7 +349,7 @@ def cold_load_consolidated_bundle(
     offline: bool = True,
     verify_sha256: bool = True,
 ) -> Tuple[SpatialV2Stage2Model, Dict[str, object]]:
-    """Cold-load a consolidated Spatial-V2 bundle with network disabled and ZERO teacher files."""
+    """Cold-load a consolidated Spatial-V2 bundle 100% offline with ZERO teacher/Trinity files (P0.3, P0.8)."""
     bdir = Path(bundle_dir)
     cfg_path = bdir / "model_config.json"
     manifest_path = bdir / "dtype_manifest.json"
@@ -382,17 +377,26 @@ def cold_load_consolidated_bundle(
             os.environ["HF_HUB_OFFLINE"] = "1"
             os.environ["TRANSFORMERS_OFFLINE"] = "1"
 
+        qwen_cfg = (
+            Qwen3_5Config.from_dict(model_cfg["qwen_config"])
+            if "qwen_config" in model_cfg and model_cfg["qwen_config"] is not None
+            else None
+        )
+
         model = SpatialV2Stage2Model(
             frontend=model_cfg["frontend"],
             init_ckpt=None,
             qwen_visual_ckpt=None,
             da3_ckpt=None,
+            da3_arch_config=model_cfg.get("da3_arch_config"),
+            qwen_config=qwen_cfg,
             stage1a_ckpt=None,
             arm_c_ckpt=None,
             teacher_dim=int(model_cfg.get("teacher_dim", 64 if model_cfg.get("tiny") else 3072)),
             tap_layers=tuple(int(x) for x in model_cfg.get("tap_layers", [16, 24])),
             slot_inject_layers=tuple(int(x) for x in model_cfg.get("slot_inject_layers", [16, 24])),
             freeze_scale_donor=bool(model_cfg.get("freeze_scale_donor", True)),
+            freeze_qwen_vision=bool(model_cfg.get("freeze_qwen_vision", False)),
             arm_c_trunk_mode=model_cfg.get("arm_c_trunk_mode", "last4"),
             rope_max_coord=int(model_cfg.get("rope_max_coord", 27)),
             lora_rank=int(model_cfg.get("lora_rank", 16)),
@@ -402,15 +406,21 @@ def cold_load_consolidated_bundle(
             use_geo_slots=bool(model_cfg.get("use_geo_slots", True)),
             depth_fov_norm=bool(model_cfg.get("depth_fov_norm", True)),
             use_scale_anchor=bool(model_cfg.get("use_scale_anchor", True)),
+            use_4d_flow=bool(model_cfg.get("use_4d_flow", True)),
             use_vla_aux=bool(model_cfg.get("use_vla_aux", False)),
             vla_head_mode=model_cfg.get("vla_head_mode", "none"),
+            vla_chunk_size=model_cfg.get("vla_chunk_size"),
+            vla_action_dim=model_cfg.get("vla_action_dim"),
+            vla_proprio_dim=model_cfg.get("vla_proprio_dim"),
             detach_vla_backbone=bool(model_cfg.get("detach_vla_backbone", False)),
             allow_compact_fallback=bool(model_cfg.get("tiny", False)),
-            skip_pretrained_load=True,  # ZERO external DA3 teacher files touched!
+            skip_pretrained_load=True,  # ZERO external DA3 teacher/YAML files touched!
             gradient_checkpointing=False,
             tiny=bool(model_cfg.get("tiny", False)),
         )
 
+        # P0.3: Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
+        model.enforce_gated_deltanet_fp32()
         sd = load_safetensors_file(str(weights_path), device="cpu")
         forbidden = [k for k in sd.keys() if "da3_metric" in k]
         if forbidden:
@@ -423,7 +433,7 @@ def cold_load_consolidated_bundle(
             model = model.to(device=device)
         model.enforce_gated_deltanet_fp32()
 
-        expected_fp32_count = int(manifest.get("gated_deltanet_fp32_count", 48))
+        expected_fp32_count = int(manifest.get("gated_deltanet_fp32_count", 72))
         actual_count, _ = verify_gated_deltanet_fp32(model, expected_count=expected_fp32_count)
         loaded_manifest = collect_fp32_dtype_manifest(model)
         if loaded_manifest != manifest.get("gated_deltanet_fp32_tensors", loaded_manifest):
@@ -455,18 +465,24 @@ def save_stage2_checkpoint(
     rank: int = 0,
 ) -> None:
     """Save complete Spatial-V2 checkpoint (default full LM + Arm C + native heads + slots + fp32 manifest)."""
-    model.enforce_gated_deltanet_fp32()
+    if sharding != "fsdp2":
+        model.enforce_gated_deltanet_fp32()
     fp32_manifest = collect_fp32_dtype_manifest(model)
     full_sd = _gather_full_state_dict(model, is_dist=is_dist, sharding=sharding)
 
     if is_dist and rank != 0:
         return
 
+    def _sub_sd(prefix: str) -> Dict[str, torch.Tensor]:
+        p = prefix + "."
+        return {k[len(p) :]: v for k, v in full_sd.items() if k.startswith(p)}
+
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".pt.tmp")
     save_full = bool(getattr(args, "save_full_lm", True)) or model.tiny
     payload: Dict[str, object] = {
         "step": step,
+        "model_config": model.export_config_dict(),
         "frontend": model.frontend_type,
         "tap_layers": model.tap_layers,
         "slot_inject_layers": model.slot_inject_layers,
@@ -474,34 +490,35 @@ def save_stage2_checkpoint(
         "use_geo_slots": model.use_geo_slots,
         "depth_fov_norm": model.depth_fov_norm,
         "use_scale_anchor": model.use_scale_anchor,
+        "use_4d_flow": model.use_4d_flow,
         "use_vla_aux": model.use_vla_aux,
         "vla_head_mode": model.vla_head_mode,
         "tiny": model.tiny,
         "args": vars(args),
         "metrics": metrics,
         "gated_deltanet_fp32_manifest": fp32_manifest,
-        "frontend_state_dict": model.frontend.state_dict(),
-        "slot_cross_attns": model.slot_cross_attns.state_dict(),
-        "tap_pose_heads": model.tap_pose_heads.state_dict(),
-        "tap_depth_heads": model.tap_depth_heads.state_dict(),
-        "tap_cam_projs": model.tap_cam_projs.state_dict(),
-        "sf2_loss": model.sf2_loss.state_dict(),
-        "front_sf2_probe": model.front_sf2_probe.state_dict(),
-        "scale_donor": model.scale_donor.state_dict(),
+        "frontend_state_dict": _sub_sd("frontend"),
+        "slot_cross_attns": _sub_sd("slot_cross_attns"),
+        "tap_pose_heads": _sub_sd("tap_pose_heads"),
+        "tap_depth_heads": _sub_sd("tap_depth_heads"),
+        "tap_cam_projs": _sub_sd("tap_cam_projs"),
+        "sf2_loss": _sub_sd("sf2_loss"),
+        "front_sf2_probe": _sub_sd("front_sf2_probe"),
+        "scale_donor": _sub_sd("scale_donor"),
     }
     if model.front_pose_head is not None:
-        payload["front_pose_head"] = model.front_pose_head.state_dict()
+        payload["front_pose_head"] = _sub_sd("front_pose_head")
     if model.front_depth_head is not None:
-        payload["front_depth_head"] = model.front_depth_head.state_dict()
+        payload["front_depth_head"] = _sub_sd("front_depth_head")
     if model.flow_expert is not None:
-        payload["flow_expert"] = model.flow_expert.state_dict()
+        payload["flow_expert"] = _sub_sd("flow_expert")
     if model.qwen_oft_head is not None:
-        payload["qwen_oft_head"] = model.qwen_oft_head.state_dict()
+        payload["qwen_oft_head"] = _sub_sd("qwen_oft_head")
     if model.nav_action_head is not None:
-        payload["nav_action_head"] = model.nav_action_head.state_dict()
+        payload["nav_action_head"] = _sub_sd("nav_action_head")
     if save_full:
         payload["model_state_dict"] = full_sd
-        payload["lm_state_dict"] = {k[len("lm.") :]: v for k, v in full_sd.items() if k.startswith("lm.")}
+        payload["lm_state_dict"] = _sub_sd("lm")
         if not (is_dist and sharding == "fsdp2"):
             payload["optimizer_state_dict"] = optimizer.state_dict()
     torch.save(payload, tmp)
@@ -554,6 +571,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--no-geo-slots", action="store_true")
     ap.add_argument("--no-depth-fov-norm", action="store_true")
     ap.add_argument("--no-scale-anchor", action="store_true")
+    ap.add_argument("--no-4d-flow", action="store_true")
     ap.add_argument("--use-vla-aux", action="store_true")
     ap.add_argument(
         "--vla-head-mode",
@@ -561,12 +579,17 @@ def parse_args() -> argparse.Namespace:
         choices=("none", "qwen_oft", "flow_expert", "nav_head"),
         default="none",
     )
+    ap.add_argument("--vla-chunk-size", type=int, default=None)
+    ap.add_argument("--vla-action-dim", type=int, default=None)
+    ap.add_argument("--vla-proprio-dim", type=int, default=None)
     ap.add_argument("--detach-vla-backbone", action="store_true")
     ap.add_argument("--allow-compact-fallback", action="store_true")
     ap.add_argument("--no-grad-ckpt", action="store_true")
     ap.add_argument("--synthetic-data", action="store_true", help="Zero-disk synthetic data for VRAM smoke tests")
     ap.add_argument("--has-4d-teacher", action="store_true", help="Enable 4D dynamic teacher targets in synthetic mode")
     ap.add_argument("--tiny", action="store_true", help="Tiny 32-layer Qwen3.5 config for fast CPU unit tests")
+    ap.add_argument("--tokenizer-path", type=str, default=None, help="Real HF tokenizer directory (defaults to --init-ckpt dir)")
+    ap.add_argument("--use-gauge-twins", action="store_true", help="Enable paired GaugeTwin augmentations in Stage2SpatialDataset")
     ap.add_argument("--single-gpu-opt", type=str, choices=("auto", "adamw", "stateless"), default="auto")
     ap.add_argument("--save-every", type=int, default=250)
     ap.add_argument("--save-full-lm", dest="save_full_lm", action="store_true", default=True)
@@ -628,22 +651,22 @@ def main() -> None:
         use_geo_slots=(not args.no_geo_slots),
         depth_fov_norm=(not args.no_depth_fov_norm),
         use_scale_anchor=(not args.no_scale_anchor),
+        use_4d_flow=(not args.no_4d_flow),
         use_vla_aux=args.use_vla_aux,
         vla_head_mode=args.vla_head_mode,
+        vla_chunk_size=args.vla_chunk_size,
+        vla_action_dim=args.vla_action_dim,
+        vla_proprio_dim=args.vla_proprio_dim,
         detach_vla_backbone=args.detach_vla_backbone,
         allow_compact_fallback=args.allow_compact_fallback,
         gradient_checkpointing=(not args.no_grad_ckpt),
         tiny=args.tiny,
         param_dtype=amp_dtype if device.type == "cuda" else torch.float32,
     ).to(device=device, dtype=amp_dtype if device.type == "cuda" else torch.float32)
-    model.verify_fp32_deltanet(expected_count=48)
+    model.verify_fp32_deltanet(expected_count=72)
 
     param_counts = model.parameter_counts()
     init_time_s = time.monotonic() - t_init0
-
-    weights_vram_gib = (
-        float(torch.cuda.memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
-    )
 
     # 2. Apply FSDP2 (`fully_shard`) or DDP if running multi-GPU
     train_engine: nn.Module = model
@@ -651,11 +674,18 @@ def main() -> None:
         apply_fsdp2_sharding(model)
         train_engine = model
     elif is_dist and args.sharding == "ddp":
+        # Conditional branches (e.g., stream_gate without prev_state, anchor_conf_mlp without anchors,
+        # bridge_cam_proj) may be unused in single-window clips (P1.9).
         train_engine = DDP(
             model,
             device_ids=[local_rank] if device.type == "cuda" else None,
-            find_unused_parameters=False,
+            find_unused_parameters=True,
         )
+
+    # Measure post-sharding weight allocation so activation delta (post_fwd - weights) stays on one basis (P2)
+    weights_vram_gib = (
+        float(torch.cuda.memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
+    )
 
     # 3. Optimizer selection (auto-selects StatelessLowMemAdamW on single <=49GB GPU with >3B trainable params)
     param_groups = model.build_param_groups(
@@ -684,7 +714,18 @@ def main() -> None:
     teacher: Optional[DA3GiantTeacher] = None
     split_summary: Dict[str, object] = {"mode": "synthetic_zero_disk"}
 
+    resolved_tokenizer_path: Optional[str] = args.tokenizer_path
+    if not resolved_tokenizer_path and args.init_ckpt and Path(args.init_ckpt).is_dir():
+        resolved_tokenizer_path = args.init_ckpt
+
+    train_ds: Optional[Stage2SpatialDataset] = None
     if not args.synthetic_data:
+        if model.use_vla_aux:
+            raise ValueError(
+                f"Real Stage2SpatialDataset (K1+E05) emits no VLA action/navigation targets, "
+                f"so vla_head_mode={model.vla_head_mode!r} would leave l_vla_aux=0.0 (P1.7). "
+                "Use --vla-head-mode none for K1+E05 training or run a VLA dataset/synthetic smoke."
+            )
         train_ds = Stage2SpatialDataset(
             split="train",
             num_views=args.num_views,
@@ -698,6 +739,9 @@ def main() -> None:
             e05_jsonl=args.e05_jsonl,
             random_subsample=args.random_subsample,
             seed=args.seed,
+            tokenizer_path=resolved_tokenizer_path,
+            allow_surrogate_tokenizer=bool(args.tiny and resolved_tokenizer_path is None),
+            use_gauge_twins=bool(args.use_gauge_twins),
         )
         split_summary = getattr(train_ds, "split_summary", {"train_captures": len(train_ds)})
         train_sampler = (
@@ -783,7 +827,12 @@ def main() -> None:
                     vocab_size=model.lm.config.text_config.vocab_size,
                     teacher_dim=64 if args.tiny else args.teacher_dim,
                     has_4d_teacher=args.has_4d_teacher,
-                    include_vla=args.use_vla_aux,
+                    include_vla=model.use_vla_aux,
+                    vla_chunk_size=model.vla_head_cfg.chunk_size,
+                    vla_action_dim=model.vla_head_cfg.action_dim,
+                    vla_proprio_dim=model.vla_head_cfg.proprio_dim,
+                    vla_head_mode=model.vla_head_mode,
+                    nav_num_actions=model.vla_head_cfg.nav_num_actions,
                     device=device,
                     dtype=amp_dtype,
                     seed=args.seed + step * 100 + micro + rank * 10000,
@@ -818,6 +867,7 @@ def main() -> None:
                         rgb_da3=gpu_batch["rgb_da3"],
                         input_ids=gpu_batch["input_ids"],
                         attention_mask=gpu_batch["attention_mask"],
+                        prompt_attention_mask=gpu_batch.get("prompt_attention_mask"),
                         labels=gpu_batch["labels"],
                         timestamps=gpu_batch["timestamps"],
                         view_mask=gpu_batch["view_mask"],
@@ -931,10 +981,11 @@ def main() -> None:
 
     export_info: Optional[Dict[str, object]] = None
     if args.export_bundle_dir:
-        tok_dir = args.init_ckpt if (args.init_ckpt and Path(args.init_ckpt).is_dir()) else None
+        tok_dir = resolved_tokenizer_path
         export_info = export_consolidated_bundle(
             bundle_dir=args.export_bundle_dir,
             model=model,
+            tokenizer=train_ds.tokenizer if train_ds is not None else None,
             tokenizer_dir=tok_dir,
             metrics=loss_curve[-1] if loss_curve else {},
             is_dist=is_dist,
@@ -950,11 +1001,13 @@ def main() -> None:
         mean_steps_per_sec = 1.0 / max(mean_step_s, 1e-6)
         mean_tokens_per_sec = float(tokens_per_step) / max(mean_step_s, 1e-6)
 
+        fp32_protected_params = sum(p.numel() for p in model.parameters() if p.dtype == torch.float32)
         h100_projection = project_4xh100_fsdp2_vram(
             total_params=param_counts["total_params"],
             trainable_params=param_counts["total_trainable"],
             measured_activation_gib=max_activation_vram_gib,
             world_size=4,
+            fp32_protected_params=fp32_protected_params,
         )
 
         summary = {

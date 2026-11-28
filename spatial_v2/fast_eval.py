@@ -277,20 +277,142 @@ def eval_k1_arm_c_parity(
 
 
 @torch.no_grad()
+def eval_k1_native_bundle(
+    device: torch.device,
+    bundle_dir: str | Path,
+    manifest_path: str = DEFAULT_MANIFEST_PATH,
+    frames_root: str = DEFAULT_FRAMES_ROOT,
+    excl_dir: str = DEFAULT_EXCL_DIR,
+    num_views: int = 16,
+    grid_size: int = 20,
+    max_clips: Optional[int] = None,
+    ref_json: Optional[str | Path] = None,
+    offline: bool = True,
+) -> Dict[str, object]:
+    """Evaluate a cold-loaded consolidated Spatial-V2 bundle on `K1-heldout` (ZERO `da3_metric` ViT, P1.10)."""
+    from .stage2_model import ArmCNativeFrontend
+    from .train_stage2 import cold_load_consolidated_bundle
+
+    model, meta = cold_load_consolidated_bundle(bundle_dir, device=device, offline=offline)
+    model.eval()
+    if not isinstance(model.frontend, ArmCNativeFrontend):
+        raise RuntimeError(
+            f"eval_k1_native_bundle requires frontend='arm_c_native', got {type(model.frontend).__name__}"
+        )
+
+    trunk = model.frontend.trunk
+    depth_head = model.frontend.depth_head
+    pose_head = model.frontend.pose_head
+
+    val_ds = LocalK1CaptureDataset(
+        split="val",
+        num_views=num_views,
+        grid_h=grid_size,
+        grid_w=grid_size,
+        manifest_path=manifest_path,
+        frames_root=frames_root,
+        excl_dir=excl_dir,
+        random_subsample=False,
+    )
+    loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, collate_fn=collate_k1_batch)
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    per_clip: List[Dict[str, object]] = []
+    by_dataset: Dict[str, List[Dict[str, object]]] = {}
+    clip_latencies_ms: List[float] = []
+    t0 = time.monotonic()
+
+    for idx, batch in enumerate(loader):
+        if max_clips is not None and idx >= max_clips:
+            break
+        rgb_da3 = batch["rgb_da3"].to(device, non_blocking=True)
+        vm = batch["view_mask"].to(device, non_blocking=True)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        tc0 = time.monotonic()
+
+        tout = trunk(rgb_da3, view_mask=vm)
+        geo_out = pose_head(tout, depth_head, K_supplied=None, view_mask=vm)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        clip_latencies_ms.append((time.monotonic() - tc0) * 1000.0)
+
+        m = compute_clip_geometry_metrics(
+            rot_pred=geo_out.pose_out.rot_canon[0],
+            trans_pred=geo_out.pose_out.trans_canon[0],
+            depth_pred=geo_out.z_final[0],
+            gravity_pred=geo_out.pose_out.gravity[0],
+            log_fx_w_pred=geo_out.pose_out.log_fx_w[0],
+            rot_gt=batch["rot_gt"][0],
+            trans_gt=batch["trans_gt"][0],
+            depth_gt=batch["depth_gt"][0],
+            depth_valid=batch["depth_valid"][0],
+            gravity_gt=batch["gravity_gt"][0],
+            log_fx_w_gt=batch["log_fx_w_gt"][0],
+            view_mask=batch["view_mask"][0],
+        )
+        ds_name = str(batch["dataset"][0])
+        row: Dict[str, object] = {
+            "capture_id": str(batch["capture_id"][0]),
+            "dataset": ds_name,
+            **m,
+        }
+        per_clip.append(row)
+        by_dataset.setdefault(ds_name, []).append(row)
+
+    elapsed_s = time.monotonic() - t0
+    overall = _aggregate_metrics(per_clip)
+    by_ds_agg = {ds: _aggregate_metrics(rows) for ds, rows in sorted(by_dataset.items())}
+    lat_arr = np.asarray(clip_latencies_ms, dtype=np.float64)
+    steady = lat_arr[1:] if lat_arr.size > 2 else lat_arr
+
+    peak_vram_gib = (
+        float(torch.cuda.max_memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
+    )
+    comparison = _compare_to_reference(overall, ref_json)
+
+    return {
+        "eval_mode": "native_k1",
+        "bundle_dir": str(bundle_dir),
+        "heads_trained": True,
+        "da3_metric_exported": False,
+        "verified_fp32_count": meta.get("verified_fp32_count"),
+        "num_clips": len(per_clip),
+        "elapsed_sec": round(elapsed_s, 3),
+        "latency_batch1_ms": {
+            "p50": round(float(np.percentile(steady, 50)), 2) if steady.size else 0.0,
+            "p95": round(float(np.percentile(steady, 95)), 2) if steady.size else 0.0,
+            "mean": round(float(np.mean(steady)), 2) if steady.size else 0.0,
+        },
+        "peak_vram_gib": round(peak_vram_gib, 3),
+        "overall": overall,
+        "by_dataset": by_ds_agg,
+        "parity_check": comparison,
+    }
+
+
+@torch.no_grad()
 def eval_habitat_e0_fov(
     device: torch.device,
     npz_path: str | Path = DEFAULT_HABITAT_E0_NPZ,
     da3_dir: str | Path = DEFAULT_DA3_DIR,
     delta_ckpt: Optional[str | Path] = None,
+    bundle_dir: Optional[str | Path] = None,
     grid_size: int = 20,
     rope_max_coord: int = 27,
     max_episodes: Optional[int] = None,
     tiny: bool = False,
+    offline: bool = True,
 ) -> Dict[str, object]:
-    """Evaluate Habitat `E0` `90 deg` FoV depth (`raw` vs single-focal-scaled `fovfix`) + latency.
+    """Evaluate Habitat `E0` `90 deg` FoV depth (`raw` vs single-focal-scaled `fovfix`) + separate single-pass latency.
 
-    Tests both the deployable native path (zero `da3_metric` ViT) and the calibrated `apply_single_focal_scaling`
-    formula on the exact 100-frame, 20-episode Habitat `90 deg` HFOV probe set.
+    When `bundle_dir` is supplied, cold-loads the trained native heads from the consolidated bundle
+    (`heads_trained=True`). Otherwise explicitly marks `heads_trained=False` so untrained-head smoke
+    metrics are never confused with trained checkpoint performance (P1.10, P2).
     """
     npz = np.load(str(npz_path), allow_pickle=True)
     rgbs = npz["rgb"]  # [100, 512, 512, 3] uint8
@@ -307,14 +429,35 @@ def eval_habitat_e0_fov(
         episodes = episodes[:max_episodes]
 
     img_hw = (grid_size * 14, grid_size * 14)
-    if tiny:
-        trunk: ArmCPretrainedTrunk | TinyArmCTrunk = TinyArmCTrunk(hidden_size=64, num_heads=4).to(device).eval()
+    heads_trained = False
+    weights_source = "random_init_native_heads"
+
+    if bundle_dir is not None and str(bundle_dir) != "":
+        from .stage2_model import ArmCNativeFrontend
+        from .train_stage2 import cold_load_consolidated_bundle
+
+        bundle_model, _ = cold_load_consolidated_bundle(bundle_dir, device=device, offline=offline)
+        bundle_model.eval()
+        if not isinstance(bundle_model.frontend, ArmCNativeFrontend):
+            raise RuntimeError(
+                f"eval_habitat_e0_fov requires frontend='arm_c_native', got {type(bundle_model.frontend).__name__}"
+            )
+        trunk: ArmCPretrainedTrunk | TinyArmCTrunk = bundle_model.frontend.trunk
+        native_depth = bundle_model.frontend.depth_head
+        native_pose = bundle_model.frontend.pose_head
+        heads_trained = True
+        weights_source = str(bundle_dir)
+    elif tiny:
+        trunk = TinyArmCTrunk(hidden_size=64, num_heads=4).to(device).eval()
         d_in = trunk.d_cat
         depth_cfg = NativeDepthConfig(d_in=d_in, d_hidden=64)
+        native_depth = NativeMetricDepthHead(depth_cfg).to(device).eval()
+        native_pose = NativePoseScaleGravityHead(depth_cfg).to(device).eval()
+        weights_source = "tiny_random_init"
     else:
         trunk = ArmCPretrainedTrunk(
             da3_path=da3_dir,
-            delta_ckpt=delta_ckpt,
+            delta_ckpt=None,
             trunk_mode="frozen",
             rope_max_coord=rope_max_coord,
             include_metric_teacher=False,
@@ -322,9 +465,20 @@ def eval_habitat_e0_fov(
         ).to(device).eval()
         d_in = trunk.d_cat
         depth_cfg = NativeDepthConfig(d_in=d_in, d_hidden=256)
-
-    native_depth = NativeMetricDepthHead(depth_cfg).to(device).eval()
-    native_pose = NativePoseScaleGravityHead(depth_cfg).to(device).eval()
+        native_depth = NativeMetricDepthHead(depth_cfg).to(device).eval()
+        native_pose = NativePoseScaleGravityHead(depth_cfg).to(device).eval()
+        if delta_ckpt is not None and str(delta_ckpt) != "":
+            manifest = trunk.load_arm_c_delta(
+                delta_ckpt=delta_ckpt,
+                aux_modules={"depth_head": native_depth, "pose_head": native_pose},
+                strict_trunk_keys=True,
+                compute_file_hashes=False,
+            )
+            native_depth = native_depth.to(device).eval()
+            native_pose = native_pose.to(device).eval()
+            loaded_aux = [k for k in manifest.delta_key_map.values() if k.startswith(("depth_head.", "pose_head."))]
+            heads_trained = len(loaded_aux) > 0
+            weights_source = str(delta_ckpt) if heads_trained else f"trunk:{delta_ckpt}+random_init_native_heads"
 
     # Known Habitat pinhole K for HFOV=90 deg on (grid_size, grid_size): fx = fy = W / (2 tan(hfov/2)) = W / 2
     fx_frac = 1.0 / (2.0 * math.tan(math.radians(hfov_deg) * 0.5))
@@ -344,7 +498,8 @@ def eval_habitat_e0_fov(
     raw_rows: List[Dict[str, float]] = []
     fovfix_rows: List[Dict[str, float]] = []
     focal_ratios: List[float] = []
-    latencies_ms: List[float] = []
+    raw_latencies_ms: List[float] = []
+    fovfix_latencies_ms: List[float] = []
 
     for _, idxs in episodes:
         rgb_t = _norm_rgb_imagenet(rgbs[idxs], img_hw).to(device)
@@ -357,17 +512,25 @@ def eval_habitat_e0_fov(
 
         K_sup = K_unit.view(1, 1, 3, 3).expand(1, n_v, 3, 3)
 
+        # Single-pass RAW timing (trunk + native_pose raw only)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-        t0 = time.monotonic()
-
+        t_raw0 = time.monotonic()
         tout = trunk(rgb_t)
         geo_raw = native_pose(tout, native_depth, K_supplied=None)
-        geo_fix = native_pose(tout, native_depth, K_supplied=K_sup, K_ref_hw=(grid_size, grid_size))
-
         if device.type == "cuda":
             torch.cuda.synchronize(device)
-        latencies_ms.append((time.monotonic() - t0) * 1000.0)
+        raw_latencies_ms.append((time.monotonic() - t_raw0) * 1000.0)
+
+        # Single-pass FOVFIX timing (trunk + native_pose fovfix only)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_fix0 = time.monotonic()
+        tout_fix = trunk(rgb_t)
+        geo_fix = native_pose(tout_fix, native_depth, K_supplied=K_sup, K_ref_hw=(grid_size, grid_size))
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        fovfix_latencies_ms.append((time.monotonic() - t_fix0) * 1000.0)
 
         raw_rows.append(_compute_depth_metrics_np(geo_raw.z_final[0].cpu().numpy(), gt_grid, valid_grid))
         fovfix_rows.append(_compute_depth_metrics_np(geo_fix.z_final[0].cpu().numpy(), gt_grid, valid_grid))
@@ -379,8 +542,15 @@ def eval_habitat_e0_fov(
             k: round(float(np.nanmean([r[k] for r in rows])), 5) for k in keys
         }
 
-    lat_arr = np.asarray(latencies_ms, dtype=np.float64)
-    steady = lat_arr[1:] if lat_arr.size > 2 else lat_arr
+    def _lat_stats(ms_list: List[float]) -> Dict[str, float]:
+        arr = np.asarray(ms_list, dtype=np.float64)
+        st = arr[1:] if arr.size > 2 else arr
+        return {
+            "p50": round(float(np.percentile(st, 50)), 2) if st.size else 0.0,
+            "p95": round(float(np.percentile(st, 95)), 2) if st.size else 0.0,
+            "mean": round(float(np.mean(st)), 2) if st.size else 0.0,
+        }
+
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
     )
@@ -393,14 +563,14 @@ def eval_habitat_e0_fov(
         "num_frames": sum(len(idxs) for _, idxs in episodes),
         "grid_hw": [grid_size, grid_size],
         "da3_metric_exported": False,
+        "heads_trained": heads_trained,
+        "weights_source": weights_source,
         "raw": _agg(raw_rows),
         "fovfix": _agg(fovfix_rows),
         "median_focal_ratio_applied": round(float(np.median(focal_ratios)), 4) if focal_ratios else 1.0,
-        "latency_batch1_ms": {
-            "p50": round(float(np.percentile(steady, 50)), 2) if steady.size else 0.0,
-            "p95": round(float(np.percentile(steady, 95)), 2) if steady.size else 0.0,
-            "mean": round(float(np.mean(steady)), 2) if steady.size else 0.0,
-        },
+        "latency_batch1_ms": _lat_stats(fovfix_latencies_ms),
+        "raw_latency_batch1_ms": _lat_stats(raw_latencies_ms),
+        "fovfix_latency_batch1_ms": _lat_stats(fovfix_latencies_ms),
         "peak_vram_gib": round(peak_vram_gib, 3),
     }
 
@@ -410,11 +580,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--mode",
         type=str,
-        choices=("arm_c_parity", "habitat_e0", "all"),
+        choices=("arm_c_parity", "native_k1", "habitat_e0", "all"),
         default="arm_c_parity",
     )
     ap.add_argument("--da3-dir", type=str, default=DEFAULT_DA3_DIR)
     ap.add_argument("--delta-ckpt", type=str, default=None, help="Optional Stage-1A Arm C delta checkpoint")
+    ap.add_argument("--bundle-dir", type=str, default=None, help="Consolidated Spatial-V2 bundle directory for trained native eval")
     ap.add_argument("--trunk-mode", type=str, choices=("last4", "lora16", "frozen"), default="last4")
     ap.add_argument("--rope-max-coord", type=int, default=27)
     ap.add_argument("--manifest", type=str, default=DEFAULT_MANIFEST_PATH)
@@ -440,7 +611,22 @@ def main() -> None:
         "mode": args.mode,
     }
 
-    if args.mode in ("arm_c_parity", "all"):
+    if args.mode == "native_k1" or (args.mode == "all" and args.bundle_dir):
+        if not args.bundle_dir:
+            raise ValueError("--bundle-dir is required when --mode native_k1 is selected.")
+        receipt["native_k1_heldout"] = eval_k1_native_bundle(
+            device=device,
+            bundle_dir=args.bundle_dir,
+            manifest_path=args.manifest,
+            frames_root=args.frames_root,
+            excl_dir=args.excl_dir,
+            num_views=args.num_views,
+            grid_size=args.grid_size,
+            max_clips=args.max_clips,
+            ref_json=args.ref_json,
+        )
+
+    if args.mode in ("arm_c_parity", "all") and not (args.mode == "all" and args.bundle_dir):
         receipt["k1_heldout"] = eval_k1_arm_c_parity(
             device=device,
             da3_dir=args.da3_dir,
@@ -462,6 +648,7 @@ def main() -> None:
             npz_path=args.habitat_npz,
             da3_dir=args.da3_dir,
             delta_ckpt=args.delta_ckpt,
+            bundle_dir=args.bundle_dir,
             grid_size=args.grid_size,
             rope_max_coord=args.rope_max_coord,
             max_episodes=args.max_episodes,

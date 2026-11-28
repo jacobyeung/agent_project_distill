@@ -37,12 +37,14 @@ class GeoSlotStreamState:
     slot_tokens: torch.Tensor   # [B, 32, slot_dim]
     slot_conf: torch.Tensor     # [B, 32, 1]
     step_count: int = 0
+    last_timestamp: Optional[torch.Tensor] = None  # [B] latest valid frame timestamp summarized into state
 
     def detach_state(self) -> "GeoSlotStreamState":
         return GeoSlotStreamState(
             slot_tokens=self.slot_tokens.detach(),
             slot_conf=self.slot_conf.detach(),
             step_count=self.step_count,
+            last_timestamp=self.last_timestamp.detach() if self.last_timestamp is not None else None,
         )
 
 
@@ -209,21 +211,62 @@ class GeoControlSlots(nn.Module):
         )
         self.stream_conf_head = nn.Linear(self.slot_dim, 1)
 
+    def _snapshot_fp32(self) -> dict[str, torch.Tensor]:
+        return {
+            k: v.detach().float().clone()
+            for k, v in self.state_dict().items()
+            if torch.is_floating_point(v)
+        }
+
+    def _restore_fp32(self, snap: dict[str, torch.Tensor]) -> None:
+        super().float()
+        cur = dict(self.named_parameters())
+        cur.update(dict(self.named_buffers()))
+        with torch.no_grad():
+            for k, saved in snap.items():
+                if k in cur and torch.is_floating_point(cur[k]):
+                    cur[k].data.copy_(saved.to(device=cur[k].device, dtype=torch.float32))
+
+    def to(self, *args, **kwargs) -> "GeoControlSlots":
+        snap = self._snapshot_fp32()
+        res = super().to(*args, **kwargs)
+        self._restore_fp32(snap)
+        return res
+
+    def bfloat16(self) -> "GeoControlSlots":
+        snap = self._snapshot_fp32()
+        res = super().bfloat16()
+        self._restore_fp32(snap)
+        return res
+
+    def half(self) -> "GeoControlSlots":
+        snap = self._snapshot_fp32()
+        res = super().half()
+        self._restore_fp32(snap)
+        return res
+
     @staticmethod
     def _transform_to_robot_base(
         center_3d: torch.Tensor,
         extent_3d: torch.Tensor,
+        cov_3x3: torch.Tensor,
         world_disp_4d: torch.Tensor,
         world_to_base_T: Optional[torch.Tensor],
         base_transform_valid: Optional[torch.Tensor],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Convert world->robot-base via calibrated hand-eye/FK when valid; view-0 fallback otherwise."""
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Convert world->robot-base via calibrated hand-eye/FK when valid; view-0 fallback otherwise.
+
+        Transforms 3D covariance properly as `Sigma_base = R_wb @ Sigma_world @ R_wb^T` and extracts
+        its robot-base diagonal variances so X/Y variances rotate consistently with centers & extents.
+        """
         bsz = center_3d.shape[0]
         device = center_3d.device
+        cov_diag_world = torch.diagonal(cov_3x3, dim1=-2, dim2=-1).clamp(min=1e-5)
         if world_to_base_T is None:
             return (
                 center_3d,
                 extent_3d,
+                cov_diag_world,
                 world_disp_4d,
                 torch.zeros((bsz,), dtype=torch.bool, device=device),
             )
@@ -244,7 +287,10 @@ class GeoControlSlots(nn.Module):
         t_wb = T_safe[:, :3, 3]   # [B, 3]
 
         c_base = torch.einsum("bij,bkj->bki", R_wb, center_3d) + t_wb.unsqueeze(1)
-        e_base = torch.einsum("bij,bkj->bki", R_wb.abs(), extent_3d)
+        # Exact covariance transform in robot base frame: Sigma_base = R_wb @ Sigma_world @ R_wb^T
+        cov_3x3_base = torch.einsum("bij,bkjl,bml->bkim", R_wb, cov_3x3, R_wb)
+        cov_diag_base = torch.diagonal(cov_3x3_base, dim1=-2, dim2=-1).clamp(min=1e-5)
+        e_base = torch.sqrt(cov_diag_base + 1e-6)
         d_base = torch.einsum("bij,bkhj->bkhi", R_wb, world_disp_4d)
 
         v3 = valid[:, None, None]
@@ -252,6 +298,7 @@ class GeoControlSlots(nn.Module):
         return (
             torch.where(v3, c_base, center_3d),
             torch.where(v3, e_base, extent_3d),
+            torch.where(v3, cov_diag_base, cov_diag_world),
             torch.where(v4, d_base, world_disp_4d),
             valid,
         )
@@ -306,10 +353,42 @@ class GeoControlSlots(nn.Module):
         patch_tokens: torch.Tensor,
         geo_out: NativeGeometryOutput,
         text_embeds: Optional[torch.Tensor] = None,
+        text_attention_mask: Optional[torch.Tensor] = None,
         view_mask: Optional[torch.Tensor] = None,
         world_to_base_T: Optional[torch.Tensor] = None,
         base_transform_valid: Optional[torch.Tensor] = None,
         prev_state: Optional[GeoSlotStreamState] = None,
+        timestamps: Optional[torch.Tensor] = None,
+        streaming_causal: bool = False,
+    ) -> GeoControlSlotsOutput:
+        device_type = rgb.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            return self._forward_fp32(
+                rgb=rgb,
+                patch_tokens=patch_tokens,
+                geo_out=geo_out,
+                text_embeds=text_embeds,
+                text_attention_mask=text_attention_mask,
+                view_mask=view_mask,
+                world_to_base_T=world_to_base_T,
+                base_transform_valid=base_transform_valid,
+                prev_state=prev_state,
+                timestamps=timestamps,
+                streaming_causal=streaming_causal,
+            )
+
+    def _forward_fp32(
+        self,
+        rgb: torch.Tensor,
+        patch_tokens: torch.Tensor,
+        geo_out: NativeGeometryOutput,
+        text_embeds: Optional[torch.Tensor] = None,
+        text_attention_mask: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+        world_to_base_T: Optional[torch.Tensor] = None,
+        base_transform_valid: Optional[torch.Tensor] = None,
+        prev_state: Optional[GeoSlotStreamState] = None,
+        timestamps: Optional[torch.Tensor] = None,
         streaming_causal: bool = False,
     ) -> GeoControlSlotsOutput:
         bsz, n_views, _, h_rgb, w_rgb = rgb.shape
@@ -321,15 +400,69 @@ class GeoControlSlots(nn.Module):
         vm = torch.ones((bsz, n_views), dtype=torch.bool, device=device) if view_mask is None else view_mask.bool()
         vm_f = vm.float()
 
+        # Guard overlapping streaming windows against future-state leakage from prev_state
+        cur_last_ts: Optional[torch.Tensor] = None
+        if timestamps is not None:
+            ts_f = timestamps.float()
+            if ts_f.ndim == 2 and ts_f.shape == (bsz, n_views):
+                if (
+                    streaming_causal
+                    and prev_state is not None
+                    and prev_state.last_timestamp is not None
+                ):
+                    prev_ts = prev_state.last_timestamp.to(device=device, dtype=torch.float32).view(bsz)
+                    # Check earliest valid timestamp in current window
+                    inf_pos = torch.full_like(ts_f, float("inf"))
+                    earliest_valid_ts = torch.where(vm, ts_f, inf_pos).min(dim=1).values
+                    has_valid = vm.any(dim=1)
+                    if bool((has_valid & (earliest_valid_ts <= prev_ts)).any()):
+                        raise ValueError(
+                            "Overlapping causal streaming window rejected: current window contains frame(s) "
+                            f"at timestamp <= prev_state.last_timestamp ({earliest_valid_ts.tolist()} <= {prev_ts.tolist()}). "
+                            "Blending prev_state computed from a later frame into an earlier overlapping frame violates streaming causality."
+                        )
+                neg_inf = torch.full_like(ts_f, float("-inf"))
+                cur_last_ts = torch.where(vm, ts_f, neg_inf).max(dim=1).values
+                cur_last_ts = torch.where(
+                    vm.any(dim=1),
+                    cur_last_ts,
+                    prev_state.last_timestamp.to(device=device, dtype=torch.float32)
+                    if (prev_state is not None and prev_state.last_timestamp is not None)
+                    else torch.zeros((bsz,), device=device, dtype=torch.float32),
+                )
+
         # 1. Shallow high-res RGB stem [B, N, C_stem, H/2, W/2]
         hi_rgb = self.rgb_stem(rgb)  # fp32 live
 
         # 2. Build instruction-conditioned entity queries [B, 31, D]
+        # CRITICAL (P0.5): mask out ALL assistant answer tokens AND padding tokens so no future
+        # gold-answer token can leak through GeoControlSlots back to earlier LM positions!
         q_ent = self.slot_queries[:, 1:, :].float().expand(bsz, -1, -1)
         if text_embeds is not None and text_embeds.shape[1] > 0:
-            t_kv = self.text_norm(self.text_proj(text_embeds.float()))
-            q_txt, _ = self.text_cross_attn(q_ent, t_kv, t_kv, need_weights=False)
-            q_ent = q_ent + q_txt
+            if text_attention_mask is not None:
+                t_mask = text_attention_mask.bool()  # [B, L_text], True = allowed prompt token
+                has_any_tok = t_mask.any(dim=1)  # [B]
+                # Zero out masked positions BEFORE projection so masked tokens contribute exact 0.0
+                safe_text = torch.where(
+                    t_mask.unsqueeze(-1),
+                    text_embeds.float(),
+                    torch.zeros_like(text_embeds.float()),
+                )
+                t_kv = self.text_norm(self.text_proj(safe_text))
+                # Guard all-masked batch rows against NaN in MultiheadAttention by keeping index 0 unmasked
+                # during the call and zeroing the cross-attention output for all-masked rows.
+                safe_mask = t_mask.clone()
+                if not bool(has_any_tok.all()):
+                    safe_mask[~has_any_tok, 0] = True
+                q_txt, _ = self.text_cross_attn(
+                    q_ent, t_kv, t_kv, key_padding_mask=~safe_mask, need_weights=False
+                )
+                q_txt = q_txt * has_any_tok.float()[:, None, None]
+                q_ent = q_ent + q_txt
+            else:
+                t_kv = self.text_norm(self.text_proj(text_embeds.float()))
+                q_txt, _ = self.text_cross_attn(q_ent, t_kv, t_kv, need_weights=False)
+                q_ent = q_ent + q_txt
 
         # 3. Fixed full-frame multiscale grid (so missed coarse boxes can always recover!)
         p_grid = patch_tokens.float().reshape(bsz, n_views, h2, w2, -1)
@@ -372,10 +505,8 @@ class GeoControlSlots(nn.Module):
         visibility = (presence_prob * (1.0 - occlusion_prob)).clamp(min=1e-4, max=1.0) * vm_f.unsqueeze(-1)
 
         # 5. Differentiable F.grid_sample (28x28 masklets) on high-res RGB stem + live 3D + 4D flow
-        # Build sampling grid [B*N*31, 28, 28, 2]
         grid_bnk = build_differentiable_box_grid(box_cxcywh, mask_size=m).reshape(bsz * n_views * k_ent, m, m, 2)
 
-        # Pack live geometry channels on (H2, W2) and upsample/sample cleanly via grid_sample
         pmap_ch = geo_out.pmap_world.float().permute(0, 1, 4, 2, 3).reshape(bsz * n_views, 3, h2, w2)
         conf_ch = conf_grid.reshape(bsz * n_views, 1, h2, w2)
         pstat_ch = geo_out.depth_out.p_stat.float().reshape(bsz * n_views, 1, h2, w2)
@@ -386,7 +517,6 @@ class GeoControlSlots(nn.Module):
         )
         geo_map = torch.cat([pmap_ch, conf_ch, pstat_ch, flow_ch], dim=1)  # [B*N, 5+3H, H2, W2]
 
-        # Sample high-res stem features & live 3D/4D maps per view cleanly (avoid huge repeat memory via view loop)
         hi_flat = hi_rgb.reshape(bsz * n_views, hi_rgb.shape[2], hi_rgb.shape[3], hi_rgb.shape[4])
         grid_v = grid_bnk.reshape(bsz * n_views, k_ent * m, m, 2)
         sampled_rgb = F.grid_sample(hi_flat, grid_v, mode="bilinear", padding_mode="border", align_corners=False)
@@ -395,13 +525,12 @@ class GeoControlSlots(nn.Module):
         sampled_rgb = sampled_rgb.reshape(bsz * n_views, hi_rgb.shape[2], k_ent, m, m).permute(0, 2, 1, 3, 4).reshape(bsz * n_views * k_ent, hi_rgb.shape[2], m, m)
         sampled_geo = sampled_geo.reshape(bsz * n_views, geo_map.shape[1], k_ent, m, m).permute(0, 2, 1, 3, 4).reshape(bsz * n_views * k_ent, geo_map.shape[1], m, m)
 
-        # Condition high-res sampled patch on its entity query
         q_cond = self.mask_query_proj(q_view.reshape(bsz * n_views * k_ent, self.slot_dim))[:, :, None, None]
         mask_in = torch.cat([sampled_rgb + q_cond, sampled_geo], dim=1)
         masklet_logits = self.masklet_conv(mask_in).reshape(bsz, n_views, k_ent, m, m)
         masklet_weights = torch.sigmoid(masklet_logits)
 
-        # 6. Uncertainty-weighted 3D lift & 4D flow aggregation strictly in fp32 (ZERO .detach()!)
+        # 6. Uncertainty-weighted 3D lift (full 3x3 covariance!) & 4D flow aggregation strictly in fp32
         s_pmap = sampled_geo[:, 0:3].reshape(bsz, n_views, k_ent, 3, m, m)
         s_conf = sampled_geo[:, 3:4].reshape(bsz, n_views, k_ent, 1, m, m).clamp(min=1e-4)
         s_pstat = sampled_geo[:, 4:5].reshape(bsz, n_views, k_ent, 1, m, m).clamp(min=0.0, max=1.0)
@@ -411,10 +540,13 @@ class GeoControlSlots(nn.Module):
         w_pix = (masklet_weights.unsqueeze(3) * s_conf).clamp(min=1e-6)  # [B, N, K, 1, M, M]
         w_pix_norm = w_pix / w_pix.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
 
-        # Per-view 3D center, variance/extent, appearance, rigidity, 4D displacement & residual rotation flow
         c3d_view = (w_pix_norm * s_pmap).sum(dim=(-2, -1))  # [B, N, K, 3]
-        diff_3d = s_pmap - c3d_view[..., None, None]
-        var3d_view = (w_pix_norm * (diff_3d * diff_3d)).sum(dim=(-2, -1)).clamp(min=1e-5)  # [B, N, K, 3]
+        diff_3d = s_pmap - c3d_view[..., None, None]  # [B, N, K, 3, M, M]
+        # Full 3x3 spatial covariance per view [B, N, K, 3, 3] so R @ Sigma @ R^T is exact under rotation!
+        w_cov = w_pix_norm.squeeze(3)  # [B, N, K, M, M]
+        cov3x3_view = torch.einsum("bnkhw,bnkihw,bnkjhw->bnkij", w_cov, diff_3d, diff_3d)
+        cov3x3_view = cov3x3_view + 1e-5 * torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 1, 3, 3)
+        var3d_view = torch.diagonal(cov3x3_view, dim1=-2, dim2=-1).clamp(min=1e-5)  # [B, N, K, 3]
         ext3d_view = torch.sqrt(var3d_view + 1e-6)
 
         pstat_view = (w_pix_norm * s_pstat).sum(dim=(-2, -1)).squeeze(-1)  # [B, N, K]
@@ -423,17 +555,15 @@ class GeoControlSlots(nn.Module):
         w_pix_flow = w_pix_norm.unsqueeze(3)  # [B, N, K, 1, 1, M, M]
         disp4d_view = (w_pix_flow * s_flow).sum(dim=(-2, -1))  # [B, N, K, H, 3]
         res_flow = s_flow - disp4d_view[..., None, None]
-        # Per-patch residual flow magnitude captures object rotation about a stationary centroid
         res_rot_view = torch.sqrt((w_pix_flow * (res_flow * res_flow)).sum(dim=(-3, -2, -1)).clamp(min=1e-6))  # [B, N, K, H]
 
-        # 7. Cross-view fusion (both full clip and strictly causal prefix for streaming!)
-        v_w = visibility + 1e-4 * vm_f.unsqueeze(-1)  # [B, N, K]
+        # 7. Cross-view fusion (strictly zeroing invalid views; both full clip and causal prefix!)
+        v_w = (visibility + 1e-4) * vm_f.unsqueeze(-1)  # [B, N, K], exact 0 on invalid views
 
-        # Causal prefix aggregation across views 0..t (for streaming causality!)
         cum_vw = torch.cumsum(v_w, dim=1).clamp_min(1e-6)  # [B, N, K]
         c3d_causal = torch.cumsum(v_w.unsqueeze(-1) * c3d_view, dim=1) / cum_vw.unsqueeze(-1)
         ext3d_causal = torch.cumsum(v_w.unsqueeze(-1) * ext3d_view, dim=1) / cum_vw.unsqueeze(-1)
-        cov3d_causal = torch.cumsum(v_w.unsqueeze(-1) * var3d_view, dim=1) / cum_vw.unsqueeze(-1)
+        cov3x3_causal = torch.cumsum(v_w[..., None, None] * cov3x3_view, dim=1) / cum_vw[..., None, None]
         pstat_causal = torch.cumsum(v_w * pstat_view, dim=1) / cum_vw
         vis_causal = torch.cumsum(visibility, dim=1) / torch.cumsum(vm_f, dim=1).clamp_min(1.0).unsqueeze(-1)
         disp4d_causal = torch.cumsum(v_w[:, :, :, None, None] * disp4d_view, dim=1) / cum_vw[:, :, :, None, None]
@@ -443,7 +573,7 @@ class GeoControlSlots(nn.Module):
         if streaming_causal:
             center_3d = c3d_causal[:, -1]
             extent_3d = ext3d_causal[:, -1]
-            cov_3d = cov3d_causal[:, -1]
+            cov_3x3_clip = cov3x3_causal[:, -1]
             rigidity_p_stat = pstat_causal[:, -1]
             world_disp_4d = disp4d_causal[:, -1]
             residual_rot_flow = rotf_causal[:, -1]
@@ -455,7 +585,7 @@ class GeoControlSlots(nn.Module):
             v_norm = v_w / vw_sum.unsqueeze(1)  # [B, N, K]
             center_3d = (v_norm.unsqueeze(-1) * c3d_view).sum(dim=1)
             extent_3d = (v_norm.unsqueeze(-1) * ext3d_view).sum(dim=1)
-            cov_3d = (v_norm.unsqueeze(-1) * var3d_view).sum(dim=1)
+            cov_3x3_clip = (v_norm[..., None, None] * cov3x3_view).sum(dim=1)
             rigidity_p_stat = (v_norm * pstat_view).sum(dim=1)
             world_disp_4d = (v_norm[:, :, :, None, None] * disp4d_view).sum(dim=1)
             residual_rot_flow = (v_norm.unsqueeze(-1) * res_rot_view).sum(dim=1)
@@ -463,22 +593,22 @@ class GeoControlSlots(nn.Module):
             vis_clip = visibility.sum(dim=1) / vm_f.sum(dim=1, keepdim=True).clamp_min(1.0)
             q_clip = (v_norm.unsqueeze(-1) * q_view_bn).sum(dim=1)
 
-        # 8. Optional world -> robot-base or gravity-level nav transform (explicit validity flag)
-        center_3d, extent_3d, world_disp_4d, base_valid = self._transform_to_robot_base(
-            center_3d, extent_3d, world_disp_4d, world_to_base_T, base_transform_valid
+        # 8. Optional world -> robot-base transform (transforms center, extent, FULL covariance R Sigma R^T, & 4D disp!)
+        center_3d, extent_3d, cov_3d, world_disp_4d, base_valid = self._transform_to_robot_base(
+            center_3d, extent_3d, cov_3x3_clip, world_disp_4d, world_to_base_T, base_transform_valid
         )
-        # Also transform per-view causal coordinates when world_to_base_T is provided
-        if world_to_base_T is not None:
-            c3d_c_flat, ext3d_c_flat, disp4d_c_flat, _ = self._transform_to_robot_base(
-                c3d_causal.reshape(bsz, n_views * k_ent, 3),
-                ext3d_causal.reshape(bsz, n_views * k_ent, 3),
-                disp4d_causal.reshape(bsz, n_views * k_ent, self.n_horiz, 3),
-                world_to_base_T,
-                base_transform_valid,
-            )
-            c3d_causal = c3d_c_flat.reshape(bsz, n_views, k_ent, 3)
-            ext3d_causal = ext3d_c_flat.reshape(bsz, n_views, k_ent, 3)
-            disp4d_causal = disp4d_c_flat.reshape(bsz, n_views, k_ent, self.n_horiz, 3)
+        c3d_c_flat, ext3d_c_flat, cov3d_c_flat, disp4d_c_flat, _ = self._transform_to_robot_base(
+            c3d_causal.reshape(bsz, n_views * k_ent, 3),
+            ext3d_causal.reshape(bsz, n_views * k_ent, 3),
+            cov3x3_causal.reshape(bsz, n_views * k_ent, 3, 3),
+            disp4d_causal.reshape(bsz, n_views * k_ent, self.n_horiz, 3),
+            world_to_base_T,
+            base_transform_valid,
+        )
+        c3d_causal = c3d_c_flat.reshape(bsz, n_views, k_ent, 3)
+        ext3d_causal = ext3d_c_flat.reshape(bsz, n_views, k_ent, 3)
+        cov3d_causal = cov3d_c_flat.reshape(bsz, n_views, k_ent, 3)
+        disp4d_causal = disp4d_c_flat.reshape(bsz, n_views, k_ent, self.n_horiz, 3)
 
         # 9. Assemble entity slot tokens & camera/scale slot (index 0)
         ent_geo_clip = torch.cat(
@@ -519,7 +649,7 @@ class GeoControlSlots(nn.Module):
             [cam_slot_per_view.unsqueeze(2), ent_slots_per_view], dim=2
         )  # [B, N, 32, D]
 
-        # 10. Soft confidence-weighted streaming state read/write across windows
+        # 10. Soft confidence-weighted streaming state read/write across non-overlapping windows
         new_conf = torch.sigmoid(self.stream_conf_head(slot_tokens))  # [B, 32, 1]
         if prev_state is not None:
             gate_in = torch.cat(
@@ -541,12 +671,14 @@ class GeoControlSlots(nn.Module):
                 slot_tokens=slot_tokens,
                 slot_conf=merged_conf,
                 step_count=prev_state.step_count + n_views,
+                last_timestamp=cur_last_ts,
             )
         else:
             next_state = GeoSlotStreamState(
                 slot_tokens=slot_tokens,
                 slot_conf=new_conf,
                 step_count=n_views,
+                last_timestamp=cur_last_ts,
             )
 
         return GeoControlSlotsOutput(

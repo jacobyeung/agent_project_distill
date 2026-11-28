@@ -15,6 +15,7 @@ Enforces:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import math
@@ -22,7 +23,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -80,9 +81,44 @@ _PRIVILEGED_MARKERS = (
     "visible_targets",
     "box_1000",
     "teacher_trace",
+    "gt_box",
+    "gt_depth",
+    "gt_pose",
+    "gt_scale",
+    "gt_trans",
+    "gt_rot",
+    "gt_gravity",
+    "tool_obs",
+    "tool_response",
+    "teacher_tag",
+    "slot_id",
+)
+_PRIVILEGED_KEY_NAMES = frozenset(
+    {
+        "box_1000",
+        "gt_box",
+        "gt_depth",
+        "gt_pose",
+        "gt_scale",
+        "gt_trans",
+        "gt_rot",
+        "gt_gravity",
+        "tool_obs",
+        "tool_response",
+        "visible_targets",
+        "teacher_trace",
+        "teacher_tag",
+        "slot_id",
+        "geo",
+    }
 )
 _PRIVILEGED_INLINE_RE = re.compile(
-    r"\b(?:visible_targets|box_1000|teacher_trace|gt_box|teacher_tag)\b|</?(?:geo|tool_obs|tool_response|gt_box|teacher_tag)>",
+    r"\b(?:visible_targets|box_1000|teacher_trace|gt_box|gt_depth|gt_pose|gt_scale|gt_trans|gt_rot|gt_gravity|teacher_tag|tool_obs|tool_response|slot_id)\b"
+    r"|</?(?:geo|tool_obs|tool_response|gt_box|teacher_tag)>",
+    re.IGNORECASE,
+)
+_PRIVILEGED_KV_RE = re.compile(
+    r"""(?:["']?\b(?:visible_targets|box_1000|teacher_trace|gt_box|gt_depth|gt_pose|gt_scale|gt_trans|gt_rot|gt_gravity|teacher_tag|tool_obs|tool_response|slot_id)\b["']?\s*[:=]\s*(?:\[[^\]]*\]|\{[^\{\}]*\}|"[^"]*"|'[^']*'|[^\s,;\}\]]+))""",
     re.IGNORECASE,
 )
 
@@ -123,6 +159,7 @@ class EncodedEpistemicTrace:
     assistant_token_count: int
     masked_token_count: int
     wire_text: str
+    prompt_attention_mask: Optional[torch.Tensor] = None  # [seq_len] long (1 ONLY on prompt tokens strictly before assistant)
 
 
 class DeterministicTraceTokenizer:
@@ -182,9 +219,162 @@ def load_checkpoint_tokenizer(
     return tok
 
 
+def _strip_privileged_structured_obj(obj: Any) -> Any:
+    """Recursively remove ALL privileged keys AND their entire payload values from structured dicts/lists."""
+    if isinstance(obj, dict):
+        cleaned_dict: Dict[Any, Any] = {}
+        for k, v in obj.items():
+            if str(k).strip().lower() in _PRIVILEGED_KEY_NAMES:
+                # Drop BOTH the key and its entire nested payload value!
+                continue
+            cv = _strip_privileged_structured_obj(v)
+            if cv is None:
+                continue
+            if isinstance(cv, str) and not cv.strip():
+                continue
+            if isinstance(cv, (dict, list)) and len(cv) == 0:
+                continue
+            cleaned_dict[k] = cv
+        return cleaned_dict if cleaned_dict else None
+    if isinstance(obj, (list, tuple)):
+        cleaned_list = []
+        for item in obj:
+            ci = _strip_privileged_structured_obj(item)
+            if ci is None:
+                continue
+            if isinstance(ci, str) and not ci.strip():
+                continue
+            if isinstance(ci, (dict, list)) and len(ci) == 0:
+                continue
+            cleaned_list.append(ci)
+        return cleaned_list if cleaned_list else None
+    if isinstance(obj, str):
+        s = strip_privileged_text(obj)
+        return s if s else None
+    return obj
+
+
+def _strip_embedded_privileged_braces(text: str) -> str:
+    """Scan balanced `{...}` JSON/dict spans in text and strip privileged keys AND their full subtrees."""
+    out_parts: List[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "{":
+            # Find matching closing brace accounting for string literals
+            depth = 0
+            in_str: Optional[str] = None
+            esc = False
+            j = i
+            while j < n:
+                ch = text[j]
+                if in_str is not None:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch in ('"', "'"):
+                        in_str = ch
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            if depth == 0 and j < n:
+                span = text[i : j + 1]
+                if _PRIVILEGED_INLINE_RE.search(span):
+                    parsed: Any = None
+                    parse_ok = False
+                    for parser in (json.loads, ast.literal_eval):
+                        try:
+                            parsed = parser(span)
+                            parse_ok = True
+                            break
+                        except Exception:
+                            continue
+                    if parse_ok:
+                        cleaned = _strip_privileged_structured_obj(parsed)
+                        if cleaned is not None:
+                            if isinstance(cleaned, str):
+                                out_parts.append(cleaned)
+                            else:
+                                out_parts.append(json.dumps(cleaned, ensure_ascii=False))
+                    # If parse failed on a brace block containing privileged keys, drop the entire block!
+                    i = j + 1
+                    continue
+        out_parts.append(text[i])
+        i += 1
+    return "".join(out_parts)
+
+
+_PRIVILEGED_KV_PREFIX_RE = re.compile(
+    r"""["']?\b(?:visible_targets|box_1000|teacher_trace|gt_box|gt_depth|gt_pose|gt_scale|gt_trans|gt_rot|gt_gravity|teacher_tag|tool_obs|tool_response|slot_id)\b["']?\s*[:=]\s*""",
+    re.IGNORECASE,
+)
+
+
+def _strip_privileged_nested_kv(text: str) -> str:
+    """Strip inline `privileged_key = {nested...}` or `privileged_key: [nested...]` payloads of arbitrary depth."""
+    out_parts: List[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _PRIVILEGED_KV_PREFIX_RE.search(text, pos)
+        if m is None:
+            out_parts.append(text[pos:])
+            break
+        val_start = m.end()
+        if val_start < n and text[val_start] in ("{", "["):
+            open_ch = text[val_start]
+            close_ch = "}" if open_ch == "{" else "]"
+            depth = 0
+            in_str: Optional[str] = None
+            esc = False
+            j = val_start
+            while j < n:
+                ch = text[j]
+                if in_str is not None:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == in_str:
+                        in_str = None
+                else:
+                    if ch in ('"', "'"):
+                        in_str = ch
+                    elif ch == open_ch:
+                        depth += 1
+                    elif ch == close_ch:
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            if depth == 0 and j < n:
+                out_parts.append(text[pos : m.start()])
+                pos = j + 1
+                continue
+        out_parts.append(text[pos : m.end()])
+        pos = m.end()
+    return "".join(out_parts)
+
+
 def strip_privileged_text(text: str) -> str:
-    """Physically remove all privileged tool observations, GT boxes, and teacher tags/tokens from text."""
+    """Physically remove all privileged tool observations, GT boxes, structured payloads, and teacher tags."""
+    # 1. Remove full XML privileged blocks first (<geo>...</geo>, <tool_response>...</tool_response>, etc.)
     cleaned = _PRIVILEGED_TAG_RE.sub("", text)
+    # 2. Parse balanced JSON/dict payloads mentioning privileged keys and drop keys + ENTIRE nested values!
+    cleaned = _strip_embedded_privileged_braces(cleaned)
+    # 3. Strip arbitrarily nested inline `key={...}` / `key=[...]` privileged payloads
+    cleaned = _strip_privileged_nested_kv(cleaned)
+    # 4. Strip inline scalar `key: value` / `key=value` privileged payloads
+    cleaned = _PRIVILEGED_KV_RE.sub("", cleaned)
+    # 5. Strip any remaining bare privileged marker words or stray tags
     cleaned = _PRIVILEGED_INLINE_RE.sub("", cleaned)
     # Collapse excessive whitespace/blank lines left by removed blocks
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
@@ -192,10 +382,39 @@ def strip_privileged_text(text: str) -> str:
     return cleaned
 
 
+def _clean_text_field(
+    val: Any,
+    field_name: str,
+    strip_privileged: bool = True,
+    reject_structured_text_fields: bool = False,
+) -> str:
+    """Validate allowed field types and strip structured privileged payloads BEFORE rendering."""
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list, tuple)):
+        if reject_structured_text_fields:
+            raise TypeError(
+                f"Structured {type(val).__name__} is disallowed in text field {field_name!r}; expected str."
+            )
+        if strip_privileged:
+            cleaned_obj = _strip_privileged_structured_obj(val)
+            if cleaned_obj is None:
+                return ""
+            if isinstance(cleaned_obj, str):
+                return cleaned_obj.strip()
+            return strip_privileged_text(json.dumps(cleaned_obj, ensure_ascii=False)).strip()
+        return json.dumps(val, ensure_ascii=False).strip()
+    if not isinstance(val, (str, int, float)):
+        raise TypeError(f"Unsupported type {type(val).__name__} in text field {field_name!r}.")
+    s = str(val).strip()
+    return strip_privileged_text(s) if strip_privileged else s
+
+
 def assert_no_privileged_tokens(wire_text: str) -> None:
     """Fail closed if any privileged tool/GT/teacher markup remains in student input text."""
+    lower = wire_text.lower()
     for marker in _PRIVILEGED_MARKERS:
-        if marker in wire_text:
+        if marker.lower() in lower:
             raise ValueError(f"Privileged marker {marker!r} physically present in student input sequence!")
 
 
@@ -220,10 +439,52 @@ def compute_crop_k_hash(K: torch.Tensor | np.ndarray, grid_hw: Tuple[int, int]) 
     return h.hexdigest()[:16]
 
 
-def verify_exact_trace_join(row: Dict[str, object], expected: ExactJoinKey, ts_tol: float = 1e-2) -> None:
-    """Require exact `(canonical_capture, frame_ids, crop/K, instance, timestamp)` join.
+def _extract_row_frame_ids_0idx(row: Dict[str, object], canonical: str) -> Tuple[int, ...]:
+    """Extract 0-indexed frame IDs from `frame_ids` OR E05 v2 `contact_frames_1idx` (fail closed if absent)."""
+    if "frame_ids" in row and row["frame_ids"] is not None:
+        raw = row["frame_ids"]
+        if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+            raise ValueError(f"Empty or invalid frame_ids in trace join for {canonical!r}: {raw!r}")
+        out = []
+        for x in raw:
+            if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+                raise ValueError(f"Non-integer frame_id {x!r} in trace join for {canonical!r}")
+            ix = int(x)
+            if ix < 0:
+                raise ValueError(f"Negative frame_id {ix} in trace join for {canonical!r}")
+            out.append(ix)
+        return tuple(out)
 
-    Raises `ValueError` on ANY mismatch — never silently pairs room A's trace with room B's RGB.
+    if "contact_frames_1idx" in row and row["contact_frames_1idx"] is not None:
+        raw = row["contact_frames_1idx"]
+        if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+            raise ValueError(f"Empty or invalid contact_frames_1idx in trace join for {canonical!r}: {raw!r}")
+        out = []
+        for x in raw:
+            if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+                raise ValueError(f"Non-integer contact_frames_1idx entry {x!r} in trace join for {canonical!r}")
+            ix = int(x)
+            if ix < 1:
+                raise ValueError(f"1-indexed contact_frames_1idx entry must be >= 1, got {ix} for {canonical!r}")
+            out.append(ix - 1)
+        return tuple(out)
+
+    raise ValueError(
+        f"Missing required frame_ids (or contact_frames_1idx) in trace join for {canonical!r}; failing closed."
+    )
+
+
+def verify_exact_trace_join(
+    row: Dict[str, object],
+    expected: ExactJoinKey,
+    ts_tol: float = 1e-2,
+    require_crop_k_hash: bool = True,
+    require_timestamps: bool = True,
+) -> None:
+    """Fail-closed exact `(canonical_capture, frame_ids, crop/K, instance, timestamp)` join.
+
+    Raises `ValueError` on ANY missing required evidence, non-finite timestamp, or mismatch —
+    never silently pairs different views/crops/instances/rooms under an 'exact' join.
     """
     row_cap = str(row.get("canonical_capture", row.get("canonical_scene", row.get("canonical", ""))))
     if not row_cap or row_cap != expected.canonical_capture:
@@ -231,87 +492,140 @@ def verify_exact_trace_join(row: Dict[str, object], expected: ExactJoinKey, ts_t
             f"Mismatched canonical_capture in trace join: row={row_cap!r} != capture={expected.canonical_capture!r}"
         )
 
-    if "frame_ids" in row and row["frame_ids"] is not None:
-        row_frames = tuple(int(x) for x in row["frame_ids"])  # type: ignore[union-attr]
-        if row_frames != expected.frame_ids:
-            raise ValueError(
-                f"Mismatched frame_ids in trace join for {expected.canonical_capture!r}: "
-                f"row={row_frames} != capture={expected.frame_ids}"
-            )
+    # 1. Required frame_ids (accepting explicit 1-indexed -> 0-indexed conversion for E05 v2 `contact_frames_1idx`)
+    row_frames = _extract_row_frame_ids_0idx(row, expected.canonical_capture)
+    if row_frames != expected.frame_ids:
+        raise ValueError(
+            f"Mismatched frame_ids in trace join for {expected.canonical_capture!r}: "
+            f"row={row_frames} != capture={expected.frame_ids}"
+        )
 
-    if "crop_k_hash" in row and row["crop_k_hash"] is not None:
-        if str(row["crop_k_hash"]) != expected.crop_k_hash:
+    # 2. Required crop/K hash
+    row_crop_hash = row.get("crop_k_hash")
+    if require_crop_k_hash:
+        if row_crop_hash is None or not str(row_crop_hash).strip():
+            raise ValueError(
+                f"Missing required crop_k_hash in trace join for {expected.canonical_capture!r}; failing closed."
+            )
+    if row_crop_hash is not None:
+        if str(row_crop_hash) != expected.crop_k_hash:
             raise ValueError(
                 f"Mismatched crop_k_hash in trace join for {expected.canonical_capture!r}: "
-                f"row={row['crop_k_hash']!r} != capture={expected.crop_k_hash!r}"
+                f"row={row_crop_hash!r} != capture={expected.crop_k_hash!r}"
             )
 
-    if "instance_id" in row and row["instance_id"] is not None and expected.instance_id is not None:
-        if str(row["instance_id"]) != expected.instance_id:
+    # 3. Instance ID (fail closed when either side is instance-grounded)
+    row_inst = row.get("instance_id")
+    is_row_inst_grounded = bool(row.get("instance_grounded", False)) or (row_inst is not None and str(row_inst).strip() != "")
+    if expected.instance_id is not None:
+        if row_inst is None or not str(row_inst).strip():
+            raise ValueError(
+                f"Missing required instance_id in trace join for {expected.canonical_capture!r} "
+                f"(expected {expected.instance_id!r}); failing closed."
+            )
+        if str(row_inst) != expected.instance_id:
             raise ValueError(
                 f"Mismatched instance_id in trace join for {expected.canonical_capture!r}: "
-                f"row={row['instance_id']!r} != capture={expected.instance_id!r}"
+                f"row={row_inst!r} != capture={expected.instance_id!r}"
             )
+    elif is_row_inst_grounded:
+        raise ValueError(
+            f"Instance-grounded trace (instance_id={row_inst!r}) cannot join capture {expected.canonical_capture!r} "
+            "without an expected instance_id; failing closed."
+        )
 
-    if "timestamp" in row and row["timestamp"] is not None and expected.timestamps is not None:
-        ts_val = float(row["timestamp"])  # type: ignore[arg-type]
-        if not any(abs(ts_val - t) <= ts_tol for t in expected.timestamps):
+    # 4. Timestamps (fail closed if absent when expected, and strictly reject NaN / inf!)
+    if expected.timestamps is not None:
+        if any(not math.isfinite(float(t)) for t in expected.timestamps):
+            raise ValueError(f"Non-finite expected timestamps for {expected.canonical_capture!r}: {expected.timestamps}")
+        has_ts_seq = ("timestamps" in row) and (row["timestamps"] is not None)
+        has_ts_scalar = ("timestamp" in row) and (row["timestamp"] is not None)
+        if require_timestamps and not (has_ts_seq or has_ts_scalar):
             raise ValueError(
-                f"Mismatched timestamp in trace join for {expected.canonical_capture!r}: "
-                f"row={ts_val} not in capture timestamps {expected.timestamps}"
+                f"Missing required timestamps/timestamp in trace join for {expected.canonical_capture!r}; failing closed."
             )
-    if "timestamps" in row and row["timestamps"] is not None and expected.timestamps is not None:
-        row_ts = tuple(float(x) for x in row["timestamps"])  # type: ignore[union-attr]
-        if len(row_ts) != len(expected.timestamps) or any(
-            abs(a - b) > ts_tol for a, b in zip(row_ts, expected.timestamps)
-        ):
-            raise ValueError(
-                f"Mismatched timestamps sequence in trace join for {expected.canonical_capture!r}: "
-                f"row={row_ts} != capture={expected.timestamps}"
-            )
+        if has_ts_scalar:
+            ts_val = float(row["timestamp"])  # type: ignore[arg-type]
+            if not math.isfinite(ts_val):
+                raise ValueError(f"Non-finite timestamp in trace join for {expected.canonical_capture!r}: {ts_val}")
+            if not any(abs(ts_val - t) <= ts_tol for t in expected.timestamps):
+                raise ValueError(
+                    f"Mismatched timestamp in trace join for {expected.canonical_capture!r}: "
+                    f"row={ts_val} not in capture timestamps {expected.timestamps}"
+                )
+        if has_ts_seq:
+            raw_ts = row["timestamps"]
+            if not isinstance(raw_ts, (list, tuple)) or len(raw_ts) == 0:
+                raise ValueError(f"Empty/invalid timestamps sequence for {expected.canonical_capture!r}: {raw_ts!r}")
+            row_ts = tuple(float(x) for x in raw_ts)
+            if any(not math.isfinite(x) for x in row_ts):
+                raise ValueError(f"Non-finite timestamps in trace join for {expected.canonical_capture!r}: {row_ts}")
+            if len(row_ts) != len(expected.timestamps) or any(
+                abs(a - b) > ts_tol for a, b in zip(row_ts, expected.timestamps)
+            ):
+                raise ValueError(
+                    f"Mismatched timestamps sequence in trace join for {expected.canonical_capture!r}: "
+                    f"row={row_ts} != capture={expected.timestamps}"
+                )
 
 
 def build_spans_from_e05_row(
-    prompt: str,
+    prompt: Any,
     trace_turns: Optional[Sequence[Dict[str, object]]] = None,
     wire_xml: Optional[str] = None,
     strip_privileged: bool = True,
     tokenizer: Optional[object] = None,
+    reject_structured_text_fields: bool = False,
 ) -> List[Tuple[Literal["user", "assistant", "tool"], str]]:
-    """Convert an E05 row into role-tagged spans, physically stripping privileged tool/GT spans by default.
+    """Convert an E05 row into role-tagged spans, physically stripping privileged tool/GT payloads by default.
 
     When `strip_privileged=True` (default for all student training):
-      - Physically removes `<tool_response>`, `<tool_obs>`, `<gt_box>`, `<teacher_tag>`, and `<geo>`
-        tool calls so privileged observations are NEVER present in student `input_ids` or attention.
+      - Sanitizes BOTH user prompts and assistant turns (`verify`, `think`, `answer`), recursively
+        removing privileged keys AND their entire payload values (`box_1000`, `gt_box`, `tool_obs`,
+        `tool_response`, `visible_targets`, `teacher_trace`, `teacher_tag`, `slot_id`, `<geo>...</geo>`,
+        `<tool_obs>...</tool_obs>`, `<tool_response>...</tool_response>`).
       - Uses the checkpoint tokenizer's chat template when available.
     """
+    prompt_clean = _clean_text_field(
+        prompt,
+        field_name="prompt",
+        strip_privileged=strip_privileged,
+        reject_structured_text_fields=reject_structured_text_fields,
+    )
+
     if tokenizer is not None and hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
         user_prefix = str(
             tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt.strip()}],
+                [{"role": "user", "content": prompt_clean}],
                 tokenize=False,
                 add_generation_prompt=True,
             )
         )
     else:
-        user_prefix = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n<|im_start|>assistant\n"
+        user_prefix = f"<|im_start|>user\n{prompt_clean}<|im_end|>\n<|im_start|>assistant\n"
 
     spans: List[Tuple[Literal["user", "assistant", "tool"], str]] = [("user", user_prefix)]
 
     if trace_turns:
         for turn in trace_turns:
-            if "verify" in turn and turn["verify"]:
-                v_txt = str(turn["verify"]).strip()
-                if strip_privileged:
-                    v_txt = strip_privileged_text(v_txt)
+            if "verify" in turn and turn["verify"] is not None:
+                v_txt = _clean_text_field(
+                    turn["verify"],
+                    field_name="verify",
+                    strip_privileged=strip_privileged,
+                    reject_structured_text_fields=reject_structured_text_fields,
+                )
                 if v_txt:
                     if not v_txt.startswith("<verify>"):
                         v_txt = f"<verify>{v_txt}</verify>"
                     spans.append(("assistant", v_txt + "\n"))
-            if "think" in turn and turn["think"]:
-                t_txt = str(turn["think"]).strip()
-                if strip_privileged:
-                    t_txt = strip_privileged_text(t_txt)
+            if "think" in turn and turn["think"] is not None:
+                t_txt = _clean_text_field(
+                    turn["think"],
+                    field_name="think",
+                    strip_privileged=strip_privileged,
+                    reject_structured_text_fields=reject_structured_text_fields,
+                )
                 if t_txt:
                     if not t_txt.startswith("<think>"):
                         t_txt = f"<think>{t_txt}</think>"
@@ -334,12 +648,16 @@ def build_spans_from_e05_row(
                         to = f"<tool_obs>{to}</tool_obs>"
                     spans.append(("tool", to + "\n"))
             if "answer" in turn and turn["answer"] is not None:
-                ans = str(turn["answer"]).strip()
-                if strip_privileged:
-                    ans = strip_privileged_text(ans)
-                if not ans.startswith("<answer>"):
-                    ans = f"<answer>{ans}</answer>"
-                spans.append(("assistant", ans + "<|im_end|>\n"))
+                ans = _clean_text_field(
+                    turn["answer"],
+                    field_name="answer",
+                    strip_privileged=strip_privileged,
+                    reject_structured_text_fields=reject_structured_text_fields,
+                )
+                if ans:
+                    if not ans.startswith("<answer>"):
+                        ans = f"<answer>{ans}</answer>"
+                    spans.append(("assistant", ans + "<|im_end|>\n"))
         return spans
 
     if wire_xml:
@@ -366,7 +684,7 @@ def build_spans_from_e05_row(
 
 
 def encode_e05_epistemic_trace(
-    prompt: str,
+    prompt: Any,
     trace_turns: Optional[Sequence[Dict[str, object]]] = None,
     wire_xml: Optional[str] = None,
     tokenizer: Optional[object] = None,
@@ -375,6 +693,7 @@ def encode_e05_epistemic_trace(
     strip_privileged: bool = True,
     allow_surrogate_tokenizer: bool = False,
     reject_truncated_answer: bool = True,
+    reject_structured_text_fields: bool = False,
 ) -> EncodedEpistemicTrace:
     """Encode an E05 trace with real checkpoint tokenizer default, privileged stripping, and truncation guard."""
     if tokenizer is None:
@@ -386,6 +705,10 @@ def encode_e05_epistemic_trace(
             )
         tok: object = DeterministicTraceTokenizer(vocab_size=vocab_size)
     else:
+        if isinstance(tokenizer, DeterministicTraceTokenizer) and not allow_surrogate_tokenizer:
+            raise ValueError(
+                "DeterministicTraceTokenizer surrogate is forbidden when `allow_surrogate_tokenizer=False`."
+            )
         tok = tokenizer
 
     spans = build_spans_from_e05_row(
@@ -394,12 +717,15 @@ def encode_e05_epistemic_trace(
         wire_xml=wire_xml,
         strip_privileged=strip_privileged,
         tokenizer=tok,
+        reject_structured_text_fields=reject_structured_text_fields,
     )
 
     input_ids: List[int] = []
     labels: List[int] = []
+    prompt_mask_list: List[int] = []
     wire_chunks: List[str] = []
     answer_end_idx: Optional[int] = None
+    seen_assistant = False
 
     for role, text in spans:
         wire_chunks.append(text)
@@ -409,11 +735,15 @@ def encode_e05_epistemic_trace(
             piece_ids = list(tok(text, add_special_tokens=False)["input_ids"])
         input_ids.extend(piece_ids)
         if role == "assistant":
+            seen_assistant = True
             labels.extend(piece_ids)
+            prompt_mask_list.extend([0] * len(piece_ids))
             if "<answer>" in text:
                 answer_end_idx = len(input_ids)
         else:
             labels.extend([-100] * len(piece_ids))
+            # Only user prompt tokens strictly BEFORE any assistant turn are inference-available prompt tokens
+            prompt_mask_list.extend(([1] if (role == "user" and not seen_assistant) else [0]) * len(piece_ids))
 
     wire_text = "".join(wire_chunks)
     if strip_privileged:
@@ -434,9 +764,11 @@ def encode_e05_epistemic_trace(
             keep_rest = max_seq_len - keep_prompt
             input_ids = input_ids[:keep_prompt] + input_ids[first_asst : first_asst + keep_rest]
             labels = labels[:keep_prompt] + labels[first_asst : first_asst + keep_rest]
+            prompt_mask_list = prompt_mask_list[:keep_prompt] + prompt_mask_list[first_asst : first_asst + keep_rest]
         else:
             input_ids = input_ids[:max_seq_len]
             labels = labels[:max_seq_len]
+            prompt_mask_list = prompt_mask_list[:max_seq_len]
 
     valid_len = len(input_ids)
     attn_mask = [1] * valid_len
@@ -446,10 +778,12 @@ def encode_e05_epistemic_trace(
         input_ids.extend([pad_id] * pad_n)
         labels.extend([-100] * pad_n)
         attn_mask.extend([0] * pad_n)
+        prompt_mask_list.extend([0] * pad_n)
 
     ids_t = torch.tensor(input_ids, dtype=torch.long)
     attn_t = torch.tensor(attn_mask, dtype=torch.long)
     lbl_t = torch.tensor(labels, dtype=torch.long)
+    pmask_t = torch.tensor(prompt_mask_list, dtype=torch.long)
     asst_cnt = int((lbl_t != -100).sum().item())
     masked_cnt = int(((lbl_t == -100) & (attn_t == 1)).sum().item())
 
@@ -460,6 +794,7 @@ def encode_e05_epistemic_trace(
         assistant_token_count=asst_cnt,
         masked_token_count=masked_cnt,
         wire_text=wire_text,
+        prompt_attention_mask=pmask_t,
     )
 
 
@@ -485,12 +820,14 @@ def encode_geometry_only_placeholder(
         assistant_token_count=0,
         masked_token_count=valid_len,
         wire_text=prompt,
+        prompt_attention_mask=torch.tensor(attn, dtype=torch.long),
     )
 
 
 def load_clean_e05_traces(
     jsonl_path: str | Path = DEFAULT_E05_JSONL,
     guard: Optional[Stage2RoomExclusionGuard] = None,
+    missing_ok: bool = False,
 ) -> Tuple[List[Dict[str, object]], Dict[str, List[Dict[str, object]]]]:
     """Load E05 multi-turn traces and verify zero held-out/benchmark room leakage."""
     active_guard = guard if guard is not None else Stage2RoomExclusionGuard()
@@ -499,7 +836,9 @@ def load_clean_e05_traces(
 
     path = Path(jsonl_path)
     if not path.is_file():
-        return rows, by_scene
+        if missing_ok:
+            return rows, by_scene
+        raise FileNotFoundError(f"E05 trace JSONL not found: {path}")
 
     with path.open("r", encoding="utf-8") as f:
         for line_no, line in enumerate(f, start=1):
@@ -507,7 +846,7 @@ def load_clean_e05_traces(
             if not s:
                 continue
             row = json.loads(s)
-            scene = str(row.get("canonical_scene", row.get("canonical", "")))
+            scene = str(row.get("canonical_capture", row.get("canonical_scene", row.get("canonical", ""))))
             room = str(row.get("canonical_room", row.get("room", scene)))
             # Hard assertion: refuse any row belonging to a held-out or benchmark room
             active_guard.assert_room_allowed_for_train(scene, room)
@@ -570,6 +909,12 @@ class Stage2SpatialDataset(Dataset):
         self.strict_exact_joins = bool(strict_exact_joins)
         self.use_gauge_twins = bool(use_gauge_twins)
         self.gauge_twin_modes = tuple(gauge_twin_modes)
+        self.join_stats: Dict[str, Any] = {
+            "matched": 0,
+            "rejected": 0,
+            "geometry_only": 0,
+            "rejection_reasons": {},
+        }
 
         if tokenizer is not None:
             self.tokenizer: object = tokenizer
@@ -605,8 +950,13 @@ class Stage2SpatialDataset(Dataset):
 
         self.e05_rows: List[Dict[str, object]] = []
         self.e05_by_scene: Dict[str, List[Dict[str, object]]] = {}
-        if split == "train" and e05_jsonl is not None and Path(e05_jsonl).is_file():
-            self.e05_rows, self.e05_by_scene = load_clean_e05_traces(e05_jsonl, guard=self.guard)
+        if split == "train" and e05_jsonl is not None:
+            e05_p = Path(e05_jsonl)
+            if not e05_p.is_file():
+                raise FileNotFoundError(
+                    f"E05 trace JSONL path does not exist (refusing to silently disable LM stream; pass e05_jsonl=None for geometry-only mode): {e05_p}"
+                )
+            self.e05_rows, self.e05_by_scene = load_clean_e05_traces(e05_p, guard=self.guard, missing_ok=False)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -635,6 +985,12 @@ class Stage2SpatialDataset(Dataset):
         pos = np.linspace(0, len(pool) - 1, self.num_views).round().astype(np.int64)
         return pool[pos].astype(np.int64)
 
+    def _record_join_rejection(self, reason: str) -> None:
+        self.join_stats["rejected"] = int(self.join_stats["rejected"]) + 1
+        reasons = self.join_stats["rejection_reasons"]
+        bucket = reason.split(":")[0].strip()[:80]
+        reasons[bucket] = int(reasons.get(bucket, 0)) + 1
+
     def _build_trace_for_capture(
         self,
         rec: CaptureRecord,
@@ -658,16 +1014,17 @@ class Stage2SpatialDataset(Dataset):
         if explicit_row is not None:
             verify_exact_trace_join(explicit_row, expected_key)
             enc = encode_e05_epistemic_trace(
-                prompt=str(explicit_row["prompt"]),
+                prompt=explicit_row["prompt"],
                 trace_turns=explicit_row.get("trace_turns"),  # type: ignore[arg-type]
                 wire_xml=explicit_row.get("wire_xml"),  # type: ignore[arg-type]
                 tokenizer=self.tokenizer,
                 max_seq_len=self.max_seq_len,
                 vocab_size=self.vocab_size,
                 strip_privileged=self.strip_privileged,
-                allow_surrogate_tokenizer=True,
+                allow_surrogate_tokenizer=False,
                 reject_truncated_answer=True,
             )
+            self.join_stats["matched"] = int(self.join_stats["matched"]) + 1
             return enc, True
 
         scene_rows = self.e05_by_scene.get(rec.canonical)
@@ -677,24 +1034,27 @@ class Stage2SpatialDataset(Dataset):
             for row in ordered:
                 try:
                     verify_exact_trace_join(row, expected_key)
-                except ValueError:
+                except ValueError as exc:
+                    self._record_join_rejection(str(exc))
                     if self.strict_exact_joins:
                         continue
                     raise
                 enc = encode_e05_epistemic_trace(
-                    prompt=str(row["prompt"]),
+                    prompt=row["prompt"],
                     trace_turns=row.get("trace_turns"),  # type: ignore[arg-type]
                     wire_xml=row.get("wire_xml"),  # type: ignore[arg-type]
                     tokenizer=self.tokenizer,
                     max_seq_len=self.max_seq_len,
                     vocab_size=self.vocab_size,
                     strip_privileged=self.strip_privileged,
-                    allow_surrogate_tokenizer=True,
+                    allow_surrogate_tokenizer=False,
                     reject_truncated_answer=True,
                 )
+                self.join_stats["matched"] = int(self.join_stats["matched"]) + 1
                 return enc, True
 
         # Missing exact match -> clean geometry-only example (labels = all -100, zero cross-room contamination!)
+        self.join_stats["geometry_only"] = int(self.join_stats["geometry_only"]) + 1
         return encode_geometry_only_placeholder(self.tokenizer, max_seq_len=self.max_seq_len), False
 
     def __getitem__(self, idx: int) -> Dict[str, object]:
@@ -757,12 +1117,18 @@ class Stage2SpatialDataset(Dataset):
             rec, idx, sel, K_fine, timestamps, depth_gt, depth_valid_t, trans_gt
         )
         n_horiz = len(self.flow_horizons)
+        prompt_mask = (
+            trace.prompt_attention_mask
+            if trace.prompt_attention_mask is not None
+            else (trace.attention_mask & (trace.labels == -100)).long()
+        )
 
         sample: Dict[str, object] = {
             "rgb_qwen": _load_rgb_tensor(frame_paths, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD),
             "rgb_da3": _load_rgb_tensor(frame_paths, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD),
             "input_ids": trace.input_ids,
             "attention_mask": trace.attention_mask,
+            "prompt_attention_mask": prompt_mask,
             "labels": trace.labels,
             "has_lm_target": torch.tensor(has_lm_target, dtype=torch.bool),
             "depth_gt": depth_gt,
@@ -788,6 +1154,15 @@ class Stage2SpatialDataset(Dataset):
             "room_id": rec.room,
             "dataset": rec.dataset,
         }
+        if self.use_gauge_twins and self.split == "train" and len(self.gauge_twin_modes) > 0:
+            key_str = f"gauge_twin::{rec.canonical}::seed={self.seed}::epoch={self.epoch}::idx={idx}"
+            h_val = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:4], "little")
+            mode = self.gauge_twin_modes[h_val % len(self.gauge_twin_modes)]
+            sample = apply_gauge_twin(
+                sample,
+                mode=mode,  # type: ignore[arg-type]
+                flow_horizons=self.flow_horizons,
+            )
         return sample
 
 
@@ -813,6 +1188,12 @@ def build_synthetic_stage2_batch(
     flow_horizons: Tuple[int, ...] = (-1, 1, 4, 16),
     has_4d_teacher: bool = True,
     include_vla: bool = False,
+    vla_chunk_size: int = 8,
+    vla_action_dim: int = 7,
+    vla_proprio_dim: int = 8,
+    vla_head_mode: str = "qwen_oft",
+    nav_num_actions: int = 4,
+    tokenizer: Optional[object] = None,
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
     seed: int = 42,
@@ -835,15 +1216,21 @@ def build_synthetic_stage2_batch(
                 "answer": "1.42",
             },
         ],
+        tokenizer=tokenizer,
         max_seq_len=seq_len,
         vocab_size=vocab_size,
         strip_privileged=True,
-        allow_surrogate_tokenizer=True,
+        allow_surrogate_tokenizer=(tokenizer is None),
         reject_truncated_answer=False,
     )
     input_ids = trace.input_ids.unsqueeze(0).expand(batch_size, -1).clone()
     attention_mask = trace.attention_mask.unsqueeze(0).expand(batch_size, -1).clone()
     labels = trace.labels.unsqueeze(0).expand(batch_size, -1).clone()
+    prompt_attention_mask = (
+        trace.prompt_attention_mask.unsqueeze(0).expand(batch_size, -1).clone()
+        if trace.prompt_attention_mask is not None
+        else ((attention_mask == 1) & (labels == -100)).long()
+    )
 
     depth_gt = torch.empty((batch_size, num_views, grid_h, grid_w), dtype=torch.float32).uniform_(0.8, 4.5, generator=gen)
     depth_valid = torch.ones((batch_size, num_views, grid_h, grid_w), dtype=torch.bool)
@@ -867,6 +1254,7 @@ def build_synthetic_stage2_batch(
         "rgb_da3": rgb_da3,
         "input_ids": input_ids,
         "attention_mask": attention_mask,
+        "prompt_attention_mask": prompt_attention_mask,
         "labels": labels,
         "depth_gt": depth_gt,
         "depth_valid": depth_valid,
@@ -875,6 +1263,8 @@ def build_synthetic_stage2_batch(
         "gravity_gt": gravity_gt,
         "log_fx_w_gt": log_fx_w_gt,
         "log_fy_h_gt": log_fy_h_gt,
+        "K_fine": K_fine,
+        "K_merged": K_merged,
         "plucker_gt": plucker_gt,
         "pmap_gt": pmap_gt,
         "metric_scale_locked": torch.ones((batch_size,), dtype=torch.float32),
@@ -886,8 +1276,12 @@ def build_synthetic_stage2_batch(
         "timestamps": torch.linspace(0.0, 1.0, num_views).unsqueeze(0).expand(batch_size, -1).clone(),
     }
     if include_vla:
-        batch["actions_gt"] = torch.randn((batch_size, 8, 7), generator=gen, dtype=dtype)
-        batch["proprio"] = torch.randn((batch_size, 8), generator=gen, dtype=dtype)
+        if vla_head_mode == "nav_head":
+            batch["nav_action_gt"] = torch.randint(0, max(int(nav_num_actions), 2), (batch_size,), generator=gen, dtype=torch.long)
+            batch["polar_subgoal_gt"] = torch.randn((batch_size, 3), generator=gen, dtype=dtype)
+        else:
+            batch["actions_gt"] = torch.randn((batch_size, int(vla_chunk_size), int(vla_action_dim)), generator=gen, dtype=dtype)
+            batch["proprio"] = torch.randn((batch_size, int(vla_proprio_dim)), generator=gen, dtype=dtype)
 
     teacher_feats = torch.randn((batch_size, num_views, hm * wm, teacher_dim), generator=gen, dtype=dtype)
 
@@ -911,24 +1305,22 @@ def apply_gauge_twin(
     ref_shift: int = 1,
     flow_horizons: Tuple[int, ...] = (-1, 1, 4, 16),
     mirror_signed_fx_only: bool = False,
+    chiral_text_invariant: bool = False,
 ) -> Dict[str, object]:
     """Generate an exact matched GaugeTwin sample with physically consistent geometry.
 
     Supports all 4 Astra 6.2 Round-2 GaugeTwin transforms:
-      - `intrinsics`: exact center-crop & zoom updating `(fx, fy, cx, cy)`, `K_fine`, `K_merged`,
-        `log_fx_w_gt`, `log_fy_h_gt`, `plucker_gt`, and `pmap_gt`.
-      - `mirror`: horizontal image/depth flip.
-          - Default (`mirror_signed_fx_only=False`): physical 3D scene reflection `M = diag(-1, 1, 1)`
-            where polar vectors transform as `v' = M v`, axial vectors / rotations transform as
-            `R' = M R M` (`so3_log(R') = det(M) M so3_log(R)`), Plucker moments transform as
-            `det(M) M moment`, and `cx' = W - cx` (signed `fx` preserved once).
-          - Optional (`mirror_signed_fx_only=True`): keeps 3D world fixed and maps signed intrinsics
-            `fx' = -fx, cx' = W - cx` once (MuJoCo mirrored camera parity).
+      - `intrinsics`: exact unified crop box anchored on coarsest `(hm, wm)` grid so normalized
+        crop bounds match IDENTICALLY across `rgb_qwen`, `rgb_da3`, `depth_gt`, `depth_valid`,
+        `y_stat_gt`, `delta_p_gt`, `flow_valid`, `K_fine`, and `K_merged`.
+      - `mirror`: horizontal image/depth/4D flip; masks chiral text (`labels`) and marks chiral
+        VLA actions (`vla_valid=False`) unless explicitly invariant.
       - `reversal`: reverses view order `n -> N-1-n`, recomputes canonical gravity-leveled poses
-        from reordered absolute poses, reverses timestamps, swaps/negates symmetric flow `(-1, +1)`
-        and masks asymmetric horizons.
+        from reordered absolute poses, reverses timestamps, swaps symmetric flow `(-k, +k)`, and
+        masks asymmetric horizons.
       - `reference_change`: shifts reference view `0 -> ref_shift`, reorders views so `ref_shift`
-        becomes view 0, and recomputes canonical poses, `pmap_gt`, and `plucker_gt`.
+        becomes view 0, recomputes canonical poses/pmap/Plucker, and invalidates any 4D flow
+        horizon crossing the cyclic wrap boundary (`order[i + h] != order[i] + h`).
     """
     out = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in sample.items()}
     rgb_q = out["rgb_qwen"]
@@ -969,13 +1361,32 @@ def apply_gauge_twin(
 
     if mode == "intrinsics":
         s = float(max(0.5, min(crop_scale, 0.98)))
+        # Anchor ONE unified crop box on the coarsest (hm, wm) grid so every higher-res grid
+        # (depth h2=2*hm, rgb_da3 28*hm, rgb_qwen 32*hm) gets the EXACT same normalized box!
+        ch_m = max(1, min(hm, int(round(hm * s))))
+        cw_m = max(1, min(wm, int(round(wm * s))))
+        y0_m = (hm - ch_m) // 2
+        x0_m = (wm - cw_m) // 2
+        y0_norm = float(y0_m) / float(hm)
+        x0_norm = float(x0_m) / float(wm)
+        sy = float(hm) / float(ch_m)
+        sx = float(wm) / float(cw_m)
 
-        def _center_crop_resize(img: torch.Tensor, nearest: bool = False) -> torch.Tensor:
+        def _unified_crop_resize(img: torch.Tensor, nearest: bool = False) -> torch.Tensor:
             h_in, w_in = img.shape[-2], img.shape[-1]
-            ch = max(2, int(round(h_in * s)))
-            cw = max(2, int(round(w_in * s)))
-            y0 = (h_in - ch) // 2
-            x0 = (w_in - cw) // 2
+            # Exact integer scaling from coarsest (hm, wm) grid whenever divisible
+            if h_in % hm == 0 and w_in % wm == 0:
+                rh = h_in // hm
+                rw = w_in // wm
+                y0 = y0_m * rh
+                ch = ch_m * rh
+                x0 = x0_m * rw
+                cw = cw_m * rw
+            else:
+                y0 = int(round(y0_norm * h_in))
+                ch = max(1, int(round(h_in / sy)))
+                x0 = int(round(x0_norm * w_in))
+                cw = max(1, int(round(w_in / sx)))
             cropped = img[..., y0 : y0 + ch, x0 : x0 + cw]
             if cropped.ndim == 3:
                 return torch.nn.functional.interpolate(
@@ -991,24 +1402,34 @@ def apply_gauge_twin(
                 align_corners=None if nearest else False,
             ).to(img.dtype)
 
-        out["rgb_qwen"] = _center_crop_resize(rgb_q, nearest=False)
-        out["rgb_da3"] = _center_crop_resize(rgb_d, nearest=False)
-        depth_new = _center_crop_resize(depth_gt, nearest=True)
-        valid_new = _center_crop_resize(depth_valid.float(), nearest=True) > 0.5
+        out["rgb_qwen"] = _unified_crop_resize(rgb_q, nearest=False)
+        out["rgb_da3"] = _unified_crop_resize(rgb_d, nearest=False)
+        depth_new = _unified_crop_resize(depth_gt, nearest=True)
+        valid_new = _unified_crop_resize(depth_valid.float(), nearest=True) > 0.5
 
-        # Exact intrinsics update for center crop by factor s then resize back to (H, W)
+        if "y_stat_gt" in out and torch.is_tensor(out["y_stat_gt"]):
+            out["y_stat_gt"] = _unified_crop_resize(out["y_stat_gt"], nearest=True)
+        if "flow_valid" in out and torch.is_tensor(out["flow_valid"]):
+            # [N, H, W, L] -> [N, L, H, W] -> crop/resize -> [N, H, W, L]
+            fv = out["flow_valid"].permute(0, 3, 1, 2).float()
+            out["flow_valid"] = (_unified_crop_resize(fv, nearest=True) > 0.5).permute(0, 2, 3, 1)
+        if "delta_p_gt" in out and torch.is_tensor(out["delta_p_gt"]):
+            # [N, H, W, L, 3] -> [N, L*3, H, W] -> crop/resize -> [N, H, W, L, 3]
+            dp = out["delta_p_gt"]
+            n_v, h_d, w_d, l_h, c_d = dp.shape
+            dp_ch = dp.permute(0, 3, 4, 1, 2).reshape(n_v, l_h * c_d, h_d, w_d)
+            dp_res = _unified_crop_resize(dp_ch, nearest=True)
+            out["delta_p_gt"] = dp_res.view(n_v, l_h, c_d, h_d, w_d).permute(0, 3, 4, 1, 2).contiguous()
+
+        # Exact intrinsics update from the SAME normalized crop box (y0_norm, x0_norm, sy, sx)
         def _crop_K(K: torch.Tensor, h_k: int, w_k: int) -> torch.Tensor:
-            ch = max(2, int(round(h_k * s)))
-            cw = max(2, int(round(w_k * s)))
-            y0 = (h_k - ch) // 2
-            x0 = (w_k - cw) // 2
-            sx = float(w_k) / float(cw)
-            sy = float(h_k) / float(ch)
+            y0_k = y0_norm * float(h_k)
+            x0_k = x0_norm * float(w_k)
             Kn = K.float().clone()
             Kn[..., 0, 0] = Kn[..., 0, 0] * sx
             Kn[..., 1, 1] = Kn[..., 1, 1] * sy
-            Kn[..., 0, 2] = (Kn[..., 0, 2] - float(x0)) * sx
-            Kn[..., 1, 2] = (Kn[..., 1, 2] - float(y0)) * sy
+            Kn[..., 0, 2] = (Kn[..., 0, 2] - x0_k) * sx
+            Kn[..., 1, 2] = (Kn[..., 1, 2] - y0_k) * sy
             return Kn
 
         K_fine_new = _crop_K(K_fine, h2, w2)
@@ -1063,6 +1484,16 @@ def apply_gauge_twin(
             out["y_stat_gt"] = torch.flip(out["y_stat_gt"], dims=[-1])
         if "flow_valid" in out and torch.is_tensor(out["flow_valid"]):
             out["flow_valid"] = torch.flip(out["flow_valid"], dims=[2])
+
+        # Chiral safety: horizontal mirroring flips left/right semantics in text & actions.
+        # Mask chiral LM supervision unless explicitly invariant, and invalidate chiral VLA targets.
+        if not chiral_text_invariant:
+            if "labels" in out and torch.is_tensor(out["labels"]):
+                out["labels"] = torch.full_like(out["labels"], -100)
+            out["has_lm_target"] = torch.tensor(False, dtype=torch.bool)
+        if any(k in out for k in ("actions_gt", "nav_action_gt", "polar_subgoal_gt")):
+            # Mark chiral VLA targets invalid so unremapped left/right actions are never supervised
+            out["vla_valid"] = torch.tensor(False, dtype=torch.bool)
 
         out["rot_gt"] = rot_new
         out["trans_gt"] = trans_new
@@ -1134,26 +1565,33 @@ def apply_gauge_twin(
             fv_ord = (
                 out["flow_valid"][order].clone()
                 if ("flow_valid" in out and torch.is_tensor(out["flow_valid"]))
-                else None
+                else torch.ones(dp_rot.shape[:4], dtype=torch.bool, device=dp_rot.device)
             )
             if mode == "reversal":
                 # Swap symmetric temporal horizons (-k <-> +k) and mask horizons without a symmetric partner
                 horiz_to_idx = {h: i for i, h in enumerate(flow_horizons)}
                 dp_rev = torch.zeros_like(dp_rot)
-                fv_rev = torch.zeros_like(fv_ord) if fv_ord is not None else None
+                fv_rev = torch.zeros_like(fv_ord)
                 for i, h in enumerate(flow_horizons):
                     if -h in horiz_to_idx:
                         j = horiz_to_idx[-h]
                         dp_rev[..., i, :] = dp_rot[..., j, :]
-                        if fv_rev is not None and fv_ord is not None:
-                            fv_rev[..., i] = fv_ord[..., j]
+                        fv_rev[..., i] = fv_ord[..., j]
                 out["delta_p_gt"] = dp_rev
-                if fv_rev is not None:
-                    out["flow_valid"] = fv_rev
+                out["flow_valid"] = fv_rev
             else:
+                # reference_change rolls views cyclically: invalidate ANY (view i, horizon h) that
+                # crosses the cyclic wrap boundary so flow targets never jump across the sequence seam!
+                order_list = [int(x) for x in order.tolist()]
+                for i in range(n_views):
+                    orig_i = order_list[i]
+                    for h_idx, h in enumerate(flow_horizons):
+                        j = i + int(h)
+                        if not (0 <= j < n_views) or (order_list[j] != orig_i + int(h)):
+                            fv_ord[i, :, :, h_idx] = False
+                            dp_rot[i, :, :, h_idx, :] = 0.0
                 out["delta_p_gt"] = dp_rot
-                if fv_ord is not None:
-                    out["flow_valid"] = fv_ord
+                out["flow_valid"] = fv_ord
 
         out["gauge_twin_mode"] = mode
         return out

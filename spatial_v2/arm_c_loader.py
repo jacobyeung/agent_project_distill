@@ -168,11 +168,92 @@ def resolve_da3_weights_path(da3_path: str | Path) -> Path:
     return p
 
 
+DEFAULT_DA3_ARCH_CONFIG: Dict[str, Any] = {
+    "anyview": {
+        "net": {
+            "name": "vitg",
+            "out_layers": [19, 27, 33, 39],
+            "alt_start": 13,
+            "qknorm_start": 13,
+            "rope_start": 13,
+            "cat_token": True,
+        },
+        "head": {
+            "dim_in": 3072,
+            "output_dim": 2,
+            "features": 256,
+            "out_channels": [256, 512, 1024, 1024],
+        },
+        "cam_dec": {
+            "dim_in": 3072,
+        },
+    },
+    "metric": {
+        "net": {
+            "name": "vitl",
+            "out_layers": [4, 11, 17, 23],
+            "alt_start": -1,
+            "qknorm_start": -1,
+            "rope_start": -1,
+            "cat_token": False,
+        },
+        "head": {
+            "dim_in": 1024,
+            "output_dim": 1,
+            "features": 256,
+            "out_channels": [256, 512, 1024, 1024],
+        },
+    },
+}
+
+
+def build_da3_anyview_from_config(arch_cfg: Optional[Dict[str, Any]] = None) -> nn.Module:
+    """Build DA3 anyview (`DinoV2` ViT-G/14 + `DualDPT` + `CameraDec`) without any Trinity YAML path."""
+    ensure_da3_importable()
+    from depth_anything_3.model.cam_dec import CameraDec
+    from depth_anything_3.model.da3 import DepthAnything3Net
+    from depth_anything_3.model.dinov2.dinov2 import DinoV2
+    from depth_anything_3.model.dualdpt import DualDPT
+
+    cfg = arch_cfg or DEFAULT_DA3_ARCH_CONFIG
+    any_cfg = cfg["anyview"] if "anyview" in cfg else cfg
+    net_cfg = dict(any_cfg["net"])
+    head_cfg = dict(any_cfg["head"])
+    cam_dec_cfg = dict(any_cfg["cam_dec"])
+
+    net = DinoV2(**net_cfg)
+    head = DualDPT(**head_cfg)
+    cam_dec = CameraDec(**cam_dec_cfg)
+    # DepthAnything3Net.__init__ invokes create_object(cam_enc) when cam_dec is set and cam_enc is None.
+    # Pass an empty Identity sentinel, then clear cam_enc=None so zero uninitialized cam_enc params exist.
+    da3_net = DepthAnything3Net(net=net, head=head, cam_enc=nn.Identity(), cam_dec=cam_dec, gs_head=None)
+    da3_net.cam_enc = None
+    return da3_net
+
+
+def build_da3_metric_from_config(arch_cfg: Optional[Dict[str, Any]] = None) -> nn.Module:
+    """Build offline DA3 metric teacher (`DinoV2` ViT-L/14 + `DPT`) strictly for parity audits."""
+    ensure_da3_importable()
+    from depth_anything_3.model.da3 import DepthAnything3Net
+    from depth_anything_3.model.dinov2.dinov2 import DinoV2
+    from depth_anything_3.model.dpt import DPT
+
+    cfg = arch_cfg or DEFAULT_DA3_ARCH_CONFIG
+    met_cfg = cfg["metric"] if "metric" in cfg else DEFAULT_DA3_ARCH_CONFIG["metric"]
+    net = DinoV2(**dict(met_cfg["net"]))
+    head = DPT(**dict(met_cfg["head"]))
+    return DepthAnything3Net(net=net, head=head, cam_enc=None, cam_dec=None, gs_head=None)
+
+
 class ArmCPretrainedTrunk(nn.Module):
     """Unmodified real Arm C trunk: 40-block DA3 ViT-G/14 + CameraDec + relative DualDPT + calibrated RoPE.
 
     Zero silent fallback: raises immediately if pretrained weights or `depth_anything_3` are missing
     or if any expected pretrained key fails strict loading.
+    Self-contained architecture reconstruction: builds directly from packaged `da3_arch_config`
+    without requiring Trinity-specific YAML paths on deployment hosts.
+    Explicit FP32 storage + compute policy: `da3.cam_dec` and `da3.head` stay strictly `torch.float32`
+    even when the model/backbone is cast to `bfloat16`.
     """
 
     def __init__(
@@ -185,10 +266,10 @@ class ArmCPretrainedTrunk(nn.Module):
         include_metric_teacher: bool = False,
         compute_file_hashes: bool = True,
         skip_pretrained_load: bool = False,
+        da3_arch_config: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__()
         ensure_da3_importable()
-        from depth_anything_3.cfg import create_object, load_config
         from depth_anything_3.model.utils.transform import pose_encoding_to_extri_intri
         from depth_anything_3.utils.geometry import affine_inverse
 
@@ -202,12 +283,12 @@ class ArmCPretrainedTrunk(nn.Module):
         self.patch_size = 14
         self.d_cat = 3072
 
-        yaml_path = Path(DEFAULT_DA3_SRC) / "depth_anything_3" / "configs" / "da3nested-giant-large.yaml"
-        if not yaml_path.is_file():
-            raise FileNotFoundError(f"Missing DA3 config YAML at {yaml_path}")
-        da3_nested = create_object(load_config(str(yaml_path)))
+        import copy as _copy
 
-        self.da3 = da3_nested.da3
+        self.arch_config: Dict[str, Any] = _copy.deepcopy(
+            da3_arch_config if da3_arch_config is not None else DEFAULT_DA3_ARCH_CONFIG
+        )
+        self.da3 = build_da3_anyview_from_config(self.arch_config)
         self.da3.cam_enc = None
         self.da3.gs_head = None
 
@@ -225,7 +306,7 @@ class ArmCPretrainedTrunk(nn.Module):
             self._compute_sky_mask = compute_sky_mask
             self._least_squares_scale_scalar = least_squares_scale_scalar
             self._sample_tensor_for_quantile = sample_tensor_for_quantile
-            self.da3_metric: Optional[nn.Module] = da3_nested.da3_metric
+            self.da3_metric: Optional[nn.Module] = build_da3_metric_from_config(self.arch_config)
             self.da3_metric.requires_grad_(False)
             self.da3_metric.eval()
         else:
@@ -251,6 +332,58 @@ class ArmCPretrainedTrunk(nn.Module):
 
         if delta_ckpt is not None:
             self.load_arm_c_delta(delta_ckpt, compute_file_hashes=compute_file_hashes)
+
+        self.enforce_fp32_geometry()
+
+    def fp32_protected_submodules(self) -> List[nn.Module]:
+        """Submodules that MUST remain in FP32 for both storage and compute (`CameraDec`, `DualDPT`)."""
+        return [self.da3.cam_dec, self.da3.head]
+
+    def enforce_fp32_geometry(self) -> None:
+        """Keep `CameraDec` and `DualDPT` weights/buffers strictly FP32."""
+        for sub in self.fp32_protected_submodules():
+            super(nn.Module, sub)
+            sub.float()
+
+    def _snapshot_fp32_geometry(self) -> List[Tuple[nn.Module, Dict[str, torch.Tensor]]]:
+        snaps: List[Tuple[nn.Module, Dict[str, torch.Tensor]]] = []
+        for sub in self.fp32_protected_submodules():
+            sd = {
+                k: v.detach().float().clone()
+                for k, v in sub.state_dict().items()
+                if torch.is_floating_point(v)
+            }
+            snaps.append((sub, sd))
+        return snaps
+
+    @staticmethod
+    def _restore_fp32_geometry(snaps: List[Tuple[nn.Module, Dict[str, torch.Tensor]]]) -> None:
+        for sub, sd in snaps:
+            sub.float()
+            cur = dict(sub.named_parameters())
+            cur.update(dict(sub.named_buffers()))
+            with torch.no_grad():
+                for k, saved in sd.items():
+                    if k in cur and torch.is_floating_point(cur[k]):
+                        cur[k].data.copy_(saved.to(device=cur[k].device, dtype=torch.float32))
+
+    def to(self, *args: Any, **kwargs: Any) -> "ArmCPretrainedTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().to(*args, **kwargs)
+        self._restore_fp32_geometry(snaps)
+        return res
+
+    def bfloat16(self) -> "ArmCPretrainedTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().bfloat16()
+        self._restore_fp32_geometry(snaps)
+        return res
+
+    def half(self) -> "ArmCPretrainedTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().half()
+        self._restore_fp32_geometry(snaps)
+        return res
 
     def _load_pretrained_strict(self, da3_path: str | Path, compute_file_hashes: bool = True) -> None:
         wt_path = resolve_da3_weights_path(da3_path)
@@ -350,6 +483,29 @@ class ArmCPretrainedTrunk(nn.Module):
         else:
             raise ValueError(f"Unsupported trunk_mode={trunk_mode!r}; expected 'last4', 'lora16', or 'frozen'.")
 
+    def expected_required_delta_trunk_keys(self) -> set[str]:
+        """Complete set of required trunk state_dict keys for this `trunk_mode`."""
+        trunk_keys = set(self.state_dict().keys())
+        vit = self.da3.backbone.pretrained
+        norm_cam = {
+            k
+            for k in trunk_keys
+            if k.startswith("da3.backbone.pretrained.norm.") or k.startswith("da3.cam_dec.")
+        }
+        if self.trunk_mode == "lora16":
+            lora_keys = {
+                k
+                for k in trunk_keys
+                if ".lora_a." in k or ".lora_b." in k
+            }
+            return lora_keys | norm_cam
+        # Both 'last4' and 'frozen' (when loading a Stage-1A last4 delta) require blocks 36..39 + norm + cam_dec
+        last4_prefixes = tuple(
+            f"da3.backbone.pretrained.blocks.{idx}." for idx in range(self.split_block_idx, len(vit.blocks))
+        )
+        last4_keys = {k for k in trunk_keys if k.startswith(last4_prefixes)}
+        return last4_keys | norm_cam
+
     def load_arm_c_delta(
         self,
         delta_ckpt: str | Path,
@@ -363,6 +519,9 @@ class ArmCPretrainedTrunk(nn.Module):
         equality) to this trunk or an explicit `aux_modules` target, or be explicitly classified as
         a Stage-1A head/bridge key (`pose_head.*`, `depth_head.*`, `vlm_bridge.*`) when not passed.
         Any unknown or shape-mismatched key raises `RuntimeError`.
+        When `strict_trunk_keys=True`, verifies that the COMPLETE mode-specific required trunk key
+        set (`blocks.36..39 + vit.norm + cam_dec` for `last4`/`frozen`; `lora_a/lora_b + vit.norm +
+        cam_dec` for `lora16`) is present and loaded.
         """
         ckpt_path = Path(delta_ckpt)
         if not ckpt_path.is_file():
@@ -444,10 +603,15 @@ class ArmCPretrainedTrunk(nn.Module):
             raise RuntimeError(f"Arm C delta shape mismatches in {ckpt_path}: {shape_mismatches}")
         if unknown_keys:
             raise RuntimeError(f"Arm C delta unrecognized keys in {ckpt_path}: {unknown_keys[:10]}")
-        if strict_trunk_keys and not updated_trunk:
-            raise RuntimeError(
-                f"Arm C delta {ckpt_path} loaded 0 trunk keys (da3.backbone / da3.cam_dec). Refusing silent no-op."
-            )
+        if strict_trunk_keys:
+            required_keys = self.expected_required_delta_trunk_keys()
+            missing_required = sorted(required_keys - set(updated_trunk.keys()))
+            if not updated_trunk or missing_required:
+                raise RuntimeError(
+                    f"Arm C delta {ckpt_path} incomplete for trunk_mode={self.trunk_mode!r}: "
+                    f"loaded={len(updated_trunk)}/{len(required_keys)} required trunk keys; "
+                    f"missing={len(missing_required)} ({missing_required[:10]})."
+                )
 
         # Apply updates strictly
         if updated_trunk:
@@ -459,6 +623,8 @@ class ArmCPretrainedTrunk(nn.Module):
                 merged_aux = dict(aux_sds[pfx])
                 merged_aux.update(updated_aux[pfx])
                 mod.load_state_dict(merged_aux, strict=True)
+
+        self.enforce_fp32_geometry()
 
         self.load_manifest.delta_path = str(ckpt_path)
         self.load_manifest.delta_format = fmt
@@ -475,7 +641,7 @@ class ArmCPretrainedTrunk(nn.Module):
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
     ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
-        """Run DA3 40-block ViT-G/14 keeping blocks[36..39] & norm 100% live differentiable."""
+        """Run DA3 40-block ViT-G/14 keeping live blocks & norm differentiable and enforcing streaming causality."""
         from depth_anything_3.model.reference_view_selector import (
             reorder_by_reference,
             restore_original_order,
@@ -490,13 +656,19 @@ class ArmCPretrainedTrunk(nn.Module):
         # In causal streaming mode, never reorder views based on future frames!
         effective_ref = "first" if streaming_causal else ref_view_strategy
 
-        if self.trunk_mode == "lora16":
+        # Non-streaming lora16 can use native backbone forward directly;
+        # streaming_causal lora16 MUST run the explicit causal loop so global attention is masked!
+        if self.trunk_mode == "lora16" and not streaming_causal:
             feats, _ = self.da3.backbone(
                 rgb, cam_token=None, export_feat_layers=[], ref_view_strategy=effective_ref
             )
             return list(feats)
 
-        # Shared frozen stem blocks 0..35, then live differentiable tail blocks 36..39
+        # Split frozen stem vs live differentiable tail:
+        #   - lora16: blocks 0..12 frozen, blocks 13..39 live differentiable (with causal global attn!)
+        #   - last4 / frozen: blocks 0..35 frozen, blocks 36..39 live differentiable
+        live_start = 13 if self.trunk_mode == "lora16" else self.split_block_idx
+
         with torch.no_grad():
             x = vit.prepare_tokens_with_masks(rgb)
             pos, pos_nodiff = vit._prepare_rope(bsz, n_views, h, w, x.device)
@@ -504,7 +676,7 @@ class ArmCPretrainedTrunk(nn.Module):
             local_x: Optional[torch.Tensor] = None
             b_idx: Optional[torch.Tensor] = None
 
-            for i in range(self.split_block_idx):
+            for i in range(live_start):
                 blk = vit.blocks[i]
                 g_pos, l_pos = (None, None) if (i < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
 
@@ -545,21 +717,41 @@ class ArmCPretrainedTrunk(nn.Module):
                     out_early.append((patch_i, cam_i))
 
             x_stem = x.detach()
-            local_x_stem = local_x.detach()
+            local_x_stem = local_x.detach() if local_x is not None else x.detach()
 
-        # Live differentiable tail (blocks 36..39 + norm)
+        # Live differentiable tail (blocks live_start..39 + norm)
         x_s = x_stem
         local_s = local_x_stem
-        for idx in range(self.split_block_idx, len(vit.blocks)):
+        for idx in range(live_start, len(vit.blocks)):
             blk = vit.blocks[idx]
-            if idx % 2 == 1:
+            g_pos, l_pos = (None, None) if (idx < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
+
+            if vit.alt_start != -1 and idx == vit.alt_start:
+                ref_token = vit.camera_token[:, :1].expand(bsz, -1, -1)
+                src_token = vit.camera_token[:, 1:].expand(bsz, n_views - 1, -1)
+                cam_token = torch.cat([ref_token, src_token], dim=1)
+                x_s = x_s.clone()
+                x_s[:, :, 0] = cam_token
+
+            if vit.alt_start != -1 and idx >= vit.alt_start and idx % 2 == 1:
                 if streaming_causal and n_views > 1:
-                    x_s = self._causal_global_step(vit, x_s, blk, pos=pos_nodiff)
+                    x_s = self._causal_global_step(vit, x_s, blk, pos=g_pos)
                 else:
-                    x_s = vit.process_attention(x_s, blk, "global", pos=pos_nodiff)
+                    x_s = vit.process_attention(x_s, blk, "global", pos=g_pos)
             else:
-                x_s = vit.process_attention(x_s, blk, "local", pos=pos)
+                x_s = vit.process_attention(x_s, blk, "local", pos=l_pos)
                 local_s = x_s
+
+            if idx in (19, 27, 33):
+                out_x = torch.cat([local_s, x_s], dim=-1)
+                if b_idx is not None:
+                    out_x = restore_original_order(out_x, b_idx)
+                cam_i = out_x[:, :, 0]
+                patch_i = torch.cat(
+                    [out_x[..., : vit.embed_dim], vit.norm(out_x[..., vit.embed_dim :])],
+                    dim=-1,
+                )[..., patch_start:, :]
+                out_early.append((patch_i, cam_i))
 
         out_39 = torch.cat([local_s, x_s], dim=-1)
         if b_idx is not None:
@@ -636,7 +828,7 @@ class ArmCPretrainedTrunk(nn.Module):
         ).reshape(bsz, n_views, h2, w2)
         return depth_grid, scale_factor
 
-    def forward(
+    def _forward_unmasked(
         self,
         rgb_da3: torch.Tensor,
         ref_view_strategy: str = "saddle_balanced",
@@ -645,18 +837,27 @@ class ArmCPretrainedTrunk(nn.Module):
         bsz, n_views, _, h, w = rgb_da3.shape
         h2, w2 = h // self.patch_size, w // self.patch_size
         ph, pw = h // h2, w // w2
+        device_type = rgb_da3.device.type
+
+        # Match backbone input dtype (supports both BF16 and FP32 backbone weights cleanly)
+        backbone_dtype = self.da3.backbone.pretrained.patch_embed.proj.weight.dtype
+        rgb_bb = rgb_da3.to(dtype=backbone_dtype)
 
         # 1. Live multi-view ViT-G/14 alternating-attention trunk
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=rgb_da3.is_cuda):
+        with torch.amp.autocast(
+            device_type=device_type,
+            dtype=torch.bfloat16,
+            enabled=(device_type == "cuda" and backbone_dtype == torch.bfloat16),
+        ):
             feats = self._run_backbone_live(
-                rgb_da3,
+                rgb_bb,
                 ref_view_strategy=ref_view_strategy,
                 streaming_causal=streaming_causal,
             )
         patch_tokens_39, cam_tokens_39 = feats[-1]
 
-        # 2. Live fp32 CameraDec & relative DualDPT (NO .detach()!)
-        with torch.amp.autocast("cuda", enabled=False):
+        # 2. Live fp32 CameraDec & relative DualDPT (explicit FP32 storage + compute, NO .detach()!)
+        with torch.amp.autocast(device_type=device_type, enabled=False):
             pose_enc = self.da3.cam_dec(cam_tokens_39.float())  # [B, N, 9]
             c2w_da3, ixts_da3 = self._pose_encoding_to_extri_intri(pose_enc, (h, w))
             w2c_da3 = self._affine_inverse(c2w_da3)  # [B, N, 3, 4]
@@ -709,13 +910,100 @@ class ArmCPretrainedTrunk(nn.Module):
             da3_metric_scale=metric_scale,
         )
 
+    def forward(
+        self,
+        rgb_da3: torch.Tensor,
+        ref_view_strategy: str = "saddle_balanced",
+        streaming_causal: bool = False,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> ArmCTrunkOutput:
+        if view_mask is None or bool(view_mask.bool().all()):
+            return self._forward_unmasked(
+                rgb_da3,
+                ref_view_strategy=ref_view_strategy,
+                streaming_causal=streaming_causal,
+            )
+
+        # Strictly exclude invalid views BEFORE global cross-view attention, CameraDec, and DualDPT
+        # so mutating invalid-view pixels produces exact 0.0 change on every valid-view output.
+        bsz, n_views, _, h, w = rgb_da3.shape
+        h2, w2 = h // self.patch_size, w // self.patch_size
+        n_p = h2 * w2
+        device = rgb_da3.device
+        vm = view_mask.bool()
+
+        patch_tokens = torch.zeros((bsz, n_views, n_p, self.d_cat), device=device, dtype=torch.float32)
+        cam_tokens = torch.zeros((bsz, n_views, self.d_cat), device=device, dtype=torch.float32)
+        r_base = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
+        t_base = torch.zeros((bsz, n_views, 3), device=device, dtype=torch.float32)
+        log_fx_w = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
+        log_fy_h = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
+        cx_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
+        cy_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
+        z_rel = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
+        z_rel_conf = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
+        ixts_raw = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
+        metric_depth = (
+            torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
+            if (self.include_metric_teacher and self.da3_metric is not None)
+            else None
+        )
+        metric_scale = (
+            torch.ones((bsz,), device=device, dtype=torch.float32)
+            if (self.include_metric_teacher and self.da3_metric is not None)
+            else None
+        )
+
+        for b in range(bsz):
+            v_idx = vm[b].nonzero(as_tuple=False).squeeze(-1)
+            if v_idx.numel() == 0:
+                continue
+            sub = self._forward_unmasked(
+                rgb_da3[b : b + 1, v_idx],
+                ref_view_strategy=ref_view_strategy,
+                streaming_causal=streaming_causal,
+            )
+            patch_tokens[b, v_idx] = sub.patch_tokens[0]
+            cam_tokens[b, v_idx] = sub.cam_tokens[0]
+            r_base[b, v_idx] = sub.r_base[0]
+            t_base[b, v_idx] = sub.t_base[0]
+            log_fx_w[b, v_idx] = sub.log_fx_w_base[0]
+            log_fy_h[b, v_idx] = sub.log_fy_h_base[0]
+            cx_norm[b, v_idx] = sub.cx_norm_base[0]
+            cy_norm[b, v_idx] = sub.cy_norm_base[0]
+            z_rel[b, v_idx] = sub.z_rel[0]
+            z_rel_conf[b, v_idx] = sub.z_rel_conf[0]
+            ixts_raw[b, v_idx] = sub.ixts_raw[0]
+            if metric_depth is not None and sub.da3_metric_depth is not None:
+                metric_depth[b, v_idx] = sub.da3_metric_depth[0]
+            if metric_scale is not None and sub.da3_metric_scale is not None:
+                metric_scale[b] = sub.da3_metric_scale[0]
+
+        return ArmCTrunkOutput(
+            patch_tokens=patch_tokens,
+            cam_tokens=cam_tokens,
+            r_base=r_base,
+            t_base=t_base,
+            log_fx_w_base=log_fx_w,
+            log_fy_h_base=log_fy_h,
+            cx_norm_base=cx_norm,
+            cy_norm_base=cy_norm,
+            z_rel=z_rel,
+            z_rel_conf=z_rel_conf,
+            ixts_raw=ixts_raw,
+            grid_hw=(h2, w2),
+            da3_metric_depth=metric_depth,
+            da3_metric_scale=metric_scale,
+        )
+
 
 class TinyArmCTrunk(nn.Module):
     """Explicit unit-test-only tiny Arm C trunk (ONLY constructed when `tiny=True`).
 
     Mirrors the exact `ArmCTrunkOutput` contract (live `patch_tokens`, `cam_tokens`, `CameraDec`
-    relative poses, `DualDPT` relative depth + conf, and strict causal streaming attention) for fast
-    CPU G0 admission tests. Never substituted silently for real Arm C!
+    relative poses, `DualDPT` relative depth + conf, FP32 geometry head protection, `view_mask`
+    gating before global attention, `lora16`/`last4`/`frozen` modes, and strict causal streaming
+    attention) for fast CPU G0 admission tests. Never substituted silently for real Arm C!
     """
 
     def __init__(
@@ -723,11 +1011,14 @@ class TinyArmCTrunk(nn.Module):
         hidden_size: int = 64,
         num_heads: int = 4,
         patch_size: int = 14,
+        trunk_mode: Literal["last4", "lora16", "frozen"] = "last4",
+        lora_rank: int = 8,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.d_cat = self.hidden_size * 2
         self.patch_size = int(patch_size)
+        self.trunk_mode = str(trunk_mode)
 
         self.patch_embed = nn.Conv2d(3, self.hidden_size, kernel_size=patch_size, stride=patch_size)
         self.cam_token = nn.Parameter(torch.randn(1, 1, 1, self.hidden_size) * 0.02)
@@ -745,7 +1036,11 @@ class TinyArmCTrunk(nn.Module):
         )
         self.norm = RMSNorm(self.hidden_size)
 
-        # Lightweight CameraDec & relative DualDPT stand-ins
+        if self.trunk_mode == "lora16":
+            self.tail_mlp[1] = ArmCLoRALinear(self.tail_mlp[1], rank=lora_rank, alpha=float(lora_rank))
+            self.tail_mlp[3] = ArmCLoRALinear(self.tail_mlp[3], rank=lora_rank, alpha=float(lora_rank))
+
+        # Lightweight CameraDec & relative DualDPT stand-ins (strictly FP32 storage + compute)
         self.cam_dec = nn.Sequential(
             nn.Linear(self.d_cat, self.hidden_size),
             nn.SiLU(),
@@ -758,12 +1053,60 @@ class TinyArmCTrunk(nn.Module):
         )
         self.load_manifest = ArmCLoadManifest(
             is_real_arm_c=False,
-            trunk_mode="tiny_unit_test",
+            trunk_mode=f"tiny_{self.trunk_mode}",
             rope_max_coord=0,
             include_metric_teacher=False,
         )
+        self.enforce_fp32_geometry()
 
-    def forward(
+    def fp32_protected_submodules(self) -> List[nn.Module]:
+        return [self.cam_dec, self.rel_dpt]
+
+    def enforce_fp32_geometry(self) -> None:
+        for sub in self.fp32_protected_submodules():
+            sub.float()
+
+    def _snapshot_fp32_geometry(self) -> List[Tuple[nn.Module, Dict[str, torch.Tensor]]]:
+        snaps: List[Tuple[nn.Module, Dict[str, torch.Tensor]]] = []
+        for sub in self.fp32_protected_submodules():
+            sd = {
+                k: v.detach().float().clone()
+                for k, v in sub.state_dict().items()
+                if torch.is_floating_point(v)
+            }
+            snaps.append((sub, sd))
+        return snaps
+
+    @staticmethod
+    def _restore_fp32_geometry(snaps: List[Tuple[nn.Module, Dict[str, torch.Tensor]]]) -> None:
+        for sub, sd in snaps:
+            sub.float()
+            cur = dict(sub.named_parameters())
+            cur.update(dict(sub.named_buffers()))
+            with torch.no_grad():
+                for k, saved in sd.items():
+                    if k in cur and torch.is_floating_point(cur[k]):
+                        cur[k].data.copy_(saved.to(device=cur[k].device, dtype=torch.float32))
+
+    def to(self, *args: Any, **kwargs: Any) -> "TinyArmCTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().to(*args, **kwargs)
+        self._restore_fp32_geometry(snaps)
+        return res
+
+    def bfloat16(self) -> "TinyArmCTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().bfloat16()
+        self._restore_fp32_geometry(snaps)
+        return res
+
+    def half(self) -> "TinyArmCTrunk":
+        snaps = self._snapshot_fp32_geometry()
+        res = super().half()
+        self._restore_fp32_geometry(snaps)
+        return res
+
+    def _forward_unmasked(
         self,
         rgb_da3: torch.Tensor,
         ref_view_strategy: str = "saddle_balanced",
@@ -774,10 +1117,14 @@ class TinyArmCTrunk(nn.Module):
         bsz, n_views, _, h, w = rgb_da3.shape
         h2, w2 = h // self.patch_size, w // self.patch_size
         n_p = h2 * w2
+        device_type = rgb_da3.device.type
 
-        p = self.patch_embed(rgb_da3.reshape(bsz * n_views, 3, h, w))
+        trunk_dtype = self.patch_embed.weight.dtype
+        rgb_in = rgb_da3.to(dtype=trunk_dtype)
+
+        p = self.patch_embed(rgb_in.reshape(bsz * n_views, 3, h, w))
         patches = p.flatten(2).transpose(1, 2).reshape(bsz, n_views, n_p, self.hidden_size)
-        toks = torch.cat([self.cam_token.expand(bsz, n_views, 1, self.hidden_size), patches], dim=2)
+        toks = torch.cat([self.cam_token.to(dtype=trunk_dtype).expand(bsz, n_views, 1, self.hidden_size), patches], dim=2)
 
         # Local intra-view attention
         toks_flat = toks.reshape(bsz * n_views, n_p + 1, self.hidden_size)
@@ -800,20 +1147,20 @@ class TinyArmCTrunk(nn.Module):
         cam_tokens = cat[:, :, 0, :]
         patch_tokens = cat[:, :, 1:, :]
 
-        # CameraDec outputs in fp32
-        cam_raw = self.cam_dec(cam_tokens.float())
-        r_base = so3_exp(0.2 * torch.tanh(cam_raw[..., :3]))
-        t_base = 0.5 * torch.tanh(cam_raw[..., 3:6])
-        log_fx_w = (0.5 * torch.tanh(cam_raw[..., 6])).clamp(-1.5, 1.5)
-        log_fy_h = (0.5 * torch.tanh(cam_raw[..., 7])).clamp(-1.5, 1.5)
-        cx_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 8])
-        cy_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 9])
+        # CameraDec & relative DualDPT strictly in FP32 storage + compute
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            cam_raw = self.cam_dec(cam_tokens.float())
+            r_base = so3_exp(0.2 * torch.tanh(cam_raw[..., :3]))
+            t_base = 0.5 * torch.tanh(cam_raw[..., 3:6])
+            log_fx_w = (0.5 * torch.tanh(cam_raw[..., 6])).clamp(-1.5, 1.5)
+            log_fy_h = (0.5 * torch.tanh(cam_raw[..., 7])).clamp(-1.5, 1.5)
+            cx_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 8])
+            cy_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 9])
 
-        # Relative DualDPT outputs in fp32
-        p_2d = patch_tokens.float().transpose(2, 3).reshape(bsz * n_views, self.d_cat, h2, w2)
-        dpt_raw = self.rel_dpt(p_2d)
-        z_rel = torch.exp(dpt_raw[:, 0].clamp(-2.0, 3.0)).reshape(bsz, n_views, h2, w2)
-        z_rel_conf = (F.softplus(dpt_raw[:, 1]) + 0.1).reshape(bsz, n_views, h2, w2)
+            p_2d = patch_tokens.float().transpose(2, 3).reshape(bsz * n_views, self.d_cat, h2, w2)
+            dpt_raw = self.rel_dpt(p_2d)
+            z_rel = torch.exp(dpt_raw[:, 0].clamp(-2.0, 3.0)).reshape(bsz, n_views, h2, w2)
+            z_rel_conf = (F.softplus(dpt_raw[:, 1]) + 0.1).reshape(bsz, n_views, h2, w2)
 
         fx = torch.exp(log_fx_w) * float(w)
         fy = torch.exp(log_fy_h) * float(h)
@@ -833,6 +1180,75 @@ class TinyArmCTrunk(nn.Module):
         return ArmCTrunkOutput(
             patch_tokens=patch_tokens.float(),
             cam_tokens=cam_tokens.float(),
+            r_base=r_base,
+            t_base=t_base,
+            log_fx_w_base=log_fx_w,
+            log_fy_h_base=log_fy_h,
+            cx_norm_base=cx_norm,
+            cy_norm_base=cy_norm,
+            z_rel=z_rel,
+            z_rel_conf=z_rel_conf,
+            ixts_raw=ixts_raw,
+            grid_hw=(h2, w2),
+        )
+
+    def forward(
+        self,
+        rgb_da3: torch.Tensor,
+        ref_view_strategy: str = "saddle_balanced",
+        streaming_causal: bool = False,
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> ArmCTrunkOutput:
+        if view_mask is None or bool(view_mask.bool().all()):
+            return self._forward_unmasked(
+                rgb_da3,
+                ref_view_strategy=ref_view_strategy,
+                streaming_causal=streaming_causal,
+            )
+
+        # Exclude invalid views strictly BEFORE global attention so invalid pixels cannot affect valid views.
+        bsz, n_views, _, h, w = rgb_da3.shape
+        h2, w2 = h // self.patch_size, w // self.patch_size
+        n_p = h2 * w2
+        device = rgb_da3.device
+        vm = view_mask.bool()
+
+        patch_tokens = torch.zeros((bsz, n_views, n_p, self.d_cat), device=device, dtype=torch.float32)
+        cam_tokens = torch.zeros((bsz, n_views, self.d_cat), device=device, dtype=torch.float32)
+        r_base = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
+        t_base = torch.zeros((bsz, n_views, 3), device=device, dtype=torch.float32)
+        log_fx_w = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
+        log_fy_h = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
+        cx_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
+        cy_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
+        z_rel = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
+        z_rel_conf = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
+        ixts_raw = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
+
+        for b in range(bsz):
+            v_idx = vm[b].nonzero(as_tuple=False).squeeze(-1)
+            if v_idx.numel() == 0:
+                continue
+            sub = self._forward_unmasked(
+                rgb_da3[b : b + 1, v_idx],
+                ref_view_strategy=ref_view_strategy,
+                streaming_causal=streaming_causal,
+            )
+            patch_tokens[b, v_idx] = sub.patch_tokens[0]
+            cam_tokens[b, v_idx] = sub.cam_tokens[0]
+            r_base[b, v_idx] = sub.r_base[0]
+            t_base[b, v_idx] = sub.t_base[0]
+            log_fx_w[b, v_idx] = sub.log_fx_w_base[0]
+            log_fy_h[b, v_idx] = sub.log_fy_h_base[0]
+            cx_norm[b, v_idx] = sub.cx_norm_base[0]
+            cy_norm[b, v_idx] = sub.cy_norm_base[0]
+            z_rel[b, v_idx] = sub.z_rel[0]
+            z_rel_conf[b, v_idx] = sub.z_rel_conf[0]
+            ixts_raw[b, v_idx] = sub.ixts_raw[0]
+
+        return ArmCTrunkOutput(
+            patch_tokens=patch_tokens,
+            cam_tokens=cam_tokens,
             r_base=r_base,
             t_base=t_base,
             log_fx_w_base=log_fx_w,

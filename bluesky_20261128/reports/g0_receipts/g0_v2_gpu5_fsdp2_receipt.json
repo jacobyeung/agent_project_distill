@@ -1,0 +1,157 @@
+{
+  "status": "PASS",
+  "host": "trinity-2-28",
+  "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+  "cuda_visible_devices": "5",
+  "torch_version": "2.10.0+cu128",
+  "offline_env": {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1"
+  },
+  "weights_sources": {
+    "qwen35_ckpt": "/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights",
+    "da3_dir": "/scratch/jjyeung/geo_bakeoff_kit/assets/da3",
+    "arm_c_delta_ckpt": "/scratch/jjyeung/orch_home_distill/spatial_v2/runs/kt6_s1a_arm_c_v1/ckpt_step_001000.pt",
+    "arm_c_delta_loaded_keys_count": 84,
+    "da3_metric_exported": false,
+    "requires_teacher_files": false
+  },
+  "tokenizer": {
+    "source": "/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights",
+    "allow_surrogate_tokenizer": false,
+    "prompt_tokens": 27,
+    "assistant_tokens": 20,
+    "p07_privileged_sentinel_stripped": true
+  },
+  "fsdp2_sharding": {
+    "bf16_groups": 245,
+    "fp32_groups": 53
+  },
+  "fp32_protection": {
+    "deltanet_expected_and_verified": 72,
+    "hooked_linear_attn_params_in_forward": 72,
+    "all_72_fp32_inside_fsdp2_bf16_forward": true,
+    "sentinel_target": 1.0001,
+    "sentinel_inside_fsdp2_bf16_forward": {
+      "model.language_model.layers.0.linear_attn.A_log": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.dt_bias": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.norm.weight": 1.000100016593933
+    },
+    "sentinel_inside_cold_reloaded_bf16_forward": {
+      "model.language_model.layers.0.linear_attn.A_log": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.dt_bias": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.norm.weight": 1.000100016593933
+    },
+    "rotary_inv_freq_dtypes_reloaded": {
+      "text_rotary_emb": "torch.float32",
+      "vision_rotary_pos_emb": "torch.float32"
+    },
+    "geometry_submodules_inside_fsdp2_forward": {
+      "trunk.da3.cam_dec": {
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "first_val": -0.00032351588015444577
+      },
+      "trunk.da3.head": {
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "first_val": 0.4418286085128784
+      },
+      "depth_head": {
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "first_val": 0.0
+      },
+      "pose_head": {
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "first_val": 1.0
+      },
+      "geo_slots": {
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "first_val": -0.004460450727492571
+      }
+    },
+    "geometry_output_dtypes_inside_fsdp2_forward": {
+      "trunk.da3.cam_dec": "torch.float32",
+      "trunk.da3.head": "{}",
+      "pose_head": "torch.float32",
+      "geo_slots": "torch.float32"
+    }
+  },
+  "p05_zero_gold_answer_leakage": {
+    "slot_tokens_max_abs_diff": 0.0,
+    "slot_tokens_per_view_max_abs_diff": 0.0,
+    "masklet_logits_max_abs_diff": 0.0,
+    "box_cxcywh_max_abs_diff": 0.0,
+    "prefix_logits_max_abs_diff": 0.0
+  },
+  "training_step": {
+    "loss": 11.175519,
+    "loss_components": {
+      "l_lm": 4.530903,
+      "geo_front_total": 4.515776,
+      "geo_front_depth": 2.870993,
+      "geo_front_pose": 1.790614,
+      "geo_front_pmap": 0.321497,
+      "geo_front_ray": 0.076664,
+      "geo_front_flow": -0.00568,
+      "geo_front_rigidity": 0.793193,
+      "geo_16_total": 6.000636,
+      "geo_16_depth": 3.161638,
+      "geo_16_pose": 2.794183,
+      "geo_16_pmap": 0.280782,
+      "geo_16_ray": 0.096027,
+      "geo_16_flow": 0.044831,
+      "geo_16_rigidity": 0.616988,
+      "geo_24_total": 5.83755,
+      "geo_24_depth": 1.705991,
+      "geo_24_pose": 3.098941,
+      "geo_24_pmap": 0.253339,
+      "geo_24_ray": 0.06067,
+      "geo_24_flow": 0.143581,
+      "geo_24_rigidity": 0.816036,
+      "l_geo": 5.451321,
+      "l_sf2": 0.0,
+      "l_vla_aux": 2.38659,
+      "total_loss": 11.175519,
+      "fusion_gate": 0.245117
+    },
+    "grad_norms": {
+      "arm_c_trunk": 26.905341,
+      "depth_head": 11.068507,
+      "pose_head": 4.696133,
+      "geo_slots": 25.14969,
+      "slot_cross_attns": 21.273253,
+      "qwen_oft_log_std": 22.161208,
+      "qwen_layer31": 22.689236,
+      "deltanet_layer1_fp32": 0.204585
+    },
+    "nan_or_inf_count": 0,
+    "step_sec": 2.386,
+    "peak_vram_gib": 27.227
+  },
+  "export_and_cold_reload": {
+    "bundle_dir": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/g0_receipts/g0_v2_gpu5_bundle",
+    "export_sec": 37.5,
+    "reload_sec": 224.11,
+    "weights_sha256": "4cb4aca2afe87f06297bacca2aca130f578b2929499864bc3173ac68cc80dff9",
+    "total_tensors": 2028,
+    "tokenizer_saved": true,
+    "trinity_path_free": true,
+    "parity": {
+      "logits_max_abs_diff": 0.0,
+      "z_final_max_abs_diff": 0.0,
+      "actions_mean_max_abs_diff": 0.0
+    },
+    "resumed_backward_loss": 5.015337,
+    "resumed_depth_head_grad_norm": 5.857998
+  },
+  "total_elapsed_sec": 280.95
+}

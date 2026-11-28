@@ -222,7 +222,65 @@ class NativeMetricDepthHead(nn.Module):
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         return [self.log_gamma_bias, *self.scene_scale_head.parameters()]
 
+    def _snapshot_fp32(self) -> dict[str, torch.Tensor]:
+        return {
+            k: v.detach().float().clone()
+            for k, v in self.state_dict().items()
+            if torch.is_floating_point(v)
+        }
+
+    def _restore_fp32(self, snap: dict[str, torch.Tensor]) -> None:
+        super().float()
+        cur = dict(self.named_parameters())
+        cur.update(dict(self.named_buffers()))
+        with torch.no_grad():
+            for k, saved in snap.items():
+                if k in cur and torch.is_floating_point(cur[k]):
+                    cur[k].data.copy_(saved.to(device=cur[k].device, dtype=torch.float32))
+
+    def to(self, *args, **kwargs) -> "NativeMetricDepthHead":
+        snap = self._snapshot_fp32()
+        res = super().to(*args, **kwargs)
+        self._restore_fp32(snap)
+        return res
+
+    def bfloat16(self) -> "NativeMetricDepthHead":
+        snap = self._snapshot_fp32()
+        res = super().bfloat16()
+        self._restore_fp32(snap)
+        return res
+
+    def half(self) -> "NativeMetricDepthHead":
+        snap = self._snapshot_fp32()
+        res = super().half()
+        self._restore_fp32(snap)
+        return res
+
     def forward(
+        self,
+        patch_tokens: torch.Tensor,
+        z_rel: torch.Tensor,
+        z_rel_conf: torch.Tensor,
+        log_fx_w_pred: torch.Tensor,
+        log_fy_h_pred: torch.Tensor,
+        grid_hw: Tuple[int, int],
+        view_mask: Optional[torch.Tensor] = None,
+        streaming_causal: bool = False,
+    ) -> Tuple[GeoDepthOutput, torch.Tensor]:
+        device_type = patch_tokens.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            return self._forward_fp32(
+                patch_tokens=patch_tokens,
+                z_rel=z_rel,
+                z_rel_conf=z_rel_conf,
+                log_fx_w_pred=log_fx_w_pred,
+                log_fy_h_pred=log_fy_h_pred,
+                grid_hw=grid_hw,
+                view_mask=view_mask,
+                streaming_causal=streaming_causal,
+            )
+
+    def _forward_fp32(
         self,
         patch_tokens: torch.Tensor,
         z_rel: torch.Tensor,
@@ -290,12 +348,16 @@ class NativeMetricDepthHead(nn.Module):
         if streaming_causal and n_views > 1:
             cum_vm = torch.cumsum(vm, dim=1).clamp_min(1.0)
             delta_mu = (delta_mu_raw - torch.cumsum(delta_mu_raw * vm, dim=1) / cum_vm) * vm
-            mu_view = mu_view_rel + delta_mu
+            mu_view_raw = mu_view_rel + delta_mu
             per_view_scale = self.scene_scale_head(pooled_view).squeeze(-1) + self.log_gamma_bias.float()
             log_gamma_per_view = torch.cumsum(per_view_scale * vm, dim=1) / cum_vm  # [B, N]
-            log_gamma_scene = log_gamma_per_view[:, -1]
+            # Anchor log_gamma_scene at first valid view (strictly causal!) and fold causal prefix shift into mu_view
+            # so d_shape + mu_view + log_gamma_scene == log_depth identically for every view t <= N-1.
+            ref_idx = vm.argmax(dim=1)  # [B] first valid view (0 when view 0 is valid)
+            log_gamma_scene = log_gamma_per_view[torch.arange(bsz, device=vm.device), ref_idx]
+            mu_view = mu_view_raw + (log_gamma_per_view - log_gamma_scene[:, None])
             log_depth = (
-                d_shape + mu_view[:, :, None, None] + log_gamma_per_view[:, :, None, None]
+                d_shape + mu_view[:, :, None, None] + log_gamma_scene[:, None, None, None]
             ).clamp(self.min_log_depth, self.max_log_depth)
         else:
             if n_views > 1:
@@ -399,6 +461,58 @@ class NativePoseScaleGravityHead(nn.Module):
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         return []
 
+    def _snapshot_fp32(self) -> dict[str, torch.Tensor]:
+        return {
+            k: v.detach().float().clone()
+            for k, v in self.state_dict().items()
+            if torch.is_floating_point(v)
+        }
+
+    def _restore_fp32(self, snap: dict[str, torch.Tensor]) -> None:
+        super().float()
+        cur = dict(self.named_parameters())
+        cur.update(dict(self.named_buffers()))
+        with torch.no_grad():
+            for k, saved in snap.items():
+                if k in cur and torch.is_floating_point(cur[k]):
+                    cur[k].data.copy_(saved.to(device=cur[k].device, dtype=torch.float32))
+
+    def to(self, *args, **kwargs) -> "NativePoseScaleGravityHead":
+        snap = self._snapshot_fp32()
+        res = super().to(*args, **kwargs)
+        self._restore_fp32(snap)
+        return res
+
+    def bfloat16(self) -> "NativePoseScaleGravityHead":
+        snap = self._snapshot_fp32()
+        res = super().bfloat16()
+        self._restore_fp32(snap)
+        return res
+
+    def half(self) -> "NativePoseScaleGravityHead":
+        snap = self._snapshot_fp32()
+        res = super().half()
+        self._restore_fp32(snap)
+        return res
+
+    @staticmethod
+    def _build_canon_from_ref_rotation(g_ref: torch.Tensor) -> torch.Tensor:
+        """Build R_canon_from_ref [B, 3, 3] mapping camera-ref vectors to canonical +Z-up frame."""
+        gf = g_ref.float()
+        g_norm = torch.sqrt((gf * gf).sum(dim=-1, keepdim=True) + 1e-16)
+        fallback = torch.tensor([0.0, -1.0, 0.0], device=gf.device, dtype=torch.float32).expand_as(gf)
+        fwd = torch.tensor([0.0, 0.0, 1.0], device=gf.device, dtype=torch.float32).expand_as(gf)
+        alt = torch.tensor([1.0, 0.0, 0.0], device=gf.device, dtype=torch.float32).expand_as(gf)
+        g_safe = torch.where(g_norm < 1e-5, fallback + (gf - gf.detach()), gf)
+        e_z = g_safe / torch.sqrt((g_safe * g_safe).sum(dim=-1, keepdim=True) + 1e-14)
+        fwd_proj = fwd - (fwd * e_z).sum(dim=-1, keepdim=True) * e_z
+        alt_proj = alt - (alt * e_z).sum(dim=-1, keepdim=True) * e_z
+        fwd_proj_norm = torch.sqrt((fwd_proj * fwd_proj).sum(dim=-1, keepdim=True) + 1e-16)
+        ey_raw = torch.where(fwd_proj_norm < 1e-4, alt_proj, fwd_proj)
+        e_y = ey_raw / torch.sqrt((ey_raw * ey_raw).sum(dim=-1, keepdim=True) + 1e-14)
+        e_x = torch.cross(e_y, e_z, dim=-1)
+        return torch.stack([e_x, e_y, e_z], dim=-2)
+
     @staticmethod
     def _fit_positive_s_cam(
         z_rel: torch.Tensor,
@@ -427,6 +541,67 @@ class NativePoseScaleGravityHead(nn.Module):
         den = den_v.sum(dim=1) + eps  # [B]
         return (num / den).clamp(min=1e-3, max=1e3)  # [B]
 
+    def _anchor_from_observable_stats(
+        self,
+        raw_pred_baseline: torch.Tensor,
+        has_two_valid: torch.Tensor,
+        floor_support: torch.Tensor,
+        pred_cam_height_raw: torch.Tensor,
+        fk_b: Optional[torch.Tensor],
+        ch_b: Optional[torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute gated ScaleAnchor from observable evidence.
+
+        Smoothly tends to exact identity (`s_anchor -> 1.0`, `scale_uncertainty -> 1.0`) as
+        observable baseline or floor support vanishes, never dividing by zero or clamping a
+        zero baseline to a huge non-identity ratio.
+        """
+        zeros = torch.zeros_like(raw_pred_baseline)
+
+        fk_support = zeros
+        fk_ratio_log = zeros
+        if fk_b is not None:
+            # Smooth baseline observability ramp: 0 for <= 1mm (stationary/degenerate), 1 for >= 5cm
+            fk_obs = ((raw_pred_baseline - 1e-3) / 0.049).clamp(0.0, 1.0)
+            valid_fk = (fk_b > 0.02) & torch.isfinite(fk_b) & has_two_valid & (raw_pred_baseline > 1e-3)
+            fk_support = valid_fk.float() * fk_obs
+            fk_ratio_log = torch.where(
+                valid_fk,
+                torch.log((fk_b.clamp(min=1e-3) / raw_pred_baseline.clamp(min=1e-3)).clamp(min=0.1, max=10.0)),
+                zeros,
+            )
+
+        ch_support = zeros
+        ch_ratio_log = zeros
+        if ch_b is not None:
+            valid_ch = (
+                (ch_b > 0.05)
+                & torch.isfinite(ch_b)
+                & (pred_cam_height_raw > 0.05)
+                & (floor_support > 1e-6)
+            )
+            ch_support = valid_ch.float() * floor_support
+            ch_ratio_log = torch.where(
+                valid_ch,
+                torch.log((ch_b.clamp(min=0.05) / pred_cam_height_raw.clamp(min=0.05)).clamp(min=0.1, max=10.0)),
+                zeros,
+            )
+
+        log_s_num = fk_support * fk_ratio_log + ch_support * ch_ratio_log
+        w_den = fk_support + ch_support
+        total_support = w_den.clamp(0.0, 1.0)
+        raw_log_s = torch.where(w_den > 1e-6, log_s_num / w_den.clamp_min(1e-6), zeros)
+        residual_abs = raw_log_s.abs()
+
+        conf_in = torch.stack([fk_support, floor_support, residual_abs, w_den], dim=-1)
+        # Multiply sigmoid confidence by continuous `total_support` so vanishing support drives w_conf -> 0
+        w_conf = torch.sigmoid(self.anchor_conf_mlp(conf_in).squeeze(-1)) * total_support
+
+        log_s_anchor = (w_conf * raw_log_s).clamp(min=-1.5, max=1.5)
+        s_anchor = torch.exp(log_s_anchor)
+        scale_uncertainty = (1.0 - w_conf).clamp(min=0.0, max=1.0)
+        return s_anchor, scale_uncertainty
+
     def _compute_scale_anchor(
         self,
         zK: torch.Tensor,
@@ -441,80 +616,174 @@ class NativePoseScaleGravityHead(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Single continuous confidence-weighted ScaleAnchor residual when observable.
 
-        Absent evidence -> exact identity (`s_anchor = 1.0`) with high uncertainty (`1.0`).
+        - Absent evidence -> exact identity (`s_anchor = 1.0`) with high uncertainty (`1.0`).
+        - Strictly uses VALID masked endpoints (never masked views).
+        - In `streaming_causal=True` mode, computes strictly prefix-causal anchors per view `t`
+          using ONLY views `0..t` (never peeking at `cam_centers[:, -1]` or future floor pixels).
         """
         bsz, n_views, h2, w2 = zK.shape
         device = zK.device
+        vm = view_mask.bool()
+        vm_f = vm.float()
 
         if (not self.cfg.use_scale_anchor) or (fk_baseline_m is None and cam_height_m is None):
             shape = (bsz, n_views) if (streaming_causal and n_views > 1) else (bsz,)
+            zero_touch = (
+                sum(p.sum() for p in self.anchor_conf_mlp.parameters()) * 0.0
+                if self.training
+                else 0.0
+            )
             return (
-                torch.ones(shape, device=device, dtype=torch.float32),
+                torch.ones(shape, device=device, dtype=torch.float32) + zero_touch,
                 torch.ones(shape, device=device, dtype=torch.float32),
             )
 
         # Camera centers in canonical +Z-up world frame: C_i = -R_i^T t_i
         cam_centers = -torch.einsum("bnji,bnj->bni", rot_canon.float(), trans_canon.float())  # [B, N, 3]
-        if n_views > 1:
-            pred_baseline = (cam_centers[:, -1] - cam_centers[:, 0]).norm(dim=-1).clamp(min=1e-4)  # [B]
-        else:
-            pred_baseline = torch.zeros((bsz,), device=device, dtype=torch.float32)
-
-        # Predicted camera height above weighted floor points in +Z-up canonical frame
         p_world_tmp = unproject_depth(zK, K_eff_fine, rot_canon, trans_canon)  # [B, N, H2, W2, 3]
-        w_floor = floor_prob.float() * view_mask.float()[:, :, None, None]
-        floor_support = w_floor.mean(dim=(1, 2, 3))  # [B] in [0, 1]
-        floor_z = (p_world_tmp[..., 2] * w_floor).sum(dim=(1, 2, 3)) / w_floor.sum(dim=(1, 2, 3)).clamp_min(1e-4)
-        cam_z_mean = (cam_centers[..., 2] * view_mask.float()).sum(dim=1) / view_mask.float().sum(dim=1).clamp_min(1.0)
-        pred_cam_height = (cam_z_mean - floor_z).clamp(min=0.05)  # [B]
-
-        log_s_num = torch.zeros((bsz,), device=device, dtype=torch.float32)
-        w_den = torch.zeros((bsz,), device=device, dtype=torch.float32)
-
-        has_fk = torch.zeros((bsz,), device=device, dtype=torch.float32)
-        fk_ratio_log = torch.zeros((bsz,), device=device, dtype=torch.float32)
-        if fk_baseline_m is not None and n_views > 1:
-            fk_b = fk_baseline_m.float().view(bsz)
-            valid_fk = (fk_b > 0.02) & torch.isfinite(fk_b)
-            has_fk = valid_fk.float()
-            fk_ratio_log = torch.where(
-                valid_fk,
-                torch.log((fk_b.clamp(min=1e-3) / pred_baseline).clamp(min=0.1, max=10.0)),
-                torch.zeros_like(fk_b),
-            )
-            log_s_num = log_s_num + has_fk * fk_ratio_log
-            w_den = w_den + has_fk
-
-        has_ch = torch.zeros((bsz,), device=device, dtype=torch.float32)
-        ch_ratio_log = torch.zeros((bsz,), device=device, dtype=torch.float32)
-        if cam_height_m is not None:
-            ch_b = cam_height_m.float().view(bsz)
-            valid_ch = (ch_b > 0.05) & torch.isfinite(ch_b)
-            has_ch = valid_ch.float() * floor_support
-            ch_ratio_log = torch.where(
-                valid_ch,
-                torch.log((ch_b.clamp(min=0.05) / pred_cam_height).clamp(min=0.1, max=10.0)),
-                torch.zeros_like(ch_b),
-            )
-            log_s_num = log_s_num + has_ch * ch_ratio_log
-            w_den = w_den + has_ch
-
-        has_any = (w_den > 1e-6).float()
-        raw_log_s = torch.where(w_den > 1e-6, log_s_num / w_den.clamp_min(1e-6), torch.zeros_like(w_den))
-        residual_abs = raw_log_s.abs()
-
-        conf_in = torch.stack([has_fk, floor_support, residual_abs, w_den], dim=-1)
-        w_conf = torch.sigmoid(self.anchor_conf_mlp(conf_in).squeeze(-1)) * has_any
-
-        log_s_anchor = (w_conf * raw_log_s).clamp(min=-1.5, max=1.5)
-        s_anchor = torch.exp(log_s_anchor)
-        scale_uncertainty = (1.0 - w_conf).clamp(min=0.0, max=1.0)
+        w_floor = floor_prob.float() * vm_f[:, :, None, None]  # [B, N, H2, W2]
+        hw_area = float(h2 * w2)
 
         if streaming_causal and n_views > 1:
-            return s_anchor[:, None].expand(bsz, n_views), scale_uncertainty[:, None].expand(bsz, n_views)
-        return s_anchor, scale_uncertainty
+            # Strictly prefix-causal statistics for every prefix t = 0..N-1 using ONLY views <= t!
+            b_arange = torch.arange(bsz, device=device)
+            cum_valid = torch.cumsum(vm_f, dim=1)  # [B, N]
+            w_floor_v = w_floor.sum(dim=(-2, -1))  # [B, N]
+            pz_floor_v = (p_world_tmp[..., 2] * w_floor).sum(dim=(-2, -1))  # [B, N]
+            cam_z_v = cam_centers[..., 2] * vm_f  # [B, N]
+
+            cum_w_floor = torch.cumsum(w_floor_v, dim=1)  # [B, N]
+            cum_pz_floor = torch.cumsum(pz_floor_v, dim=1)  # [B, N]
+            cum_cam_z = torch.cumsum(cam_z_v, dim=1)  # [B, N]
+
+            floor_support_prefix = torch.where(
+                cum_valid > 0.5,
+                cum_w_floor / (cum_valid.clamp_min(1.0) * hw_area),
+                torch.zeros_like(cum_valid),
+            )  # [B, N]
+            floor_z_prefix = cum_pz_floor / cum_w_floor.clamp_min(1e-4)  # [B, N]
+            cam_z_mean_prefix = cum_cam_z / cum_valid.clamp_min(1.0)  # [B, N]
+            pred_cam_height_prefix = cam_z_mean_prefix - floor_z_prefix  # [B, N]
+
+            # Valid endpoints strictly within prefix 0..t
+            raw_pred_baselines = []
+            has_two_list = []
+            first_valid = torch.full((bsz,), -1, dtype=torch.long, device=device)
+            last_valid = torch.full((bsz,), -1, dtype=torch.long, device=device)
+            for t in range(n_views):
+                is_v = vm[:, t]
+                first_valid = torch.where((first_valid < 0) & is_v, torch.full_like(first_valid, t), first_valid)
+                last_valid = torch.where(is_v, torch.full_like(last_valid, t), last_valid)
+                has_two_t = (first_valid >= 0) & (last_valid > first_valid)
+                i0 = first_valid.clamp_min(0)
+                i1 = last_valid.clamp_min(0)
+                c0 = cam_centers[b_arange, i0]
+                c1 = cam_centers[b_arange, i1]
+                bl_t = torch.where(has_two_t, (c1 - c0).norm(dim=-1), torch.zeros((bsz,), device=device, dtype=torch.float32))
+                raw_pred_baselines.append(bl_t)
+                has_two_list.append(has_two_t)
+            raw_pred_baseline_prefix = torch.stack(raw_pred_baselines, dim=1)  # [B, N]
+            has_two_prefix = torch.stack(has_two_list, dim=1)  # [B, N]
+
+            fk_prefix: Optional[torch.Tensor] = None
+            if fk_baseline_m is not None:
+                fk_t = fk_baseline_m.float()
+                if fk_t.ndim == 2 and fk_t.shape == (bsz, n_views):
+                    fk_prefix = fk_t
+                else:
+                    # A single clip-level final baseline is only known at the final view (t = N-1);
+                    # never leak future end-of-clip baseline into earlier prefixes t < N-1!
+                    fk_prefix = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
+                    fk_prefix[:, -1] = fk_t.view(bsz)
+
+            ch_prefix: Optional[torch.Tensor] = None
+            if cam_height_m is not None:
+                ch_t = cam_height_m.float()
+                if ch_t.ndim == 2 and ch_t.shape == (bsz, n_views):
+                    ch_prefix = ch_t
+                else:
+                    ch_prefix = ch_t.view(bsz, 1).expand(bsz, n_views)
+
+            return self._anchor_from_observable_stats(
+                raw_pred_baseline=raw_pred_baseline_prefix,
+                has_two_valid=has_two_prefix,
+                floor_support=floor_support_prefix,
+                pred_cam_height_raw=pred_cam_height_prefix,
+                fk_b=fk_prefix,
+                ch_b=ch_prefix,
+            )
+
+        # Non-streaming clip-level ScaleAnchor strictly over VALID masked views
+        b_arange = torch.arange(bsz, device=device)
+        idx_grid = torch.arange(n_views, device=device).view(1, n_views).expand(bsz, n_views)
+        first_idx = torch.where(vm, idx_grid, torch.full_like(idx_grid, n_views)).min(dim=1).values
+        last_idx = torch.where(vm, idx_grid, torch.full_like(idx_grid, -1)).max(dim=1).values
+        has_two_valid = (first_idx < n_views) & (last_idx > first_idx)
+        i0 = first_idx.clamp(0, n_views - 1)
+        i1 = last_idx.clamp(0, n_views - 1)
+        raw_pred_baseline = torch.where(
+            has_two_valid,
+            (cam_centers[b_arange, i1] - cam_centers[b_arange, i0]).norm(dim=-1),
+            torch.zeros((bsz,), device=device, dtype=torch.float32),
+        )
+
+        valid_view_count = vm_f.sum(dim=1)  # [B]
+        w_floor_sum = w_floor.sum(dim=(1, 2, 3))
+        floor_support = torch.where(
+            valid_view_count > 0.5,
+            w_floor_sum / (valid_view_count.clamp_min(1.0) * hw_area),
+            torch.zeros((bsz,), device=device, dtype=torch.float32),
+        )
+        floor_z = (p_world_tmp[..., 2] * w_floor).sum(dim=(1, 2, 3)) / w_floor_sum.clamp_min(1e-4)
+        cam_z_mean = (cam_centers[..., 2] * vm_f).sum(dim=1) / valid_view_count.clamp_min(1.0)
+        pred_cam_height_raw = cam_z_mean - floor_z
+
+        fk_b = None
+        if fk_baseline_m is not None:
+            fk_t = fk_baseline_m.float()
+            fk_b = fk_t[b_arange, i1] if (fk_t.ndim == 2 and fk_t.shape == (bsz, n_views)) else fk_t.view(bsz)
+        ch_b = None
+        if cam_height_m is not None:
+            ch_t = cam_height_m.float()
+            if ch_t.ndim == 2 and ch_t.shape == (bsz, n_views):
+                ch_b = (ch_t * vm_f).sum(dim=1) / valid_view_count.clamp_min(1.0)
+            else:
+                ch_b = ch_t.view(bsz)
+
+        return self._anchor_from_observable_stats(
+            raw_pred_baseline=raw_pred_baseline,
+            has_two_valid=has_two_valid,
+            floor_support=floor_support,
+            pred_cam_height_raw=pred_cam_height_raw,
+            fk_b=fk_b,
+            ch_b=ch_b,
+        )
 
     def forward(
+        self,
+        trunk_out: ArmCTrunkOutput,
+        depth_head: NativeMetricDepthHead,
+        K_supplied: Optional[torch.Tensor] = None,
+        K_ref_hw: Optional[Tuple[int, int]] = None,
+        fk_baseline_m: Optional[torch.Tensor] = None,
+        cam_height_m: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+        streaming_causal: bool = False,
+    ) -> NativeGeometryOutput:
+        device_type = trunk_out.patch_tokens.device.type
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            return self._forward_fp32(
+                trunk_out=trunk_out,
+                depth_head=depth_head,
+                K_supplied=K_supplied,
+                K_ref_hw=K_ref_hw,
+                fk_baseline_m=fk_baseline_m,
+                cam_height_m=cam_height_m,
+                view_mask=view_mask,
+                streaming_causal=streaming_causal,
+            )
+
+    def _forward_fp32(
         self,
         trunk_out: ArmCTrunkOutput,
         depth_head: NativeMetricDepthHead,
@@ -531,11 +800,14 @@ class NativePoseScaleGravityHead(nn.Module):
         h2, w2 = trunk_out.grid_hw
         hm, wm = h2 // 2, w2 // 2
         device = patch_tokens.device
+        b_arange = torch.arange(bsz, device=device)
 
         vm = torch.ones((bsz, n_views), dtype=torch.bool, device=device) if view_mask is None else view_mask.bool()
         vm_f = vm.float()
+        # First valid view index (0 whenever view 0 is valid)
+        ref_idx = vm_f.argmax(dim=1)  # [B]
 
-        # 1. Pose & intrinsics residual head
+        # 1. Pose & intrinsics residual head (all FP32 storage + compute!)
         cam_h = self.norm_cam(cam_tokens)
         patch_f = self.norm_patch(patch_tokens)
         h = self.trunk(torch.cat([cam_h, patch_f.mean(dim=2)], dim=-1))  # [B, N, d_hid]
@@ -545,7 +817,7 @@ class NativePoseScaleGravityHead(nn.Module):
         delta_v = self.cfg.max_trans_step_m * torch.tanh(raw_xi[..., 3:6])
         delta_r, delta_t = se3_exp(torch.cat([delta_w, delta_v], dim=-1))
 
-        # Compose zero-init residual exp(delta_xi) with CameraDec's relative SE(3) in fp32
+        # Compose zero-init residual exp(delta_xi) with CameraDec's relative SE(3) in true fp32
         rot_cam = delta_r @ trunk_out.r_base.float()  # [B, N, 3, 3]
         t_rel = (delta_r @ trunk_out.t_base.float().unsqueeze(-1)).squeeze(-1) + delta_t  # [B, N, 3]
         pose_cov_log_diag = self.cov_head(h).clamp(self.cfg.min_log_var, self.cfg.max_log_var)
@@ -592,7 +864,14 @@ class NativePoseScaleGravityHead(nn.Module):
             already_applied=False,
         )
 
-        # 4. Positive shared translation scale s_cam = sum(w z_rel zK) / (sum(w z_rel^2) + eps) in fp32
+        # 4. Subtract reference-view translation BEFORE scaling by s_cam so a stationary camera with
+        # nonzero world origin stays strictly stationary even under unequal streaming prefix scales!
+        rot_ref = rot_cam[b_arange, ref_idx]  # [B, 3, 3]
+        t_ref = t_rel[b_arange, ref_idx]  # [B, 3]
+        r_rel = rot_cam @ rot_ref.unsqueeze(1).transpose(-1, -2)  # R_j @ R_ref^T [B, N, 3, 3]
+        t_rel_ref = t_rel - (r_rel @ t_ref.unsqueeze(1).unsqueeze(-1)).squeeze(-1)  # [B, N, 3] (exact 0 at ref)
+
+        # Positive shared translation scale s_cam = sum(w z_rel zK) / (sum(w z_rel^2) + eps) in fp32
         w_ls = trunk_out.z_rel_conf.float() * torch.exp(-0.5 * depth_out_z0.log_var_depth.float()).clamp(0.05, 20.0)
         s_cam = self._fit_positive_s_cam(
             z_rel=trunk_out.z_rel,
@@ -602,41 +881,35 @@ class NativePoseScaleGravityHead(nn.Module):
             streaming_causal=streaming_causal,
         )
         if s_cam.ndim == 2:
-            t_metric = t_rel * s_cam.unsqueeze(-1)
+            trans_canon_unanchored = t_rel_ref * s_cam.unsqueeze(-1)
         else:
-            t_metric = t_rel * s_cam[:, None, None]
+            trans_canon_unanchored = t_rel_ref * s_cam[:, None, None]
 
-        # 5. Predict normalized per-view gravity, rotate into view-0, soft-pool & level to +Z-up (LIVE, no detach!)
+        # 5. Predict normalized per-view gravity, rotate into ref view, pool & level to ONE consistent +Z-up frame
         patch_grid = patch_f.reshape(bsz, n_views, h2, w2, d_in)
         top_half = patch_grid[:, :, : max(1, h2 // 2), :, :].mean(dim=(2, 3))
         bot_half = patch_grid[:, :, h2 // 2 :, :, :].mean(dim=(2, 3))
         v_feat = self.spatial_grav_proj(torch.cat([top_half, bot_half], dim=-1))
         grav_raw = self.grav_mlp(torch.cat([h, v_feat], dim=-1))  # [B, N, 4]
 
-        g_local = F.normalize(grav_raw[..., :3].float(), dim=-1, eps=1e-6)  # [B, N, 3] in camera_i frame
+        g_local = F.normalize(grav_raw[..., :3].float(), dim=-1, eps=1e-6)  # [B, N, 3] in camera_j frame
         grav_logits = grav_raw[..., 3].float().masked_fill(~vm, -1e4)
 
-        # Rotate each view's gravity into view-0 camera frame via R_0 R_j^T g_j (100% live differentiable!)
-        r_0_from_j = torch.einsum("bij,bnkj->bnik", rot_cam[:, 0], rot_cam)  # R_0 @ R_j^T [B, N, 3, 3]
-        g_in_cam0 = torch.einsum("bnij,bnj->bni", r_0_from_j, g_local)  # [B, N, 3]
+        r_ref_from_j = r_rel.transpose(-1, -2)  # R_ref @ R_j^T [B, N, 3, 3]
+        g_in_ref = torch.einsum("bnij,bnj->bni", r_ref_from_j, g_local)  # [B, N, 3]
 
         if streaming_causal and n_views > 1:
-            # Causal soft-pool for each view t using only views 0..t, keeping view-0 anchor causal
-            g_cam0 = g_in_cam0[:, 0]  # View 0 at t=0 has only itself
-            # Use prefix sums cleanly without peeking at future maxes: clamp logits to [-10, 10]
-            exp_w_causal = torch.exp(grav_logits.clamp(-10.0, 10.0)) * vm_f
-            g_cam0_prefix = torch.cumsum(exp_w_causal.unsqueeze(-1) * g_in_cam0, dim=1)
-            g_cam0_prefix = F.normalize(g_cam0_prefix, dim=-1, eps=1e-6)  # [B, N, 3]
-            r_j_from_0 = r_0_from_j.transpose(-1, -2)  # R_j @ R_0^T
-            gravity = F.normalize(torch.einsum("bnij,bnj->bni", r_j_from_0, g_cam0_prefix), dim=-1, eps=1e-6)
+            # Anchor canonical +Z-up gravity at the first valid view so canonical frame is strictly causal
+            # AND rot_canon[:, j] @ [0, 0, 1] == gravity[:, j] identically for every view j!
+            g_ref = g_in_ref[b_arange, ref_idx]  # [B, 3]
         else:
             w_grav = F.softmax(grav_logits, dim=1)  # [B, N]
-            g_cam0 = F.normalize((w_grav.unsqueeze(-1) * g_in_cam0).sum(dim=1), dim=-1, eps=1e-6)  # [B, 3]
-            r_j_from_0 = r_0_from_j.transpose(-1, -2)
-            gravity = F.normalize(torch.einsum("bnij,bj->bni", r_j_from_0, g_cam0), dim=-1, eps=1e-6)
+            g_ref = F.normalize((w_grav.unsqueeze(-1) * g_in_ref).sum(dim=1), dim=-1, eps=1e-6)  # [B, 3]
 
-        # Level poses into canonical +Z-up frame anchored at View 0 (100% live differentiable!)
-        rot_canon, trans_canon = compute_gravity_leveled_poses(rot_cam, t_metric, g_cam0)
+        r_canon_from_ref = self._build_canon_from_ref_rotation(g_ref)  # [B, 3, 3]
+        rot_canon = r_rel @ r_canon_from_ref.unsqueeze(1).transpose(-1, -2)  # [B, N, 3, 3]
+        # Exact +Z axis of canonical frame in each camera frame: rot_canon @ [0, 0, 1] == r_rel @ e_z
+        gravity = F.normalize(rot_canon[..., 2], dim=-1, eps=1e-6)  # [B, N, 3]
 
         # Build effective signed intrinsics on fine (H2, W2) and merged (Hm, Wm) grids
         K_eff_fine = build_signed_intrinsics_matrix(
@@ -648,11 +921,11 @@ class NativePoseScaleGravityHead(nn.Module):
             sign_x=sign_x, sign_y=sign_y,
         )
 
-        # 6. Single continuous confidence-weighted ScaleAnchor applied to BOTH zK and camera centers
+        # 6. Single continuous confidence-weighted ScaleAnchor applied to BOTH zK and camera translations
         s_anchor, scale_uncertainty = self._compute_scale_anchor(
             zK=zK,
             rot_canon=rot_canon,
-            trans_canon=trans_canon,
+            trans_canon=trans_canon_unanchored,
             K_eff_fine=K_eff_fine,
             floor_prob=floor_prob,
             view_mask=vm,
@@ -662,10 +935,10 @@ class NativePoseScaleGravityHead(nn.Module):
         )
         if s_anchor.ndim == 2:
             z_final = (zK * s_anchor[:, :, None, None]).clamp(min=self.cfg.min_depth, max=self.cfg.max_depth)
-            trans_final = trans_canon * s_anchor.unsqueeze(-1)
+            trans_final = trans_canon_unanchored * s_anchor.unsqueeze(-1)
         else:
             z_final = (zK * s_anchor[:, None, None, None]).clamp(min=self.cfg.min_depth, max=self.cfg.max_depth)
-            trans_final = trans_canon * s_anchor[:, None, None]
+            trans_final = trans_canon_unanchored * s_anchor[:, None, None]
 
         # 7. Live fp32 world & camera pointmaps and Plucker raymaps (ZERO .detach()!)
         pmap_world = unproject_depth(z_final, K_eff_fine, rot_canon, trans_final)
@@ -676,15 +949,30 @@ class NativePoseScaleGravityHead(nn.Module):
         plucker_fine = compute_plucker_rays(K_eff_fine, rot_canon, trans_final, h2, w2)
         plucker_merged = compute_plucker_rays(K_eff_merged, rot_canon, trans_final, hm, wm)
 
-        # Update depth_out to reflect final scaled depth (preserving orthogonal decomposition)
+        # 8. Exact final log-depth decomposition including BOTH focal_ratio AND s_anchor:
+        #    d_shape + mu_view_final + log_gamma_final == log(z0) + log(focal_ratio) + log(s_anchor)
+        log_focal = torch.log(focal_ratio.clamp(min=1e-4))  # [B, N]
+        log_anc = torch.log(s_anchor.clamp(min=1e-4))
+        delta_total = log_focal + (log_anc if log_anc.ndim == 2 else log_anc[:, None])  # [B, N]
+
+        if streaming_causal and n_views > 1:
+            # Strictly causal: anchor scene term at first valid view and put per-view prefix delta in mu_view
+            delta_ref = delta_total[b_arange, ref_idx]  # [B]
+            log_gamma_final = depth_out_z0.log_gamma_scene + delta_ref
+            mu_view_final = depth_out_z0.mu_view + (delta_total - delta_ref[:, None])
+        else:
+            delta_mean = (delta_total * vm_f).sum(dim=1) / vm_f.sum(dim=1).clamp_min(1.0)  # [B]
+            delta_view = (delta_total - delta_mean[:, None]) * vm_f  # [B, N]
+            log_gamma_final = depth_out_z0.log_gamma_scene + delta_mean
+            mu_view_final = depth_out_z0.mu_view + delta_view
+
         log_z_final = torch.log(z_final.clamp(min=self.cfg.min_depth, max=self.cfg.max_depth))
         depth_out_final = GeoDepthOutput(
             log_depth=log_z_final,
             depth=z_final,
             d_shape=depth_out_z0.d_shape,
-            mu_view=depth_out_z0.mu_view,
-            log_gamma_scene=depth_out_z0.log_gamma_scene
-            + (torch.log(s_anchor[:, -1]) if s_anchor.ndim == 2 else torch.log(s_anchor)),
+            mu_view=mu_view_final,
+            log_gamma_scene=log_gamma_final,
             log_var_depth=depth_out_z0.log_var_depth,
             sigma_depth=depth_out_z0.sigma_depth,
             rigidity_logits=depth_out_z0.rigidity_logits,
@@ -693,10 +981,13 @@ class NativePoseScaleGravityHead(nn.Module):
             log_var_flow=depth_out_z0.log_var_flow,
         )
 
+        # Report ONE single consistent canonical +Z-up metric anchored frame everywhere
+        # (so pose_out.rot == pose_out.rot_canon, pose_out.trans == pose_out.trans_canon,
+        #  pose_out.rot @ [0,0,1] == pose_out.gravity, and PoseAnd4DLoss consumes anchored translations!)
         pose_out = GeoPoseOutput(
-            rot_6d=matrix_to_rotation_6d(rot_cam),
-            rot=rot_cam,
-            trans=t_metric,
+            rot_6d=matrix_to_rotation_6d(rot_canon),
+            rot=rot_canon,
+            trans=trans_final,
             gravity=gravity,
             log_fx_w=log_fx_w_pred,
             log_fy_h=log_fy_h_pred,
