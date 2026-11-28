@@ -1,0 +1,4 @@
+You are on the final stretch of `G0` admission:
+1. Finish fixing that last `vla_expert.py` / `test_spatial_v2.py` assertion and confirm **`100%` PASS** across ALL `spatial_v2/tests/` (`test_g0_admission.py`, `test_stage2.py`, `test_dynamic_4d.py`, `test_spatial_v2.py`, `test_stage1a.py`).
+2. Immediately run the **real-weights `Arm C` parity test** (Step 0 & Step 1,000 `kt6_s1a_arm_c_v1/ckpt_step_001000.pt`, requiring `rot_med <= 0.1°` & `d1 <= 0.2 pp` diff vs unmodified `Arm C`, 100% expected keys, zero silent fallback) AND the **real-`Arm C` BF16 1-GPU VRAM + `action_loss`-only gradient test** on **`trinity-2-28` GPU `4` wrapped in `/data3/shared/scripts/vnice/vnice.sh` (`CUDA_VISIBLE_DEVICES=4`)** (GPU 4 is `0%, 2 MiB` FREE!).
+3. Write the concise verified report to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/build_g0_unified_base.md` and exit cleanly!

@@ -939,6 +939,7 @@ async def run_pilot0(
     argon_level: str = "MEDIUM",
     request_timeout_s: float = 120.0,
     seed: int = 20261128,
+    exclude_prompts_jsonl: Optional[Path] = None,
 ) -> Dict[str, Any]:
     t_start = time.monotonic()
 
@@ -959,6 +960,22 @@ async def run_pilot0(
     candidate_specs, scenes_cache = mine_candidate_specs(
         clean_captures, guard, known_convs, max_candidates=pool_size, seed=seed
     )
+    excluded_prompts: set[Tuple[str, str]] = set()
+    if exclude_prompts_jsonl is not None and exclude_prompts_jsonl.is_file():
+        for line in exclude_prompts_jsonl.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            excluded_prompts.add((str(row.get("canonical_scene", "")), str(row.get("prompt", ""))))
+    deduped_specs: List[Dict[str, Any]] = []
+    seen_scene_prompts: set[Tuple[str, str]] = set(excluded_prompts)
+    for sp in candidate_specs:
+        key = (str(sp.get("canonical_scene", "")), str(sp.get("prompt", "")))
+        if key in seen_scene_prompts:
+            continue
+        seen_scene_prompts.add(key)
+        deduped_specs.append(sp)
+    candidate_specs = deduped_specs
 
     # Cache blind Argon+Carbon object verifications per (canonical_scene, instance_id, best_frame)
     vis_cache: Dict[Tuple[str, int, int], asyncio.Future] = {}
@@ -1301,6 +1318,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--argon-level", type=str, default="MEDIUM", choices=("LOW", "MEDIUM", "HIGH"))
     parser.add_argument("--timeout", type=float, default=120.0)
     parser.add_argument("--seed", type=int, default=20261128)
+    parser.add_argument("--exclude-prompts-jsonl", type=Path, default=None)
     args = parser.parse_args(argv)
 
     models = tuple(m.strip() for m in args.author_models.split(",") if m.strip())
@@ -1317,6 +1335,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             argon_level=args.argon_level,
             request_timeout_s=args.timeout,
             seed=args.seed,
+            exclude_prompts_jsonl=args.exclude_prompts_jsonl,
         )
     )
     print(json.dumps(summary, indent=2))
