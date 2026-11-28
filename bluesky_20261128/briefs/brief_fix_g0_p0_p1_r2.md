@@ -1,0 +1,11 @@
+# Resume `fix_g0_p0_p1` (r2) — Finish `stage2_model.py`, `train_stage2.py`, `fast_eval.py`, Regression Tests, GPU-5 FSDP2/BF16 Receipt & Report
+
+You hit `--max-turns 50` mid-edit on `spatial_v2/stage2_model.py` after updating `arm_c_loader.py`, `native_depth.py`, `vla_expert.py`, `native_slots.py`, and `stage2_data.py`.
+**GPU Allocation:** **`trinity-2-28` GPU `5` is 100% FREE** (`CUDA_VISIBLE_DEVICES=5`, wrap every GPU command in `/data3/shared/scripts/vnice/vnice.sh`). **NEVER touch GPUs 0..3 (`mgaur`), GPU `4` (`Stage-1B-Geom`), GPU `6` (`bs3_fast_causal`), or GPU `7` (`bs3_slots_probe_r2`).**
+**Write Scope:** `/scratch/jjyeung/orch_home_distill/spatial_v2/` (NEVER touch `train_stage1b_geom.py`, `eval_stage1b_geom.py`, `stage1a_arm_c.py`, `train_arm_c.py`). Keep backward-compatible signatures for `arm_c_loader.py` and `native_depth.py`.
+
+## Finish These Exact Steps Now
+1. Finish remaining edits in `stage2_model.py`, `train_stage2.py`, `fast_eval.py`, and `tests/test_g0_admission.py` covering EVERY checkbox `P0.1–P0.8` and `P1.1–P1.10` from `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/audit_g0_astra.md`.
+2. Run full `pytest -v spatial_v2/tests/` — ALL 5 suites + ALL new P0.1–P0.8 & P1.1–P1.10 regression tests MUST PASS `100%` (including `P0.5` zero gold-answer leakage `max_abs_diff == 0.0`, `P0.7` raw JSON sentinel stripping, `P0.4` `1.0001` FP32 value survival across ingest/BF16/FSDP2/forward/export/cold reload, `P0.8` non-default `rope_theta` offline cold reload, `P1.1` streaming causality with `lora16` + `ScaleAnchor` + carried state, `P1.8` rotated robot-frame covariance!).
+3. Run a **real GPU-5 (`CUDA_VISIBLE_DEVICES=5`, `vnice.sh`) mixed-precision BF16 + `fully_shard` (FSDP2) + real-tokenizer + real-`Arm C` (`ckpt_step_001000.pt`) + real `Qwen3.5` forward/backward/step/export/offline-cold-reload receipt** (save JSON under `bluesky_20261128/reports/g0_receipts/g0_v2_gpu5_fsdp2_receipt.json`), verifying actual `fp32` protected tensor values INSIDE forward, `0` NaN, and exact offline cold reload (`HF_HUB_OFFLINE=1`, `requires_teacher_files=false`, no Trinity YAML path dependency).
+4. Write `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/remediation_g0_v2.md` mapping EVERY single `P0.1–P0.8` and `P1.1–P1.10` checkbox to its exact `file:line` fix, test name, and GPU-5 receipt.
