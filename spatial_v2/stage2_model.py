@@ -125,10 +125,17 @@ def collect_fp32_dtype_manifest(model: nn.Module) -> Dict[str, str]:
 
 
 def collect_all_fp32_protected_manifest(model: nn.Module) -> Dict[str, str]:
-    """Collect dtypes for GatedDeltaNet params, rotary inv_freq buffers, and FP32 geometry submodules."""
+    """Collect dtypes for GatedDeltaNet params, rotary inv_freq/original_inv_freq buffers, and FP32 geometry submodules."""
     manifest = collect_fp32_dtype_manifest(model)
     for name, buf in model.named_buffers():
-        if name.endswith("rotary_emb.inv_freq") or name.endswith("rotary_pos_emb.inv_freq"):
+        if name.endswith(
+            (
+                "rotary_emb.inv_freq",
+                "rotary_pos_emb.inv_freq",
+                "rotary_emb.original_inv_freq",
+                "rotary_pos_emb.original_inv_freq",
+            )
+        ):
             manifest[f"buffer:{name}"] = str(buf.dtype)
     front = getattr(model, "frontend", None)
     if front is not None and hasattr(front, "fp32_geometry_submodules"):
@@ -144,7 +151,7 @@ def verify_gated_deltanet_fp32(
     check_rotary_buffers: bool = True,
     check_geometry_heads: bool = True,
 ) -> Tuple[int, List[str]]:
-    """Verify Qwen3.5 GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}`, rotary `inv_freq`,
+    """Verify Qwen3.5 GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}`, rotary `inv_freq`/`original_inv_freq`,
     and native FP32 geometry submodules are strict `torch.float32`.
 
     Default `expected_count=72` = 24 `linear_attn` layers x 3 protected params (`A_log`, `dt_bias`, `norm.weight`)
@@ -165,10 +172,20 @@ def verify_gated_deltanet_fp32(
     if check_rotary_buffers:
         bad_bufs: List[str] = []
         for name, buf in model.named_buffers():
-            if (name.endswith("rotary_emb.inv_freq") or name.endswith("rotary_pos_emb.inv_freq")) and buf.dtype != torch.float32:
+            if (
+                name.endswith(
+                    (
+                        "rotary_emb.inv_freq",
+                        "rotary_pos_emb.inv_freq",
+                        "rotary_emb.original_inv_freq",
+                        "rotary_pos_emb.original_inv_freq",
+                    )
+                )
+                and buf.dtype != torch.float32
+            ):
                 bad_bufs.append(f"{name}={buf.dtype}")
         if bad_bufs:
-            raise RuntimeError(f"Rotary inv_freq fp32 invariant violated: {bad_bufs}")
+            raise RuntimeError(f"Rotary inv_freq/original_inv_freq fp32 invariant violated: {bad_bufs}")
 
     if check_geometry_heads:
         front = getattr(model, "frontend", None)
@@ -225,6 +242,60 @@ def _register_fsdp2_pytree_dataclasses() -> None:
     _PYTREE_DATACLASSES_REGISTERED = True
 
 
+def _wrap_deltanet_conv1d_fp32_compat(lin: nn.Module) -> None:
+    """Keep `linear_attn.conv1d` unsharded inside `lin`'s FP32 FSDP group while matching BF16 activations.
+
+    Because `Qwen3_5GatedDeltaNet.forward` passes `self.conv1d.weight.squeeze(1)` directly to the
+    optional fused `causal_conv1d_fn` / `causal_conv1d_update` kernels (bypassing `conv1d.__call__`),
+    `conv1d` MUST NOT be a separately sharded child FSDP group (or `self.conv1d.weight` would be a
+    sharded DTensor!). Keeping `conv1d` owned by `lin`'s `fp32_mp` FSDP group guarantees that
+    `self.conv1d.weight` is ALWAYS an unsharded plain local tensor on entry to `lin.forward()` and
+    in backward, while casting to `x.dtype` cleanly for both fused and eager paths.
+    """
+    for fn_attr in ("causal_conv1d_fn", "causal_conv1d_update"):
+        orig_fn = getattr(lin, fn_attr, None)
+        if orig_fn is not None and not getattr(orig_fn, "_spatial_v2_dtype_cast", False):
+            def _make_wrapper(_orig):
+                def _wrapped(*args, **kwargs):
+                    x = kwargs.get("x", args[0] if len(args) > 0 else None)
+                    if x is not None and torch.is_tensor(x):
+                        dt = x.dtype
+                        if "weight" in kwargs and torch.is_tensor(kwargs["weight"]) and kwargs["weight"].dtype != dt:
+                            kwargs["weight"] = kwargs["weight"].to(dt)
+                        if "bias" in kwargs and torch.is_tensor(kwargs["bias"]) and kwargs["bias"].dtype != dt:
+                            kwargs["bias"] = kwargs["bias"].to(dt)
+                        new_args = list(args)
+                        # Positional signature: causal_conv1d_fn(x, weight, bias, ...) or causal_conv1d_update(x, conv_state, weight, bias, ...)
+                        w_pos = 2 if _orig.__name__ == "causal_conv1d_update" else 1
+                        b_pos = w_pos + 1
+                        if len(new_args) > w_pos and torch.is_tensor(new_args[w_pos]) and new_args[w_pos].dtype != dt:
+                            new_args[w_pos] = new_args[w_pos].to(dt)
+                        if len(new_args) > b_pos and torch.is_tensor(new_args[b_pos]) and new_args[b_pos].dtype != dt:
+                            new_args[b_pos] = new_args[b_pos].to(dt)
+                        args = tuple(new_args)
+                    return _orig(*args, **kwargs)
+                _wrapped._spatial_v2_dtype_cast = True  # type: ignore[attr-defined]
+                return _wrapped
+            setattr(lin, fn_attr, _make_wrapper(orig_fn))
+
+    conv = getattr(lin, "conv1d", None)
+    if conv is not None and not getattr(conv, "_spatial_v2_dtype_hook", False):
+        def _pre(mod: nn.Module, inp: Tuple[Any, ...]):
+            x = inp[0]
+            mod._saved_in_dtype = x.dtype  # type: ignore[attr-defined]
+            if torch.is_tensor(x) and x.dtype != mod.weight.dtype:
+                return (x.to(mod.weight.dtype), *inp[1:])
+            return inp
+
+        def _post(mod: nn.Module, _inp: Tuple[Any, ...], out: torch.Tensor):
+            dt = getattr(mod, "_saved_in_dtype", out.dtype)
+            return out.to(dt) if (torch.is_tensor(out) and out.dtype != dt) else out
+
+        conv.register_forward_pre_hook(_pre)
+        conv.register_forward_hook(_post)
+        conv._spatial_v2_dtype_hook = True  # type: ignore[attr-defined]
+
+
 def apply_fsdp2_mixed_precision(
     model: nn.Module,
     mesh: Optional[object] = None,
@@ -232,12 +303,15 @@ def apply_fsdp2_mixed_precision(
 ) -> Dict[str, int]:
     """Shard `SpatialV2Stage2Model` with PyTorch FSDP2 (`fully_shard`) preserving uniform dtype per FSDPParamGroup.
 
-    Separates FP32-protected modules (`linear_attn.{A_log, dt_bias, norm.weight}` and FP32 geometry heads
-    `da3.cam_dec`, `da3.head`/`rel_dpt`, `depth_head`, `pose_head`, `geo_slots`) into dedicated FP32
-    `MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False)`
-    groups while sharding all BF16 weights with `MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)`.
-
-    Zero parameter-key renaming; zero BF16 downcast of protected FP32 tensors inside forward().
+    Supports BOTH FP32 master weights (production 4x H100 — zero `lr=1e-5` BF16 AdamW underflow!)
+    and mixed BF16/FP32 storage (single-GPU 48GB receipts):
+      - Isolates FP32-protected modules (`linear_attn.{A_log, dt_bias, norm.weight}` + `conv1d` kept
+        unsharded inside `linear_attn`'s FP32 group so fused `causal_conv1d_fn` ALWAYS sees a gathered
+        plain tensor, never a sharded DTensor!, plus FP32 geometry heads `da3.cam_dec`, `da3.head`/
+        `rel_dpt`, `depth_head`, `pose_head`, `geo_slots`) into `fp32_mp` groups.
+      - Shards all other layers/projections with `MixedPrecisionPolicy(param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32, cast_forward_inputs=False)` so forward/backward runs in BF16 while
+        FP32 master parameters update accurately under AdamW.
     """
     from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 
@@ -270,32 +344,38 @@ def apply_fsdp2_mixed_precision(
         fully_shard(mod, mp_policy=mp, **fsdp_kw)
         counts[key] += 1
 
-    # 1. Qwen3.5 language model layers: split each linear_attn into BF16 child projections + FP32 core
+    # 1. Qwen3.5 language model layers:
+    #    - Shard linear_attn.{in_proj_*, out_proj} in BF16 (called via __call__)
+    #    - Keep linear_attn.conv1d unsharded as a child so `lin` owns {A_log, dt_bias, conv1d.weight}
+    #      in one uniform FP32 group -> `self.conv1d.weight` is ALWAYS a gathered plain local Tensor
+    #      when `causal_conv1d_fn` or eager `self.conv1d` runs!
+    #    - Shard linear_attn.norm in FP32
     lm = getattr(model, "lm", None)
     if lm is not None and hasattr(lm, "model") and hasattr(lm.model, "language_model"):
         lm_text = lm.model.language_model
         for layer in lm_text.layers:
             lin = getattr(layer, "linear_attn", None)
             if lin is not None:
+                if hasattr(lin, "conv1d") and lin.conv1d is not None:
+                    lin.conv1d.float()
+                _wrap_deltanet_conv1d_fp32_compat(lin)
                 for child_name, child in lin.named_children():
+                    if child_name == "conv1d":
+                        # Deliberately NOT sharded separately: owned by `lin`'s FP32 FSDP group!
+                        continue
                     child_params = list(child.parameters())
                     if not child_params:
                         continue
-                    child_dtypes = {p.dtype for p in child_params}
-                    if child_dtypes == {torch.bfloat16}:
-                        _shard(child, bf16_mp, "bf16_groups")
-                    elif child_dtypes == {torch.float32}:
-                        # Keep FP32 children (e.g., norm) sharded in FP32
+                    if child_name == "norm":
+                        child.float()
                         _shard(child, fp32_mp, "fp32_groups")
                     else:
-                        raise RuntimeError(
-                            f"Unexpected mixed dtypes in linear_attn.{child_name}: {child_dtypes}"
-                        )
-                # Remaining direct params on `lin` are strictly FP32 (`A_log`, `dt_bias`)
+                        _shard(child, bf16_mp, "bf16_groups")
+                # Remaining params on `lin` are strictly FP32 (`A_log`, `dt_bias`, and `conv1d.weight`)
                 _shard(lin, fp32_mp, "fp32_groups")
             _shard(layer, bf16_mp, "bf16_groups")
 
-        # Visual encoder blocks (all BF16)
+        # Visual encoder blocks (all BF16 compute, FP32 master weights when initialized in FP32)
         visual = getattr(lm.model, "visual", None)
         if visual is not None and hasattr(visual, "blocks"):
             for blk in visual.blocks:
@@ -325,7 +405,7 @@ def apply_fsdp2_mixed_precision(
         if any(True for _ in front.parameters()):
             _shard(front, bf16_nocast_mp, "bf16_groups")
 
-    # 3. Root model: all remaining unsharded params are BF16 (preserve FP32 K_supplied/timestamps/world_to_base_T inputs!)
+    # 3. Root model: all remaining unsharded params share uniform storage dtype (FP32 master or BF16)
     _shard(model, bf16_nocast_mp, "bf16_groups")
     return counts
 
@@ -649,6 +729,7 @@ class DA3NestedBridge(nn.Module):
         gradient_checkpointing: bool = True,
         tiny: bool = False,
         allow_compact_fallback: bool = False,
+        skip_pretrained_load: bool = False,
     ) -> None:
         super().__init__()
         self.epi_cfg = epi_cfg
@@ -658,10 +739,12 @@ class DA3NestedBridge(nn.Module):
         self.patch_size = 14
         self.gradient_checkpointing = gradient_checkpointing
         self.tiny = tiny
+        self.optimizer_steps: int = 0
         self.lora_rank = lora_rank
         self.unfreeze_last_k = unfreeze_last_k
 
-        use_real_da3 = (not tiny) and (da3_ckpt is not None) and os.path.isfile(str(da3_ckpt))
+        has_ckpt = (da3_ckpt is not None) and os.path.isfile(str(da3_ckpt))
+        use_real_da3 = (not tiny) and (skip_pretrained_load or has_ckpt)
         if (not tiny) and (not use_real_da3) and (not allow_compact_fallback):
             raise FileNotFoundError(
                 f"DA3NestedBridge refuses silent compact dummy fallback when tiny=False "
@@ -683,7 +766,8 @@ class DA3NestedBridge(nn.Module):
                 rope_start=13,
                 cat_token=True,
             )
-            self._load_da3_nested_weights(str(da3_ckpt))
+            if not skip_pretrained_load:
+                self._load_da3_nested_weights(str(da3_ckpt))
             # Freeze base trunk, then selectively unfreeze last k blocks and inject LoRA
             self.backbone.requires_grad_(False)
             blocks = self.backbone.pretrained.blocks
@@ -782,27 +866,55 @@ class DA3NestedBridge(nn.Module):
         hm, wm = h2 // 2, w2 // 2
 
         if self.use_real_da3:
-            vm = viewset.view_mask
-            if vm is None or bool(vm.bool().all()):
-                feats, _ = self.backbone(rgb_da3)
-                patch_toks = feats[0][0].reshape(bsz, n_views, h2 * w2, self.da3_cat_dim)
-                cam_toks = feats[0][1].reshape(bsz, n_views, self.da3_cat_dim)
-            else:
-                vm_b = vm.bool()
-                out_dtype = self.fine_proj.weight.dtype
-                patch_toks = torch.zeros(
-                    (bsz, n_views, h2 * w2, self.da3_cat_dim), device=rgb_da3.device, dtype=out_dtype
-                )
-                cam_toks = torch.zeros(
-                    (bsz, n_views, self.da3_cat_dim), device=rgb_da3.device, dtype=out_dtype
-                )
-                for b in range(bsz):
-                    v_idx = vm_b[b].nonzero(as_tuple=False).squeeze(-1)
-                    if v_idx.numel() == 0:
-                        continue
-                    sub_feats, _ = self.backbone(rgb_da3[b : b + 1, v_idx])
-                    patch_toks[b, v_idx] = sub_feats[0][0].reshape(v_idx.numel(), h2 * w2, self.da3_cat_dim).to(out_dtype)
-                    cam_toks[b, v_idx] = sub_feats[0][1].reshape(v_idx.numel(), self.da3_cat_dim).to(out_dtype)
+            # Single-pass collective-order-safe DA3 ViT-G/14 execution (NEVER loops per sample on view_mask!)
+            vit = self.backbone.pretrained
+            vm_b = (
+                viewset.view_mask.to(device=rgb_da3.device).bool()
+                if viewset.view_mask is not None
+                else torch.ones((bsz, n_views), dtype=torch.bool, device=rgb_da3.device)
+            )
+            all_valid = bool(vm_b.all().item())
+            rgb_in = (
+                rgb_da3
+                if all_valid
+                else torch.where(vm_b[:, :, None, None, None], rgb_da3, torch.zeros_like(rgb_da3))
+            )
+            x = vit.prepare_tokens_with_masks(rgb_in)
+            toks_per_view = x.shape[2]
+            global_attn_mask = ArmCPretrainedTrunk._build_view_global_attn_mask(
+                view_mask=vm_b,
+                bsz=bsz,
+                n_views=n_views,
+                tokens_per_view=toks_per_view,
+                streaming_causal=False,
+                device=x.device,
+            )
+            pos, pos_nodiff = vit._prepare_rope(bsz, n_views, h, w, x.device)
+            local_x = x
+            patch_start = 1 + vit.num_register_tokens
+            for i, blk in enumerate(vit.blocks):
+                g_pos, l_pos = (None, None) if (i < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
+                if vit.alt_start != -1 and i == vit.alt_start:
+                    first_v = vm_b.long().argmax(dim=1)
+                    is_ref = torch.arange(n_views, device=x.device).unsqueeze(0) == first_v.unsqueeze(1)
+                    ref_tok = vit.camera_token[:, :1].expand(bsz, n_views, -1)
+                    src_tok = vit.camera_token[:, 1:].expand(bsz, n_views, -1)
+                    x = x.clone()
+                    x[:, :, 0] = torch.where(is_ref.unsqueeze(-1), ref_tok, src_tok).to(dtype=x.dtype)
+                if vit.alt_start != -1 and i >= vit.alt_start and i % 2 == 1:
+                    x = vit.process_attention(x, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
+                else:
+                    x = vit.process_attention(x, blk, "local", pos=l_pos)
+                    local_x = x
+            out_39 = torch.cat([local_x, x], dim=-1)
+            cam_toks = out_39[:, :, 0]
+            patch_toks = torch.cat(
+                [out_39[..., : vit.embed_dim], vit.norm(out_39[..., vit.embed_dim :])],
+                dim=-1,
+            )[..., patch_start:, :]
+            if not all_valid:
+                patch_toks = torch.where(vm_b[:, :, None, None], patch_toks, torch.zeros_like(patch_toks))
+                cam_toks = torch.where(vm_b[:, :, None], cam_toks, torch.zeros_like(cam_toks))
         else:
             patch_toks, cam_toks, h2, w2 = self.backbone(rgb_da3, view_mask=viewset.view_mask)
 
@@ -1230,18 +1342,53 @@ class ArmCNativeFrontend(nn.Module):
 
 
 class ScaleDonorLock(nn.Module):
-    """Frozen metric scale donor from `step-544` preventing scene scale drift."""
+    """Optional verified scale donor lock (ONLY active when loaded from an explicit donor checkpoint, P1.9)."""
 
-    def __init__(self, hidden_dim: int = 256, freeze: bool = True) -> None:
+    def __init__(self, hidden_dim: int = 256, freeze: bool = True, enabled: bool = False) -> None:
         super().__init__()
-        self.freeze = freeze
-        self.log_gamma_donor = nn.Parameter(torch.zeros(1), requires_grad=not freeze)
-        self.donor_scale_proj = nn.Linear(hidden_dim, 1, bias=True)
-        nn.init.zeros_(self.donor_scale_proj.weight)
-        nn.init.zeros_(self.donor_scale_proj.bias)
-        if freeze:
+        self.freeze = bool(freeze)
+        self.enabled = bool(enabled)
+        self.loaded = False
+        self.source_ckpt: Optional[str] = None
+        if self.enabled:
+            self.log_gamma_donor: Optional[nn.Parameter] = nn.Parameter(
+                torch.zeros(1, dtype=torch.float32), requires_grad=not self.freeze
+            )
+        else:
+            self.register_parameter("log_gamma_donor", None)
+        if self.freeze:
             self.requires_grad_(False)
             self.eval()
+
+    def load_donor_checkpoint(self, ckpt_path: str | Path) -> float:
+        p = Path(ckpt_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Explicit scale_donor_ckpt does not exist (refusing zero stub): {p}")
+        raw = torch.load(str(p), map_location="cpu", weights_only=False)
+        sd = raw.get("scale_donor", raw.get("model_state_dict", raw)) if isinstance(raw, dict) else {}
+        if not isinstance(sd, dict):
+            raise RuntimeError(f"Unrecognized scale_donor checkpoint payload at {p}")
+        val_t: Optional[torch.Tensor] = None
+        for cand_k in ("log_gamma_donor", "scale_donor.log_gamma_donor", "log_gamma_bias"):
+            if cand_k in sd and torch.is_tensor(sd[cand_k]):
+                val_t = sd[cand_k].detach().float().reshape(1)
+                break
+        if val_t is None or not bool(torch.isfinite(val_t).all()):
+            raise RuntimeError(
+                f"scale_donor_ckpt {p} missing finite 'log_gamma_donor' tensor (keys={list(sd.keys())[:8]})."
+            )
+        if self.log_gamma_donor is None:
+            self.log_gamma_donor = nn.Parameter(val_t.clone(), requires_grad=not self.freeze)
+        else:
+            with torch.no_grad():
+                self.log_gamma_donor.data.copy_(val_t.to(device=self.log_gamma_donor.device, dtype=torch.float32))
+        self.enabled = True
+        self.loaded = True
+        self.source_ckpt = str(p)
+        if self.freeze:
+            self.requires_grad_(False)
+            self.eval()
+        return float(val_t.item())
 
     def train(self, mode: bool = True) -> "ScaleDonorLock":
         super().train(False if self.freeze else mode)
@@ -1350,6 +1497,7 @@ class SpatialV2Stage2Model(nn.Module):
         tap_layers: Tuple[int, ...] = (16, 24),
         slot_inject_layers: Tuple[int, ...] = (16, 24),
         freeze_scale_donor: bool = True,
+        scale_donor_ckpt: Optional[str | Path] = None,
         freeze_qwen_vision: bool = False,
         lora_rank: int = 16,
         lora_alpha: float = 32.0,
@@ -1417,6 +1565,7 @@ class SpatialV2Stage2Model(nn.Module):
         self.vla_loss_weight = vla_loss_weight
         self.gradient_checkpointing = gradient_checkpointing
         self.tiny = tiny
+        self.optimizer_steps: int = 0
 
         # 1. Build SpatialV2Config aligned to Qwen3.5-9B (or tiny 32L config)
         if tiny:
@@ -1594,11 +1743,16 @@ class SpatialV2Stage2Model(nn.Module):
         if freeze_qwen_vision:
             self.lm.model.visual.requires_grad_(False)
 
-        # 3. Frozen Scale Donor (`step-544` scale stability lock)
+        # 3. Optional verified scale donor lock (P1.9: zero dead stub when no explicit donor ckpt is supplied!)
+        has_donor_ckpt = scale_donor_ckpt is not None and str(scale_donor_ckpt) != ""
         self.scale_donor = ScaleDonorLock(
             hidden_dim=self.cfg.geo_heads.depth_hidden_dim,
             freeze=freeze_scale_donor,
+            enabled=has_donor_ckpt,
         )
+        if has_donor_ckpt:
+            assert scale_donor_ckpt is not None
+            self.scale_donor.load_donor_checkpoint(scale_donor_ckpt)
 
         # 4. Multi-View Correspondence Front-End (`arm_c_native`, `corresp_stem`, or `da3_nested`)
         d_lm = self.cfg.hidden_size
@@ -1641,6 +1795,7 @@ class SpatialV2Stage2Model(nn.Module):
                 gradient_checkpointing=gradient_checkpointing,
                 tiny=tiny,
                 allow_compact_fallback=allow_compact_fallback,
+                skip_pretrained_load=skip_pretrained_load,
             )
 
         # 4b. Zero-init gated residual slot cross-attention at LLM layers 16 & 24 (`use_geo_slots`)
@@ -1718,7 +1873,7 @@ class SpatialV2Stage2Model(nn.Module):
         self.enforce_gated_deltanet_fp32()
 
     def _recompute_fp32_rotary_inv_freq(self) -> None:
-        """Recompute exact fp32 `rotary_emb.inv_freq` and `visual.rotary_pos_emb.inv_freq` (zero BF16 drift)."""
+        """Recompute exact fp32 `inv_freq` AND `original_inv_freq` on text and vision rotary modules (P0.4)."""
         prev = torch.get_default_dtype()
         try:
             torch.set_default_dtype(torch.float32)
@@ -1727,6 +1882,10 @@ class SpatialV2Stage2Model(nn.Module):
             if rot is not None and hasattr(rot, "inv_freq"):
                 fresh_rot = type(rot)(config=lm_text.config)
                 rot.inv_freq = fresh_rot.inv_freq.to(device=rot.inv_freq.device, dtype=torch.float32)
+                if hasattr(rot, "original_inv_freq"):
+                    rot.original_inv_freq = fresh_rot.inv_freq.clone().to(
+                        device=rot.inv_freq.device, dtype=torch.float32
+                    )
             visual = self.lm.model.visual
             for attr in ("rotary_pos_emb", "rotary_emb"):
                 vrot = getattr(visual, attr, None)
@@ -1734,6 +1893,10 @@ class SpatialV2Stage2Model(nn.Module):
                     dim = int(vrot.inv_freq.numel() * 2)
                     fresh_vrot = type(vrot)(dim=dim)
                     vrot.inv_freq = fresh_vrot.inv_freq.to(device=vrot.inv_freq.device, dtype=torch.float32)
+                    if hasattr(vrot, "original_inv_freq"):
+                        vrot.original_inv_freq = fresh_vrot.inv_freq.clone().to(
+                            device=vrot.inv_freq.device, dtype=torch.float32
+                        )
         finally:
             torch.set_default_dtype(prev)
 
@@ -1784,7 +1947,7 @@ class SpatialV2Stage2Model(nn.Module):
             sca.set_gate_zero()
 
     def _snapshot_fp32_protected_tensors(self) -> Tuple[List[Tuple[nn.Module, str, torch.Tensor, bool]], List[Tuple[nn.Parameter, torch.Tensor]]]:
-        """Snapshot exact fp32 GatedDeltaNet params, rotary inv_freq buffers, and geometry params BEFORE dtype casts."""
+        """Snapshot exact fp32 GatedDeltaNet params, rotary inv_freq/original_inv_freq buffers, and geometry params."""
         saved: List[Tuple[nn.Module, str, torch.Tensor, bool]] = []
         lm_text = self.lm.model.language_model
         for layer in lm_text.layers:
@@ -1800,11 +1963,15 @@ class SpatialV2Stage2Model(nn.Module):
         for mod in (lm_text, self.lm.model.visual):
             for rot_attr in ("rotary_emb", "rotary_pos_emb"):
                 rot = getattr(mod, rot_attr, None)
-                if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
-                    saved.append((rot, "inv_freq", rot.inv_freq.data.float().clone(), False))
+                if rot is None:
+                    continue
+                for buf_attr in ("inv_freq", "original_inv_freq"):
+                    if hasattr(rot, buf_attr) and torch.is_tensor(getattr(rot, buf_attr)):
+                        saved.append((rot, buf_attr, getattr(rot, buf_attr).data.float().clone(), False))
         geo_saved: List[Tuple[nn.Parameter, torch.Tensor]] = []
-        if hasattr(self.frontend, "_snapshot_fp32_geometry"):
-            geo_saved = self.frontend._snapshot_fp32_geometry()
+        front = getattr(self, "frontend", None)
+        if front is not None and hasattr(front, "_snapshot_fp32_geometry"):
+            geo_saved = front._snapshot_fp32_geometry()
         return saved, geo_saved
 
     def _restore_fp32_protected_tensors(
@@ -1820,11 +1987,12 @@ class SpatialV2Stage2Model(nn.Module):
                 cur.data = restored
             else:
                 setattr(mod, attr, restored)
-        if geo_saved and hasattr(self.frontend, "_restore_fp32_geometry"):
-            self.frontend._restore_fp32_geometry(geo_saved)
+        front = getattr(self, "frontend", None)
+        if geo_saved and front is not None and hasattr(front, "_restore_fp32_geometry"):
+            front._restore_fp32_geometry(geo_saved)
 
     def enforce_gated_deltanet_fp32(self) -> "SpatialV2Stage2Model":
-        """Keep GatedDeltaNet `{A_log, dt_bias, norm.weight}`, rotary `inv_freq` (text & vision), and geometry heads in fp32."""
+        """Keep GatedDeltaNet `{A_log, dt_bias, norm.weight}`, rotary `inv_freq`/`original_inv_freq`, and geometry heads in fp32."""
         lm_text = self.lm.model.language_model
         for layer in lm_text.layers:
             lin = getattr(layer, "linear_attn", None)
@@ -1841,11 +2009,15 @@ class SpatialV2Stage2Model(nn.Module):
         for mod in (lm_text, self.lm.model.visual):
             for rot_attr in ("rotary_emb", "rotary_pos_emb"):
                 rot = getattr(mod, rot_attr, None)
-                if rot is not None and hasattr(rot, "inv_freq") and torch.is_tensor(rot.inv_freq):
-                    if rot.inv_freq.dtype != torch.float32:
-                        rot.inv_freq = rot.inv_freq.to(dtype=torch.float32)
-        if hasattr(self.frontend, "enforce_fp32_geometry"):
-            self.frontend.enforce_fp32_geometry()
+                if rot is None:
+                    continue
+                for buf_attr in ("inv_freq", "original_inv_freq"):
+                    buf = getattr(rot, buf_attr, None)
+                    if torch.is_tensor(buf) and buf.dtype != torch.float32:
+                        setattr(rot, buf_attr, buf.to(dtype=torch.float32))
+        front = getattr(self, "frontend", None)
+        if front is not None and hasattr(front, "enforce_fp32_geometry"):
+            front.enforce_fp32_geometry()
         return self
 
     def to(self, *args, **kwargs) -> "SpatialV2Stage2Model":
@@ -1981,6 +2153,8 @@ class SpatialV2Stage2Model(nn.Module):
         grid_thw = torch.tensor(
             [[1, h2, w2]] * (bsz * n_views), device=rgb_qwen.device, dtype=torch.long
         )
+        if hasattr(visual, "patch_embed") and hasattr(visual.patch_embed, "proj"):
+            x_blocks = x_blocks.to(dtype=visual.patch_embed.proj.weight.dtype)
         vis_out = visual(x_blocks, grid_thw=grid_thw)
         merged = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
         vis_base = merged.reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
@@ -1994,18 +2168,19 @@ class SpatialV2Stage2Model(nn.Module):
         h_vis: torch.Tensor,
         fine_geo: torch.Tensor,
         view_mask: torch.Tensor,
+        streaming_causal: bool = False,
     ) -> Stage2TapOutputs:
         h2, w2 = fine_geo.shape[2], fine_geo.shape[3]
-        pose_out = pose_head(h_cam, h_vis, view_mask=view_mask)
+        pose_out = pose_head(h_cam, h_vis, view_mask=view_mask, streaming_causal=streaming_causal)
         depth_out = depth_head(
             h_vis,
             fine_geo,
             log_fx_w=pose_out.log_fx_w,
             log_fy_h=pose_out.log_fy_h,
             view_mask=view_mask,
+            streaming_causal=streaming_causal,
         )
-        if self.freeze_scale_donor:
-            # Anchor scene scale bias to frozen step-544 scale donor reference (live frozen value, no *0.0 no-op)
+        if self.scale_donor.loaded and self.scale_donor.log_gamma_donor is not None:
             donor_shift = self.scale_donor.log_gamma_donor.to(depth_out.log_depth.dtype)
             depth_out.log_depth = depth_out.log_depth + donor_shift
             depth_out.depth = torch.exp(depth_out.log_depth.float()).to(depth_out.depth.dtype)
@@ -2019,15 +2194,20 @@ class SpatialV2Stage2Model(nn.Module):
         attention_mask: Optional[torch.Tensor],
         labels: Optional[torch.Tensor],
         prompt_attention_mask: Optional[torch.Tensor],
+        *,
+        is_training: bool = False,
+        allow_full_prompt_slots: bool = False,
     ) -> torch.Tensor:
-        """Compute strict prompt-only mask `[B, T]` bool excluding ALL assistant/answer tokens (`labels != -100`)."""
+        """Compute strict prompt-only mask `[B, T]` bool excluding ALL assistant/answer tokens (P0.5).
+
+        - When `labels is not None`: ALWAYS intersects any explicit `prompt_attention_mask` with the
+          strict pre-first-label mask `(~at_or_after_asst) & (labels == -100)` so an all-ones explicit
+          mask can NEVER override contradictory labels!
+        - When BOTH `labels is None` AND `prompt_attention_mask is None` during training: fails closed
+          (`ValueError`) unless `allow_full_prompt_slots=True` is passed explicitly.
+        """
         bsz, t_len = input_ids.shape
         device = input_ids.device
-        if prompt_attention_mask is not None:
-            mask = prompt_attention_mask.to(device=device).bool()
-            if attention_mask is not None:
-                mask = mask & attention_mask.to(device=device).bool()
-            return mask
         base_mask = (
             attention_mask.to(device=device).bool()
             if attention_mask is not None
@@ -2037,7 +2217,20 @@ class SpatialV2Stage2Model(nn.Module):
             lbl_text = labels[:, -t_len:].to(device=device) if labels.shape[1] >= t_len else labels.to(device=device)
             is_asst = lbl_text != -100
             at_or_after_asst = is_asst.long().cumsum(dim=-1) > 0
-            return base_mask & (~at_or_after_asst)
+            label_allowed = base_mask & (~at_or_after_asst) & (~is_asst)
+            if prompt_attention_mask is not None:
+                return prompt_attention_mask.to(device=device).bool() & label_allowed
+            return label_allowed
+
+        if prompt_attention_mask is not None:
+            return prompt_attention_mask.to(device=device).bool() & base_mask
+
+        if is_training and not allow_full_prompt_slots:
+            raise ValueError(
+                "Refusing to admit all text tokens into GeoControlSlots during training when both "
+                "`labels` and `prompt_attention_mask` are None (P0.5 gold-answer leakage guard). "
+                "Supply `labels`, `prompt_attention_mask`, or pass `allow_full_prompt_slots=True` explicitly."
+            )
         return base_mask
 
     def forward(
@@ -2065,6 +2258,7 @@ class SpatialV2Stage2Model(nn.Module):
         prev_state: Optional[GeoSlotStreamState] = None,
         streaming_causal: bool = False,
         return_action_distribution: bool = False,
+        allow_full_prompt_slots: bool = False,
     ) -> Stage2ForwardOutput | Tuple[Stage2ForwardOutput, torch.Tensor, Dict[str, torch.Tensor]]:
         bsz, n_views = rgb_qwen.shape[:2]
         device = rgb_qwen.device
@@ -2108,6 +2302,8 @@ class SpatialV2Stage2Model(nn.Module):
             attention_mask=attention_mask,
             labels=effective_labels,
             prompt_attention_mask=prompt_attention_mask,
+            is_training=bool(self.training and self.use_geo_slots),
+            allow_full_prompt_slots=allow_full_prompt_slots,
         )
         slot_text_embeds = text_embeds * slot_text_mask.unsqueeze(-1).to(text_embeds.dtype)
 
@@ -2253,6 +2449,7 @@ class SpatialV2Stage2Model(nn.Module):
                 front_out.h_vis_front,
                 front_out.fine_geo,
                 viewset.view_mask,
+                streaming_causal=streaming_causal,
             )
 
         llm_taps_vis: Dict[int, torch.Tensor] = {}
@@ -2272,6 +2469,7 @@ class SpatialV2Stage2Model(nn.Module):
                 h_tap_vis,
                 front_out.fine_geo,
                 viewset.view_mask,
+                streaming_causal=streaming_causal,
             )
 
         # 6. Optional VLA action distribution inference readout (zero external tool calls!)
@@ -2344,6 +2542,7 @@ class SpatialV2Stage2Model(nn.Module):
                 vla_base_mask=vla_base_mask,
                 vis_attn_bool=vis_attn_bool,
                 proprio=proprio,
+                t_goal=t_goal,
             )
             return out, loss, loss_dict
 
@@ -2518,6 +2717,7 @@ class SpatialV2Stage2Model(nn.Module):
         vla_base_mask: Optional[torch.Tensor] = None,
         vis_attn_bool: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
+        t_goal: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         metrics: Dict[str, torch.Tensor] = {}
         device = last_hidden.device
@@ -2691,14 +2891,15 @@ class SpatialV2Stage2Model(nn.Module):
                         raise ValueError(
                             f"flow_expert proprio shape {tuple(prop_src.shape)} != expected {(bsz_vla, self.cfg.flow_expert.proprio_dim)}"
                         )
-                    vla_taps, geo_toks, t_goal, flow_mem_mask = self._build_flow_expert_conditioning(
+                    eff_t_goal = t_goal if t_goal is not None else batch.get("t_goal")
+                    vla_taps, geo_toks, flow_t_goal, flow_mem_mask = self._build_flow_expert_conditioning(
                         tap_outputs=out.tap_outputs,
                         h_vis_front=out.frontend_out.h_vis_front,
                         last_hidden=last_hidden,
                         captured_taps=captured_taps,
                         vla_base_mask=vla_base_mask,
                         vis_attn_bool=vis_attn_bool,
-                        t_goal_override=batch.get("t_goal"),
+                        t_goal_override=eff_t_goal,
                     )
                     if has_any_vla_valid:
                         if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
@@ -2708,7 +2909,7 @@ class SpatialV2Stage2Model(nn.Module):
                                 proprio=prop_src[sel],
                                 backbone_taps={k: v[sel] for k, v in vla_taps.items()},
                                 geo_tokens=geo_toks[sel],
-                                t_goal=t_goal[sel],
+                                t_goal=flow_t_goal[sel],
                                 memory_mask=flow_mem_mask[sel] if flow_mem_mask is not None else None,
                                 detach_backbone=self.detach_vla_backbone,
                             )
@@ -2718,7 +2919,7 @@ class SpatialV2Stage2Model(nn.Module):
                                 proprio=prop_src,
                                 backbone_taps=vla_taps,
                                 geo_tokens=geo_toks,
-                                t_goal=t_goal,
+                                t_goal=flow_t_goal,
                                 memory_mask=flow_mem_mask,
                                 detach_backbone=self.detach_vla_backbone,
                             )
@@ -2728,7 +2929,7 @@ class SpatialV2Stage2Model(nn.Module):
                             proprio=prop_src,
                             backbone_taps=vla_taps,
                             geo_tokens=geo_toks,
-                            t_goal=t_goal,
+                            t_goal=flow_t_goal,
                             memory_mask=flow_mem_mask,
                             detach_backbone=self.detach_vla_backbone,
                         ) * 0.0
@@ -2904,29 +3105,44 @@ class SpatialV2Stage2Model(nn.Module):
             torch.float32 if rgb.dtype == torch.uint8 else rgb.dtype
         )
 
+        # P1.5: Compute `rgb_space="auto"` extrema STRICTLY over valid views and zero invalid pixels before scaling!
+        val_b = valid.to(device=rgb.device).bool() if valid is not None else None
+        if val_b is not None and bool(val_b.any().item()):
+            rgb_stats_src = rgb[val_b].detach()
+            rgb_clean = torch.where(val_b[:, :, None, None, None], rgb, torch.zeros_like(rgb))
+        elif val_b is not None:
+            rgb_stats_src = rgb.detach()
+            rgb_clean = torch.zeros_like(rgb)
+        else:
+            rgb_stats_src = rgb.detach()
+            rgb_clean = rgb
+
+        rgb_min_val = float(rgb_stats_src.min().item()) if rgb_space == "auto" else 0.0
+        rgb_max_val = float(rgb_stats_src.max().item()) if rgb_space == "auto" else 0.0
+
         if rgb.dtype == torch.uint8 or rgb_space in ("uint8", "uint8_255", "pixel_255") or (
             rgb_space == "auto"
-            and float(rgb.detach().min().item()) >= 0.0
-            and float(rgb.detach().max().item()) > 1.5
-            and float(rgb.detach().max().item()) <= 255.0
+            and rgb_min_val >= 0.0
+            and rgb_max_val > 1.5
+            and rgb_max_val <= 255.0
         ):
-            rgb_unit = rgb.float() / 255.0
+            rgb_unit = rgb_clean.float() / 255.0
             rgb_q_src = ((rgb_unit - qwen_mean) / qwen_std).to(out_dtype)
             rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
         elif rgb_space in ("unit", "unit_01") or (
-            rgb_space == "auto" and float(rgb.detach().min().item()) >= 0.0 and float(rgb.detach().max().item()) <= 1.0
+            rgb_space == "auto" and rgb_min_val >= 0.0 and rgb_max_val <= 1.0
         ):
-            rgb_unit = rgb.float()
+            rgb_unit = rgb_clean.float()
             rgb_q_src = ((rgb_unit - qwen_mean) / qwen_std).to(out_dtype)
             rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
         elif rgb_space == "qwen_norm":
-            rgb_q_src = rgb.to(out_dtype)
-            rgb_unit = (rgb.float() * qwen_std + qwen_mean).clamp(0.0, 1.0)
+            rgb_q_src = rgb_clean.to(out_dtype)
+            rgb_unit = (rgb_clean.float() * qwen_std + qwen_mean).clamp(0.0, 1.0)
             rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
         else:
             # `pre_normalized` or synthetic Gaussian inputs in auto mode: apply exact affine Qwen->ImageNet map for DA3
-            rgb_q_src = rgb.to(out_dtype)
-            rgb_d_src = ((rgb.float() * qwen_std + qwen_mean - img_mean) / img_std).to(out_dtype)
+            rgb_q_src = rgb_clean.to(out_dtype)
+            rgb_d_src = ((rgb_clean.float() * qwen_std + qwen_mean - img_mean) / img_std).to(out_dtype)
 
         # Auto-align rgb to Qwen (patch 16, merge 2 -> mult 32) and DA3 (patch 14, merge 2 -> mult 28) grids
         if h % 32 == 0 and w % 32 == 0:
@@ -3034,6 +3250,8 @@ class SpatialV2Stage2Model(nn.Module):
             "native_depth_cfg": asdict(self.native_depth_cfg),
             "geo_slots_cfg": asdict(self.geo_slots_cfg),
             "vla_head_cfg": asdict(self.vla_head_cfg),
+            "optimizer_steps": int(getattr(self, "optimizer_steps", 0)),
+            "scale_donor_loaded": bool(getattr(self.scale_donor, "loaded", False)),
             "requires_teacher_files": False,
         }
 

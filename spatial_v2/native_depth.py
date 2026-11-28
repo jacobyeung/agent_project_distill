@@ -641,7 +641,7 @@ class NativePoseScaleGravityHead(nn.Module):
         # Camera centers in canonical +Z-up world frame: C_i = -R_i^T t_i
         cam_centers = -torch.einsum("bnji,bnj->bni", rot_canon.float(), trans_canon.float())  # [B, N, 3]
         p_world_tmp = unproject_depth(zK, K_eff_fine, rot_canon, trans_canon)  # [B, N, H2, W2, 3]
-        w_floor = floor_prob.float() * vm_f[:, :, None, None]  # [B, N, H2, W2]
+        w_floor = torch.where(vm[:, :, None, None], floor_prob.float(), torch.zeros_like(floor_prob.float()))
         hw_area = float(h2 * w2)
 
         if streaming_causal and n_views > 1:
@@ -649,8 +649,10 @@ class NativePoseScaleGravityHead(nn.Module):
             b_arange = torch.arange(bsz, device=device)
             cum_valid = torch.cumsum(vm_f, dim=1)  # [B, N]
             w_floor_v = w_floor.sum(dim=(-2, -1))  # [B, N]
-            pz_floor_v = (p_world_tmp[..., 2] * w_floor).sum(dim=(-2, -1))  # [B, N]
-            cam_z_v = cam_centers[..., 2] * vm_f  # [B, N]
+            pz_floor_v = torch.where(
+                vm[:, :, None, None], p_world_tmp[..., 2] * w_floor, torch.zeros_like(w_floor)
+            ).sum(dim=(-2, -1))  # [B, N]
+            cam_z_v = torch.where(vm, cam_centers[..., 2], torch.zeros_like(cam_centers[..., 2]))  # [B, N]
 
             cum_w_floor = torch.cumsum(w_floor_v, dim=1)  # [B, N]
             cum_pz_floor = torch.cumsum(pz_floor_v, dim=1)  # [B, N]
@@ -689,7 +691,7 @@ class NativePoseScaleGravityHead(nn.Module):
             if fk_baseline_m is not None:
                 fk_t = fk_baseline_m.float()
                 if fk_t.ndim == 2 and fk_t.shape == (bsz, n_views):
-                    fk_prefix = fk_t
+                    fk_prefix = torch.where(vm, fk_t, torch.zeros_like(fk_t))
                 else:
                     # A single clip-level final baseline is only known at the final view (t = N-1);
                     # never leak future end-of-clip baseline into earlier prefixes t < N-1!
@@ -700,7 +702,15 @@ class NativePoseScaleGravityHead(nn.Module):
             if cam_height_m is not None:
                 ch_t = cam_height_m.float()
                 if ch_t.ndim == 2 and ch_t.shape == (bsz, n_views):
-                    ch_prefix = ch_t
+                    # NaN-safe prefix mean over valid finite heights (never lets masked NaN poison valid views, P1.3)
+                    ch_ok = vm & torch.isfinite(ch_t)
+                    ch_safe = torch.where(ch_ok, ch_t, torch.zeros_like(ch_t))
+                    ch_cum_cnt = torch.cumsum(ch_ok.float(), dim=1)
+                    ch_prefix = torch.where(
+                        ch_cum_cnt > 0.5,
+                        torch.cumsum(ch_safe, dim=1) / ch_cum_cnt.clamp_min(1.0),
+                        torch.zeros_like(ch_safe),
+                    )
                 else:
                     ch_prefix = ch_t.view(bsz, 1).expand(bsz, n_views)
 
@@ -734,8 +744,10 @@ class NativePoseScaleGravityHead(nn.Module):
             w_floor_sum / (valid_view_count.clamp_min(1.0) * hw_area),
             torch.zeros((bsz,), device=device, dtype=torch.float32),
         )
-        floor_z = (p_world_tmp[..., 2] * w_floor).sum(dim=(1, 2, 3)) / w_floor_sum.clamp_min(1e-4)
-        cam_z_mean = (cam_centers[..., 2] * vm_f).sum(dim=1) / valid_view_count.clamp_min(1.0)
+        pz_floor_safe = torch.where(vm[:, :, None, None], p_world_tmp[..., 2] * w_floor, torch.zeros_like(w_floor))
+        floor_z = pz_floor_safe.sum(dim=(1, 2, 3)) / w_floor_sum.clamp_min(1e-4)
+        cam_z_safe = torch.where(vm, cam_centers[..., 2], torch.zeros_like(cam_centers[..., 2]))
+        cam_z_mean = cam_z_safe.sum(dim=1) / valid_view_count.clamp_min(1.0)
         pred_cam_height_raw = cam_z_mean - floor_z
 
         fk_b = None
@@ -746,7 +758,15 @@ class NativePoseScaleGravityHead(nn.Module):
         if cam_height_m is not None:
             ch_t = cam_height_m.float()
             if ch_t.ndim == 2 and ch_t.shape == (bsz, n_views):
-                ch_b = (ch_t * vm_f).sum(dim=1) / valid_view_count.clamp_min(1.0)
+                # P1.3: strictly mask NaNs via torch.where BEFORE summing (0 * NaN == NaN would poison valid views!)
+                ch_ok = vm & torch.isfinite(ch_t)
+                ch_safe = torch.where(ch_ok, ch_t, torch.zeros_like(ch_t))
+                ch_cnt = ch_ok.float().sum(dim=1)
+                ch_b = torch.where(
+                    ch_cnt > 0.5,
+                    ch_safe.sum(dim=1) / ch_cnt.clamp_min(1.0),
+                    torch.zeros((bsz,), device=device, dtype=torch.float32),
+                )
             else:
                 ch_b = ch_t.view(bsz)
 
@@ -949,28 +969,26 @@ class NativePoseScaleGravityHead(nn.Module):
         plucker_fine = compute_plucker_rays(K_eff_fine, rot_canon, trans_final, h2, w2)
         plucker_merged = compute_plucker_rays(K_eff_merged, rot_canon, trans_final, hm, wm)
 
-        # 8. Exact final log-depth decomposition including BOTH focal_ratio AND s_anchor:
-        #    d_shape + mu_view_final + log_gamma_final == log(z0) + log(focal_ratio) + log(s_anchor)
-        log_focal = torch.log(focal_ratio.clamp(min=1e-4))  # [B, N]
-        log_anc = torch.log(s_anchor.clamp(min=1e-4))
-        delta_total = log_focal + (log_anc if log_anc.ndim == 2 else log_anc[:, None])  # [B, N]
+        # 8. Exact final log-depth decomposition including BOTH focal_ratio AND s_anchor AND clamping saturation:
+        #    Re-projecting the clamped log_z_final guarantees that
+        #    `d_shape + mu_view + log_gamma_scene == log_depth` holds IDENTICALLY on every valid view
+        #    (even when z_final hits min_depth or max_depth, P1.2) while preserving strict prefix causality!
+        log_z_final = torch.log(z_final.clamp(min=self.cfg.min_depth, max=self.cfg.max_depth))
+        view_means = log_z_final.mean(dim=(-2, -1))  # [B, N]
+        d_shape_final = log_z_final - view_means[:, :, None, None]  # zero-mean per view even at saturation!
 
         if streaming_causal and n_views > 1:
-            # Strictly causal: anchor scene term at first valid view and put per-view prefix delta in mu_view
-            delta_ref = delta_total[b_arange, ref_idx]  # [B]
-            log_gamma_final = depth_out_z0.log_gamma_scene + delta_ref
-            mu_view_final = depth_out_z0.mu_view + (delta_total - delta_ref[:, None])
+            log_gamma_final = view_means[b_arange, ref_idx]  # [B], strictly causal (anchored at first valid view)
+            mu_view_final = (view_means - log_gamma_final[:, None]) * vm_f  # [B, N]
         else:
-            delta_mean = (delta_total * vm_f).sum(dim=1) / vm_f.sum(dim=1).clamp_min(1.0)  # [B]
-            delta_view = (delta_total - delta_mean[:, None]) * vm_f  # [B, N]
-            log_gamma_final = depth_out_z0.log_gamma_scene + delta_mean
-            mu_view_final = depth_out_z0.mu_view + delta_view
+            valid_mean_safe = torch.where(vm, view_means, torch.zeros_like(view_means))
+            log_gamma_final = valid_mean_safe.sum(dim=1) / vm_f.sum(dim=1).clamp_min(1.0)  # [B]
+            mu_view_final = (view_means - log_gamma_final[:, None]) * vm_f  # [B, N]
 
-        log_z_final = torch.log(z_final.clamp(min=self.cfg.min_depth, max=self.cfg.max_depth))
         depth_out_final = GeoDepthOutput(
             log_depth=log_z_final,
             depth=z_final,
-            d_shape=depth_out_z0.d_shape,
+            d_shape=d_shape_final,
             mu_view=mu_view_final,
             log_gamma_scene=log_gamma_final,
             log_var_depth=depth_out_z0.log_var_depth,

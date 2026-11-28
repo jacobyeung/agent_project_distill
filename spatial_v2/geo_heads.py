@@ -279,10 +279,27 @@ class _CrossFrameDepthBlock(nn.Module):
         self.attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
         self.mlp = nn.Sequential(RMSNorm(dim), nn.Linear(dim, dim * 2), nn.GELU(), nn.Linear(dim * 2, dim))
 
-    def forward(self, x_views: torch.Tensor, key_padding_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x_views: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        attn_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         # x_views: [B, N, D]
         h = self.norm(x_views)
-        attn_out, _ = self.attn(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)
+        if attn_mask is not None:
+            attn_out, _ = self.attn(h, h, h, attn_mask=attn_mask, need_weights=False)
+        elif key_padding_mask is not None:
+            all_masked = key_padding_mask.all(dim=1)
+            if bool(all_masked.any()):
+                safe_kpm = key_padding_mask.clone()
+                safe_kpm[all_masked, 0] = False
+                attn_out, _ = self.attn(h, h, h, key_padding_mask=safe_kpm, need_weights=False)
+                attn_out = attn_out * (~all_masked).to(attn_out.dtype)[:, None, None]
+            else:
+                attn_out, _ = self.attn(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)
+        else:
+            attn_out, _ = self.attn(h, h, h, need_weights=False)
         x_views = x_views + attn_out
         return x_views + self.mlp(x_views)
 
@@ -322,9 +339,17 @@ class GeoDepthHead(nn.Module):
         log_fx_w: Optional[torch.Tensor] = None,
         log_fy_h: Optional[torch.Tensor] = None,
         view_mask: Optional[torch.Tensor] = None,
+        streaming_causal: bool = False,
     ) -> GeoDepthOutput:
         bsz, n_views, hm, wm, _ = h_vis.shape
         _, _, h_out, w_out, _ = fine_geo.shape
+        device = h_vis.device
+        vm_b = (
+            view_mask.to(device=device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        )
+
         lm_feat = self.lm_proj(h_vis).reshape(bsz * n_views, hm, wm, -1).permute(0, 3, 1, 2)
         if (hm, wm) != (h_out, w_out):
             lm_feat = F.interpolate(lm_feat, size=(h_out, w_out), mode="bilinear", align_corners=False)
@@ -335,12 +360,22 @@ class GeoDepthHead(nn.Module):
             gamma, beta = self.fov_film(fov_in).chunk(2, dim=-1)
             feat = feat * (1.0 + gamma[:, :, None, None]) + beta[:, :, None, None]
 
-        # Cross-frame global context conditioning
+        # Cross-frame global context conditioning (strictly prefix-causal when streaming_causal=True, P1.1)
         if self.cross_blocks:
             ctx = feat.mean(dim=(-2, -1)).reshape(bsz, n_views, -1)
-            pad_m = (~view_mask) if view_mask is not None else None
-            for blk in self.cross_blocks:
-                ctx = blk(ctx, key_padding_mask=pad_m)
+            if streaming_causal and n_views > 1:
+                idx = torch.arange(n_views, device=device)
+                causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [N, N]: k <= q
+                allowed = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)  # [B, N, N]
+                eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
+                allowed = torch.where(allowed.any(dim=-1, keepdim=True), allowed, eye_n)
+                attn_mask_3d = (~allowed).repeat_interleave(self.cfg.depth_num_heads, dim=0)
+                for blk in self.cross_blocks:
+                    ctx = blk(ctx, key_padding_mask=None, attn_mask=attn_mask_3d)
+            else:
+                pad_m = (~vm_b) if view_mask is not None else None
+                for blk in self.cross_blocks:
+                    ctx = blk(ctx, key_padding_mask=pad_m)
             feat = feat + ctx.reshape(bsz * n_views, -1, 1, 1)
 
         feat = self.conv_trunk(feat)
@@ -349,25 +384,37 @@ class GeoDepthHead(nn.Module):
 
         pooled = feat.mean(dim=(-2, -1)).reshape(bsz, n_views, -1)
         mu_raw = self.view_shift_head(pooled).squeeze(-1)
-        if n_views > 1:
-            if view_mask is not None:
-                vm = view_mask.to(mu_raw.dtype)
-                mu_view = (mu_raw - (mu_raw * vm).sum(1, keepdim=True) / vm.sum(1, keepdim=True).clamp_min(1.0)) * vm
-            else:
-                mu_view = mu_raw - mu_raw.mean(dim=1, keepdim=True)
-        else:
-            mu_view = torch.zeros_like(mu_raw)
+        vm = vm_b.to(mu_raw.dtype)
 
-        scene_pool = (
-            (pooled * view_mask.to(pooled.dtype).unsqueeze(-1)).sum(1)
-            / view_mask.to(pooled.dtype).sum(1, keepdim=True).clamp_min(1.0)
-            if view_mask is not None
-            else pooled.mean(dim=1)
-        )
-        log_gamma_scene = self.scene_scale_head(scene_pool).squeeze(-1) + self.log_gamma_bias.to(scene_pool.dtype)
-        log_depth = (d_shape + mu_view[:, :, None, None] + log_gamma_scene[:, None, None, None]).clamp(
-            self.cfg.min_log_depth, self.cfg.max_log_depth
-        )
+        if streaming_causal and n_views > 1:
+            # Strictly prefix-causal pooling for mu_view and scene scale (P1.1)
+            cum_w = torch.cumsum(vm, dim=1).clamp_min(1.0)  # [B, N]
+            prefix_mu = torch.cumsum(mu_raw * vm, dim=1) / cum_w
+            mu_base = (mu_raw - prefix_mu) * vm
+            prefix_pool = torch.cumsum(pooled * vm.unsqueeze(-1), dim=1) / cum_w.unsqueeze(-1)
+            log_gamma_per_view = self.scene_scale_head(prefix_pool).squeeze(-1) + self.log_gamma_bias.to(pooled.dtype)
+            ref_idx = vm_b.long().argmax(dim=1)
+            log_gamma_scene = log_gamma_per_view[torch.arange(bsz, device=device), ref_idx]
+            mu_view = mu_base + (log_gamma_per_view - log_gamma_scene[:, None]) * vm
+            log_depth_raw = d_shape + mu_base[:, :, None, None] + log_gamma_per_view[:, :, None, None]
+        else:
+            if n_views > 1:
+                if view_mask is not None:
+                    mu_view = (mu_raw - (mu_raw * vm).sum(1, keepdim=True) / vm.sum(1, keepdim=True).clamp_min(1.0)) * vm
+                else:
+                    mu_view = mu_raw - mu_raw.mean(dim=1, keepdim=True)
+            else:
+                mu_view = torch.zeros_like(mu_raw)
+
+            scene_pool = (
+                (pooled * vm.unsqueeze(-1)).sum(1) / vm.sum(1, keepdim=True).clamp_min(1.0)
+                if view_mask is not None
+                else pooled.mean(dim=1)
+            )
+            log_gamma_scene = self.scene_scale_head(scene_pool).squeeze(-1) + self.log_gamma_bias.to(scene_pool.dtype)
+            log_depth_raw = d_shape + mu_view[:, :, None, None] + log_gamma_scene[:, None, None, None]
+
+        log_depth = log_depth_raw.clamp(self.cfg.min_log_depth, self.cfg.max_log_depth)
         log_var_depth = self.logvar_head(feat).reshape(bsz, n_views, h_out, w_out).clamp(
             self.cfg.min_log_var, self.cfg.max_log_var
         )
@@ -393,7 +440,7 @@ class GeoDepthHead(nn.Module):
 
 
 class GeoPoseHead(nn.Module):
-    """Bidirectional N-view pose head predicting 6D rot, trans, gravity, FoV, cov & Plucker rays."""
+    """Bidirectional (or prefix-causal when streaming_causal=True) N-view pose head."""
 
     def __init__(self, cfg: GeoHeadsConfig, lm_hidden_size: int) -> None:
         super().__init__()
@@ -415,12 +462,41 @@ class GeoPoseHead(nn.Module):
         self.plucker_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 6))
 
     def forward(
-        self, h_cam: torch.Tensor, h_vis: torch.Tensor, view_mask: Optional[torch.Tensor] = None
+        self,
+        h_cam: torch.Tensor,
+        h_vis: torch.Tensor,
+        view_mask: Optional[torch.Tensor] = None,
+        streaming_causal: bool = False,
     ) -> GeoPoseOutput:
         bsz, n_views = h_vis.shape[:2]
+        device = h_vis.device
         vis_proj = self.vis_proj(h_vis)
         x = self.in_norm(self.cam_proj(h_cam) + vis_proj.mean(dim=(2, 3)))
-        h = self.out_norm(self.trunk(x, src_key_padding_mask=(~view_mask) if view_mask is not None else None))
+        vm_b = (
+            view_mask.to(device=device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        )
+        if streaming_causal and n_views > 1:
+            idx = torch.arange(n_views, device=device)
+            causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)
+            allowed = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)
+            eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
+            allowed = torch.where(allowed.any(dim=-1, keepdim=True), allowed, eye_n)
+            mask_3d = (~allowed).repeat_interleave(self.cfg.pose_num_heads, dim=0)
+            h = self.out_norm(self.trunk(x, mask=mask_3d))
+        elif view_mask is not None:
+            pad_m = ~vm_b
+            all_masked = pad_m.all(dim=1)
+            if bool(all_masked.any()):
+                safe_pad = pad_m.clone()
+                safe_pad[all_masked, 0] = False
+                h = self.out_norm(self.trunk(x, src_key_padding_mask=safe_pad))
+                h = h * (~all_masked).to(h.dtype)[:, None, None]
+            else:
+                h = self.out_norm(self.trunk(x, src_key_padding_mask=pad_m))
+        else:
+            h = self.out_norm(self.trunk(x))
 
         state = torch.zeros((bsz, n_views, self.state_dim), device=h.device, dtype=h.dtype)
         state[..., 0], state[..., 4], state[..., 11] = 1.0, 1.0, 1.0

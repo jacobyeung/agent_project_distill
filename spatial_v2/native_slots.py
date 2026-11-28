@@ -400,16 +400,35 @@ class GeoControlSlots(nn.Module):
         vm = torch.ones((bsz, n_views), dtype=torch.bool, device=device) if view_mask is None else view_mask.bool()
         vm_f = vm.float()
 
-        # Guard overlapping streaming windows against future-state leakage from prev_state
+        # Fail-closed guard against overlapping / non-finite streaming windows (P1.1)
         cur_last_ts: Optional[torch.Tensor] = None
+        if streaming_causal and prev_state is not None:
+            if prev_state.last_timestamp is None:
+                raise ValueError(
+                    "Causal streaming with prev_state requires a finite prev_state.last_timestamp (got None); "
+                    "refusing to blend unverified state into current window."
+                )
+            prev_ts = prev_state.last_timestamp.to(device=device, dtype=torch.float32).view(bsz)
+            if not bool(torch.isfinite(prev_ts).all()):
+                raise ValueError(
+                    f"Non-finite prev_state.last_timestamp rejected in causal streaming mode: {prev_ts.tolist()}"
+                )
+            if timestamps is None:
+                raise ValueError(
+                    "Causal streaming with prev_state requires explicit finite timestamps to verify non-overlapping window ordering."
+                )
+
         if timestamps is not None:
             ts_f = timestamps.float()
             if ts_f.ndim == 2 and ts_f.shape == (bsz, n_views):
-                if (
-                    streaming_causal
-                    and prev_state is not None
-                    and prev_state.last_timestamp is not None
-                ):
+                if streaming_causal and bool(vm.any()):
+                    valid_ts_vals = ts_f[vm]
+                    if not bool(torch.isfinite(valid_ts_vals).all()):
+                        raise ValueError(
+                            "Non-finite timestamp detected on a valid frame in causal streaming mode; failing closed."
+                        )
+                if streaming_causal and prev_state is not None:
+                    assert prev_state.last_timestamp is not None
                     prev_ts = prev_state.last_timestamp.to(device=device, dtype=torch.float32).view(bsz)
                     # Check earliest valid timestamp in current window
                     inf_pos = torch.full_like(ts_f, float("inf"))
@@ -429,6 +448,10 @@ class GeoControlSlots(nn.Module):
                     prev_state.last_timestamp.to(device=device, dtype=torch.float32)
                     if (prev_state is not None and prev_state.last_timestamp is not None)
                     else torch.zeros((bsz,), device=device, dtype=torch.float32),
+                )
+            elif streaming_causal and prev_state is not None:
+                raise ValueError(
+                    f"Causal streaming with prev_state requires timestamps of shape {(bsz, n_views)}, got {tuple(ts_f.shape)}"
                 )
 
         # 1. Shallow high-res RGB stem [B, N, C_stem, H/2, W/2]

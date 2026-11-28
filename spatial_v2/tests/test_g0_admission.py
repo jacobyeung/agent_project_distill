@@ -154,6 +154,7 @@ def test_action_loss_only_full_gradient_flow() -> None:
             rgb_da3=batch["rgb_da3"],
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             labels=None,
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
@@ -189,6 +190,7 @@ def test_action_loss_only_full_gradient_flow() -> None:
             rgb_da3=batch["rgb_da3"],
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             labels=None,
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
@@ -592,7 +594,7 @@ def test_strict_join_and_no_privileged_tokens() -> None:
         # Verify truncated answer is loudly rejected!
         with pytest.raises(ValueError, match="(?i)truncated"):
             encode_e05_epistemic_trace(
-                prompt="In meters, compute distance between chair and table.",
+                prompt="In meters, compute distance between chair and table. " * 6,
                 trace_turns=[{"think": "Locate objects in canonical coordinates. " * 12, "answer": "1.42"}],
                 max_seq_len=20,
                 tokenizer=hf_tok,
@@ -2306,21 +2308,715 @@ def test_p1_10_fast_eval_trained_bundle_vs_untrained_flag_and_separate_latency()
         assert res_untrained["da3_metric_exported"] is False
         assert "raw_latency_batch1_ms" in res_untrained and "fovfix_latency_batch1_ms" in res_untrained
 
-        # 2. With exported consolidated bundle_dir -> heads_trained=True, cold-loaded offline!
+        # 2. Freshly initialized exported bundle (optimizer_steps=0) MUST report heads_trained=False (P1.10)!
         model = SpatialV2(frontend="arm_c_native", use_geo_slots=False, vla_head_mode="none", tiny=True).eval()
-        bundle_dir = Path(tmpdir) / "bundle_eval"
+        bundle_untrained = Path(tmpdir) / "bundle_untrained"
         tok = _build_offline_hf_tokenizer(Path(tmpdir) / "tok_eval")
-        export_consolidated_bundle(bundle_dir=bundle_dir, model=model, tokenizer=tok)
+        export_consolidated_bundle(bundle_dir=bundle_untrained, model=model, tokenizer=tok)
+
+        res_bundle_untrained = eval_habitat_e0_fov(
+            device=torch.device("cpu"),
+            npz_path=npz_path,
+            bundle_dir=bundle_untrained,
+            grid_size=4,
+            max_episodes=2,
+            offline=True,
+        )
+        assert res_bundle_untrained["heads_trained"] is False
+        assert res_bundle_untrained["optimizer_steps"] == 0
+
+        # 3. Exported bundle after >= 1 optimizer step (optimizer_steps=1) reports heads_trained=True!
+        model.optimizer_steps = 1
+        bundle_trained = Path(tmpdir) / "bundle_trained"
+        export_consolidated_bundle(bundle_dir=bundle_trained, model=model, tokenizer=tok, optimizer_steps=1)
 
         res_trained = eval_habitat_e0_fov(
             device=torch.device("cpu"),
             npz_path=npz_path,
-            bundle_dir=bundle_dir,
+            bundle_dir=bundle_trained,
             grid_size=4,
             max_episodes=2,
             offline=True,
         )
         assert res_trained["heads_trained"] is True
+        assert res_trained["optimizer_steps"] == 1
         assert res_trained["da3_metric_exported"] is False
-        assert str(bundle_dir) in str(res_trained["weights_source"])
+        assert str(bundle_trained) in str(res_trained["weights_source"])
+
+
+# ---------------------------------------------------------------------------
+# G0-v3 Remediation Tests (Closing ALL audit_g0_v2_astra.md Findings)
+# ---------------------------------------------------------------------------
+
+
+def _build_byte_level_hf_tokenizer(save_dir: Path) -> object:
+    """Build a fast offline byte-level BPE HF tokenizer that encodes/decodes arbitrary ASCII losslessly."""
+    from tokenizers import Tokenizer, decoders, pre_tokenizers
+    from tokenizers.models import BPE
+    from tokenizers.trainers import BpeTrainer
+    from transformers import PreTrainedTokenizerFast
+
+    tok = Tokenizer(BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    trainer = BpeTrainer(
+        vocab_size=512,
+        special_tokens=["<pad>", "<unk>", "<|im_start|>", "<|im_end|>", "<answer>", "</answer>"],
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(
+        [
+            "In meters, compute the distance between the chair and table. 1.42 0.85 true false left right.",
+            "How many objects are visible in this room? Estimate size and direction.",
+        ],
+        trainer=trainer,
+    )
+    hf_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="<unk>",
+        pad_token="<pad>",
+        eos_token="<|im_end|>",
+        chat_template=(
+            "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+        ),
+    )
+    save_dir.mkdir(parents=True, exist_ok=True)
+    hf_tok.save_pretrained(str(save_dir))
+    return load_checkpoint_tokenizer(save_dir)
+
+
+def _fsdp2_two_rank_worker(rank: int, world_size: int, port: int, out_dir_str: str, result_path_str: str) -> None:
+    """Real 2-rank gloo FSDP2 worker verifying collective-order safety, unsharded conv1d, FP32-master AdamW, & export."""
+    import json
+    import math
+    import os
+    import torch.distributed as dist
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+    from torch.distributed.tensor import DTensor
+    from spatial_v2.stage2_model import SpatialV2Stage2Model, apply_fsdp2_mixed_precision
+    from spatial_v2.train_stage2 import export_consolidated_bundle, seed_everything
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        # Identical single-seed init BEFORE model creation & sharding!
+        seed_everything(20261128)
+        model = SpatialV2Stage2Model(
+            frontend="arm_c_native",
+            teacher_dim=64,
+            use_geo_slots=True,
+            vla_head_mode="none",
+            gradient_checkpointing=False,
+            tiny=True,
+            param_dtype=torch.float32,
+        )
+        # Attach a simulated fused causal_conv1d_fn on layer 0's linear_attn to prove conv1d.weight is NEVER a DTensor!
+        lin0 = model.lm.model.language_model.layers[0].linear_attn
+        conv_probe = {"called": False, "is_dtensor": None, "x_dtype": None, "w_dtype": None, "alog_dtype": None}
+
+        def _sim_causal_conv1d_fn(x, weight, bias=None, activation="silu", seq_idx=None):
+            conv_probe["called"] = True
+            conv_probe["is_dtensor"] = isinstance(weight, DTensor)
+            conv_probe["x_dtype"] = str(x.dtype)
+            conv_probe["w_dtype"] = str(weight.dtype)
+            conv_probe["alog_dtype"] = str(lin0.A_log.dtype)
+            assert not isinstance(weight, DTensor), "causal_conv1d_fn received sharded DTensor weight!"
+            assert x.dtype == weight.dtype, f"causal_conv1d_fn dtype mismatch: x={x.dtype}, w={weight.dtype}"
+            w_3d = weight.unsqueeze(1)
+            k = w_3d.shape[-1]
+            y = torch.nn.functional.conv1d(x, w_3d, bias=bias, padding=k - 1, groups=w_3d.shape[0])[..., : x.shape[-1]]
+            return torch.nn.functional.silu(y)
+
+        lin0.causal_conv1d_fn = _sim_causal_conv1d_fn
+
+        apply_fsdp2_mixed_precision(model)
+        model.train()
+
+        # Verify FP32 master weight storage BEFORE optimizer step
+        sd_before = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+        w_mlp_before = sd_before["lm.model.language_model.layers.0.mlp.down_proj.weight"].clone() if rank == 0 else None
+        w_conv_before = sd_before["lm.model.language_model.layers.0.linear_attn.conv1d.weight"].clone() if rank == 0 else None
+        w_alog_before = sd_before["lm.model.language_model.layers.0.linear_attn.A_log"].clone() if rank == 0 else None
+
+        # Rank 0 gets ALL-VALID batch (B=2); Rank 1 gets MIXED MASKED (1 partial + 1 ALL-INVALID) batch (B=2)!
+        seed_everything(20261128 + rank)
+        batch, teacher_feats = build_synthetic_stage2_batch(
+            batch_size=2,
+            num_views=2,
+            grid_h=8,
+            grid_w=8,
+            seq_len=24,
+            vocab_size=1024,
+            teacher_dim=64,
+            has_4d_teacher=False,
+            seed=900 + rank,
+            dtype=torch.bfloat16,
+        )
+        if rank == 1:
+            batch["view_mask"] = torch.tensor([[True, False], [False, False]], dtype=torch.bool)
+        else:
+            batch["view_mask"] = torch.tensor([[True, True], [True, True]], dtype=torch.bool)
+
+        param_groups = model.build_param_groups(lm_lr=1e-5, frontend_lr=1e-5, head_lr=1e-5, weight_decay=0.0)
+        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
+        optimizer.zero_grad(set_to_none=True)
+
+        _, loss, loss_dict = model(
+            rgb_qwen=batch["rgb_qwen"],
+            rgb_da3=batch["rgb_da3"],
+            input_ids=batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            labels=batch["labels"],
+            timestamps=batch["timestamps"],
+            view_mask=batch["view_mask"],
+            batch=batch,
+            teacher_feats=teacher_feats,
+            return_logits=False,
+        )
+        assert torch.isfinite(loss), f"Rank {rank} non-finite loss: {loss}"
+        loss.backward()
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0).item())
+        assert math.isfinite(grad_norm) and grad_norm > 0.0, f"Rank {rank} invalid grad_norm={grad_norm}"
+        optimizer.step()
+        model.optimizer_steps = 1
+
+        # All-rank consolidated export (must NOT hang!)
+        export_info = export_consolidated_bundle(
+            bundle_dir=Path(out_dir_str) / "fsdp2_bundle",
+            model=model,
+            is_dist=True,
+            sharding="fsdp2",
+            rank=rank,
+            optimizer_steps=1,
+        )
+
+        sd_after = get_model_state_dict(model, options=StateDictOptions(full_state_dict=True, cpu_offload=True))
+        if rank == 0:
+            assert w_mlp_before is not None and w_conv_before is not None and w_alog_before is not None
+            mlp_delta = float((sd_after["lm.model.language_model.layers.0.mlp.down_proj.weight"] - w_mlp_before).abs().max().item())
+            conv_delta = float((sd_after["lm.model.language_model.layers.0.linear_attn.conv1d.weight"] - w_conv_before).abs().max().item())
+            alog_delta = float((sd_after["lm.model.language_model.layers.0.linear_attn.A_log"] - w_alog_before).abs().max().item())
+            payload = {
+                "status": "PASS",
+                "conv_probe": conv_probe,
+                "w_mlp_storage_dtype": str(w_mlp_before.dtype),
+                "mlp_delta_lr1e5": mlp_delta,
+                "conv_delta_lr1e5": conv_delta,
+                "alog_delta_lr1e5": alog_delta,
+                "grad_norm": grad_norm,
+                "loss": float(loss.item()),
+                "export_info": export_info,
+            }
+            Path(result_path_str).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_g0_v3_two_rank_fsdp2_collective_order_conv1d_and_fp32_master_adamw() -> None:
+    """G0-v3 P0: Real 2-rank gloo FSDP2 test — asymmetric view_mask collective safety, unsharded conv1d, FP32-master lr=1e-5 update & export."""
+    import json
+    import socket
+    import torch.multiprocessing as mp
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        res_path = Path(tmpdir) / "fsdp2_2rank_result.json"
+        mp.spawn(_fsdp2_two_rank_worker, args=(2, port, tmpdir, str(res_path)), nprocs=2, join=True)
+        assert res_path.is_file()
+        res = json.loads(res_path.read_text(encoding="utf-8"))
+        assert res["status"] == "PASS"
+        assert res["conv_probe"]["called"] is True
+        assert res["conv_probe"]["is_dtensor"] is False
+        assert res["conv_probe"]["alog_dtype"] == "torch.float32"
+        assert res["w_mlp_storage_dtype"] == "torch.float32"
+        # At lr=1e-5, BF16 storage (~3.9e-3 ULP near 0.5) would round updates to 0.0; FP32 master weights MUST move!
+        assert res["mlp_delta_lr1e5"] > 1e-7, f"FP32 master LM weight failed to update at lr=1e-5: {res}"
+        assert res["conv_delta_lr1e5"] > 1e-7, f"conv1d weight failed to update at lr=1e-5: {res}"
+        assert res["alog_delta_lr1e5"] > 1e-7, f"A_log failed to update at lr=1e-5: {res}"
+
+        # Cold-load the 2-rank FSDP2 exported bundle offline and verify optimizer_steps & 72 FP32 params!
+        reloaded, meta = cold_load_consolidated_bundle(Path(tmpdir) / "fsdp2_bundle", device="cpu", offline=True)
+        assert meta["verified_fp32_count"] == 72
+        assert meta["model_config"]["optimizer_steps"] == 1
+        assert reloaded.verify_fp32_deltanet(expected_count=72)[0] == 72
+
+
+def test_g0_v3_real_e05_v2_exact_join_and_zero_tool_telemetry() -> None:
+    """G0-v3 P0.6 & P0.7: Real E05 v2_s3_traces.jsonl produces 2,500 legal supervised QA rows with ZERO tool telemetry."""
+    import json
+    from spatial_v2.stage2_data import (
+        assert_no_tool_telemetry,
+        encode_e05_student_qa,
+        verify_e05_v2_capture_join,
+    )
+
+    # 1. Fail-closed telemetry scanner rejects tool prose from real v2_s3 lines 1, 2, 22
+    for bad_text in (
+        "Target s104 has parallax 16.76 deg and reprojection error 0.013.",
+        "Measured bearing 83.61 from s102 in <geo>call</geo>.",
+        "<think>Check f12 obb_lwh</think><answer>1.2</answer>",
+    ):
+        with pytest.raises(ValueError, match="(?i)telemetry|privileged"):
+            assert_no_tool_telemetry(bad_text)
+
+    real_v2_s3 = Path("/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_traces.jsonl")
+    if not real_v2_s3.is_file():
+        pytest.skip("Real v2_s3_traces.jsonl not present on this host")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tok = _build_byte_level_hf_tokenizer(Path(tmpdir) / "bpe_tok")
+
+        ds = Stage2SpatialDataset(
+            split="train",
+            num_views=8,
+            grid_h=8,
+            grid_w=8,
+            max_seq_len=256,
+            e05_jsonl=real_v2_s3,
+            tokenizer=tok,
+            allow_surrogate_tokenizer=False,
+        )
+        # Main-process deterministic join_stats populated at __init__ BEFORE DataLoader workers spawn!
+        assert ds.join_stats["total_e05_rows"] == 2500
+        assert ds.join_stats["matched"] == 2500, f"Expected all 2500 real v2_s3 rows to match cleanly, got {ds.join_stats}"
+        assert ds.join_stats["rejected"] == 0
+        assert ds.join_stats["matched_captures"] > 0
+
+        # Verify ALL 2,500 matched rows encode cleanly with ZERO tool telemetry in wire_text, input_ids, & labels!
+        checked_rows = 0
+        for scene, row_pairs in ds.verified_e05_v2_by_scene.items():
+            for row, _ in row_pairs:
+                gt_solver = row["gt_solver"]
+                assert isinstance(gt_solver, dict)
+                enc = encode_e05_student_qa(
+                    prompt=str(row["prompt"]),
+                    canonical_answer=str(gt_solver["canonical_answer"]),
+                    tokenizer=tok,
+                    max_seq_len=256,
+                    allow_surrogate_tokenizer=False,
+                    reject_truncated_answer=True,
+                )
+                assert enc.assistant_token_count > 0
+                assert "s104" not in enc.wire_text
+                assert "parallax" not in enc.wire_text.lower()
+                assert "reproj" not in enc.wire_text.lower()
+                assert "<think>" not in enc.wire_text
+                assert "<geo>" not in enc.wire_text
+                checked_rows += 1
+        assert checked_rows == 2500
+
+        # Verify real dataset __getitem__ emits supervised QA batch with ALL contact_frames_1idx anchored!
+        matched_scene_indices = [
+            i for i, r in enumerate(ds.records) if r.canonical in ds.verified_e05_v2_by_scene
+        ]
+        assert len(matched_scene_indices) >= 3
+        for rec_idx in matched_scene_indices[:3]:
+            sample = ds[rec_idx]
+            assert bool(sample["has_lm_target"].item()) is True
+            assert int((sample["labels"] != -100).sum().item()) > 0
+            assert len(sample["contact_frames_0idx"]) > 0
+            assert set(sample["contact_frames_0idx"]).issubset(set(sample["frame_ids"].tolist()))
+            assert len(str(sample["crop_k_hash"])) == 16
+            assert bool(torch.isfinite(sample["timestamps"]).all().item())
+            # Decode full input_ids and supervised labels -> ZERO tool telemetry!
+            valid_ids = sample["input_ids"][sample["attention_mask"] == 1].tolist()
+            sup_ids = sample["input_ids"][sample["labels"] != -100].tolist()
+            assert_no_tool_telemetry(tok.decode(valid_ids, skip_special_tokens=False))
+            assert_no_tool_telemetry(tok.decode(sup_ids, skip_special_tokens=False))
+
+        # Fail-closed checks on bad E05 v2 rows: instance_id, out-of-bounds contact frame, malformed exclusion_sha256
+        sample_rec = ds.records[matched_scene_indices[0]]
+        good_row = dict(ds.verified_e05_v2_by_scene[sample_rec.canonical][0][0])
+        with pytest.raises(ValueError, match="Instance-grounded"):
+            verify_e05_v2_capture_join(dict(good_row, instance_id="chair_01"), sample_rec, ds.guard, num_views=8)
+        with pytest.raises(ValueError, match="Out-of-bounds"):
+            verify_e05_v2_capture_join(dict(good_row, contact_frames_1idx=[1, 99]), sample_rec, ds.guard, num_views=8)
+        with pytest.raises(ValueError, match="exclusion_sha256"):
+            verify_e05_v2_capture_join(dict(good_row, exclusion_sha256="bad_hash"), sample_rec, ds.guard, num_views=8)
+
+        # Unjoinable E05 file produces matched == 0 so train_stage2 refuses silent geometry-only training!
+        bad_jsonl = Path(tmpdir) / "unjoinable.jsonl"
+        bad_jsonl.write_text(
+            json.dumps(
+                {
+                    "canonical_scene": sample_rec.canonical,
+                    "canonical_room": sample_rec.room,
+                    "prompt": "Compute distance.",
+                    "wire_xml": "<answer>1.0</answer>",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ds_bad = Stage2SpatialDataset(
+            split="train",
+            num_views=8,
+            grid_h=8,
+            grid_w=8,
+            max_captures=2,
+            e05_jsonl=bad_jsonl,
+            tokenizer=tok,
+            allow_surrogate_tokenizer=False,
+        )
+        assert ds_bad.join_stats["matched"] == 0
+        assert ds_bad.join_stats["rejected"] == 1
+
+
+def test_g0_v3_remaining_p0_p1_edge_cases_and_isolated_reload() -> None:
+    """G0-v3: Closes EVERY remaining PARTIAL item (P0.2, P0.4, P0.5, P0.8, P1.1, P1.2, P1.3, P1.4, P1.5, P1.7, P1.9, launcher)."""
+    import json
+    import math
+    import os
+    import subprocess
+    import sys
+    from dataclasses import replace
+    from safetensors.torch import save_file
+    from spatial_v2.arm_c_loader import TinyArmCTrunk
+    from spatial_v2.config import GeoControlSlotsConfig, NativeDepthConfig
+    from spatial_v2.native_depth import NativeMetricDepthHead, NativePoseScaleGravityHead
+    from spatial_v2.native_slots import GeoControlSlots, GeoSlotStreamState
+
+    torch.manual_seed(3030)
+
+    # 1. P0.2: Single-file Qwen safetensors constructor works cleanly BEFORE self.frontend exists (no AttributeError!)
+    ref_m = SpatialV2(frontend="arm_c_native", use_geo_slots=True, tiny=True).eval()
+    sentinel = 1.0001
+    with tempfile.TemporaryDirectory() as tmpdir:
+        single_st = Path(tmpdir) / "qwen_single.safetensors"
+        lm_sd = {k: v.detach().cpu().clone() for k, v in ref_m.lm.state_dict().items()}
+        for k in list(lm_sd.keys()):
+            if k.endswith(("linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.norm.weight")):
+                lm_sd[k] = torch.full_like(lm_sd[k], sentinel, dtype=torch.float32)
+        save_file(lm_sd, str(single_st))
+
+        m_single = SpatialV2(
+            frontend="arm_c_native",
+            init_ckpt=single_st,
+            qwen_config=ref_m.lm.config,
+            use_geo_slots=True,
+            tiny=True,
+            param_dtype=torch.bfloat16,
+        )
+        assert m_single.verify_fp32_deltanet(expected_count=72)[0] == 72
+        for k, p in m_single.lm.named_parameters():
+            if k.endswith(("linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.norm.weight")):
+                assert p.dtype == torch.float32
+                assert abs(float(p.data.flatten()[0].item()) - sentinel) < 1e-6
+
+        # 2. P0.4: original_inv_freq stays strict float32 across .bfloat16() and .to(dtype=torch.bfloat16)!
+        rot = m_single.lm.model.language_model.rotary_emb
+        assert hasattr(rot, "original_inv_freq")
+        orig_ref = rot.original_inv_freq.detach().clone()
+        m_single.bfloat16()
+        assert rot.inv_freq.dtype == torch.float32
+        assert rot.original_inv_freq.dtype == torch.float32
+        assert torch.equal(rot.original_inv_freq, orig_ref)
+        m_single.to(dtype=torch.bfloat16)
+        assert rot.original_inv_freq.dtype == torch.float32
+
+        # 3. P0.5: Explicit all-ones prompt_attention_mask CANNOT override labels; training with neither fails closed!
+        batch, _ = build_synthetic_stage2_batch(
+            batch_size=1, num_views=4, grid_h=8, grid_w=8, seq_len=24, vocab_size=1024, teacher_dim=64, seed=305
+        )
+        m_slots = SpatialV2(frontend="arm_c_native", use_geo_slots=True, tiny=True, gradient_checkpointing=False).train()
+        with torch.no_grad():
+            m_slots.frontend.fusion_gate.fill_(0.5)
+            for sca in m_slots.slot_cross_attns.values():
+                sca.slot_gate.fill_(0.5)
+
+        ids_a = batch["input_ids"].clone()
+        ids_b = ids_a.clone()
+        ids_b[:, 12:] = (ids_a[:, 12:] + 137) % 1020 + 4
+        lbl_a = ids_a.clone()
+        lbl_a[:, :12] = -100
+        lbl_b = ids_b.clone()
+        lbl_b[:, :12] = -100
+        all_ones_pmask = torch.ones_like(batch["attention_mask"])
+
+        with torch.no_grad():
+            out_a, _, _ = m_slots(
+                rgb_qwen=batch["rgb_qwen"],
+                rgb_da3=batch["rgb_da3"],
+                input_ids=ids_a,
+                attention_mask=batch["attention_mask"],
+                prompt_attention_mask=all_ones_pmask,  # Contradictory all-ones mask!
+                labels=lbl_a,
+                timestamps=batch["timestamps"],
+                view_mask=batch["view_mask"],
+                return_logits=True,
+            )
+            out_b, _, _ = m_slots(
+                rgb_qwen=batch["rgb_qwen"],
+                rgb_da3=batch["rgb_da3"],
+                input_ids=ids_b,
+                attention_mask=batch["attention_mask"],
+                prompt_attention_mask=all_ones_pmask,
+                labels=lbl_b,
+                timestamps=batch["timestamps"],
+                view_mask=batch["view_mask"],
+                return_logits=True,
+            )
+        assert out_a.slots is not None and out_b.slots is not None
+        assert float((out_a.slots.slot_tokens - out_b.slots.slot_tokens).abs().max().item()) == 0.0
+
+        # Training with BOTH labels=None and prompt_attention_mask=None MUST fail closed!
+        with pytest.raises(ValueError, match="GeoControlSlots"):
+            m_slots(
+                rgb_qwen=batch["rgb_qwen"],
+                rgb_da3=batch["rgb_da3"],
+                input_ids=ids_a,
+                attention_mask=batch["attention_mask"],
+                prompt_attention_mask=None,
+                labels=None,
+                timestamps=batch["timestamps"],
+                view_mask=batch["view_mask"],
+                return_logits=False,
+            )
+
+        # 4. P0.8: Isolated fresh offline subprocess cold reload + da3_nested cold reload!
+        tok = _build_offline_hf_tokenizer(Path(tmpdir) / "tok_iso")
+        iso_bundle = Path(tmpdir) / "iso_bundle"
+        ref_m.optimizer_steps = 2
+        export_consolidated_bundle(bundle_dir=iso_bundle, model=ref_m, tokenizer=tok, optimizer_steps=2)
+        env_iso = dict(os.environ)
+        env_iso["HF_HUB_OFFLINE"] = "1"
+        env_iso["TRANSFORMERS_OFFLINE"] = "1"
+        env_iso["PYTHONPATH"] = "/scratch/jjyeung/orch_home_distill"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import torch; from spatial_v2.train_stage2 import cold_load_consolidated_bundle; "
+                    f"m, meta = cold_load_consolidated_bundle({str(iso_bundle)!r}, device='cpu', offline=True); "
+                    "assert meta['verified_fp32_count'] == 72; "
+                    "assert meta['model_config']['optimizer_steps'] == 2; "
+                    "print('ISOLATED_COLD_RELOAD_OK')"
+                ),
+            ],
+            env=env_iso,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0 and "ISOLATED_COLD_RELOAD_OK" in proc.stdout, (
+            f"Isolated subprocess reload failed: rc={proc.returncode}, out={proc.stdout}, err={proc.stderr}"
+        )
+
+        # da3_nested bundle cold reload works cleanly
+        m_da3n = SpatialV2(frontend="da3_nested", teacher_dim=64, tiny=True, gradient_checkpointing=False).eval()
+        m_da3n.optimizer_steps = 1
+        da3n_bundle = Path(tmpdir) / "da3n_bundle"
+        export_consolidated_bundle(bundle_dir=da3n_bundle, model=m_da3n, tokenizer=tok, optimizer_steps=1)
+        m_da3n_rel, _ = cold_load_consolidated_bundle(da3n_bundle, device="cpu", offline=True)
+        m_da3n_rel.eval()
+        with torch.no_grad():
+            o1 = m_da3n(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], return_logits=True)
+            o2 = m_da3n_rel(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], return_logits=True)
+        assert not isinstance(o1, tuple) and not isinstance(o2, tuple)
+        assert o1.logits is not None and o2.logits is not None
+        assert float((o1.logits - o2.logits).abs().max().item()) <= 1e-5
+
+        # 5. P1.1: Tap-16/24 depth & pose strict prefix causality + overlap guard rejects None/NaN last_timestamp!
+        m_slots.eval()
+        rgb_q_fut = batch["rgb_qwen"].clone()
+        rgb_d_fut = batch["rgb_da3"].clone()
+        rgb_q_fut[:, 2:] = torch.randn_like(rgb_q_fut[:, 2:]) * 5.0
+        rgb_d_fut[:, 2:] = torch.randn_like(rgb_d_fut[:, 2:]) * 5.0
+        with torch.no_grad():
+            tc_a = m_slots(
+                rgb_qwen=batch["rgb_qwen"],
+                rgb_da3=batch["rgb_da3"],
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                prompt_attention_mask=batch["prompt_attention_mask"],
+                timestamps=batch["timestamps"],
+                view_mask=batch["view_mask"],
+                streaming_causal=True,
+                return_logits=False,
+            )
+            tc_b = m_slots(
+                rgb_qwen=rgb_q_fut,
+                rgb_da3=rgb_d_fut,
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                prompt_attention_mask=batch["prompt_attention_mask"],
+                timestamps=batch["timestamps"],
+                view_mask=batch["view_mask"],
+                streaming_causal=True,
+                return_logits=False,
+            )
+        assert not isinstance(tc_a, tuple) and not isinstance(tc_b, tuple)
+        for tap_k in ("16", "24"):
+            d_diff = float((tc_a.tap_outputs[tap_k].depth_out.depth[:, :2] - tc_b.tap_outputs[tap_k].depth_out.depth[:, :2]).abs().max().item())
+            p_diff = float((tc_a.tap_outputs[tap_k].pose_out.trans_canon[:, :2] - tc_b.tap_outputs[tap_k].pose_out.trans_canon[:, :2]).abs().max().item())
+            assert d_diff <= 1e-5, f"Tap {tap_k} depth leaked future frames: diff={d_diff}"
+            assert p_diff <= 1e-5, f"Tap {tap_k} pose leaked future frames: diff={p_diff}"
+
+        # Overlap guard rejects None or NaN prev_state.last_timestamp and NaN valid current timestamp!
+        s_cfg = GeoControlSlotsConfig(num_slots=4, slot_dim=32, stem_dim=16, mask_size=8, num_heads=4, multiscale_grid_sizes=(2,))
+        trunk = TinyArmCTrunk(hidden_size=32, num_heads=4).eval()
+        nd_cfg = NativeDepthConfig(d_in=trunk.d_cat, d_hidden=32, max_depth=100.0)
+        dhead = NativeMetricDepthHead(nd_cfg).eval()
+        phead = NativePoseScaleGravityHead(nd_cfg).eval()
+        slots_mod = GeoControlSlots(s_cfg, d_patch_in=trunk.d_cat, d_text_in=32).eval()
+        rgb2 = torch.randn(1, 2, 3, 56, 56)
+        with torch.no_grad():
+            t2 = trunk(rgb2)
+            g2 = phead(t2, dhead, streaming_causal=True)
+            base_state = GeoSlotStreamState(
+                slot_tokens=torch.zeros(1, 4, 32),
+                slot_conf=torch.ones(1, 4, 1),
+                step_count=1,
+                last_timestamp=None,
+            )
+            with pytest.raises(ValueError, match="last_timestamp"):
+                slots_mod(rgb=rgb2, patch_tokens=t2.patch_tokens, geo_out=g2, timestamps=torch.tensor([[1.0, 2.0]]), prev_state=base_state, streaming_causal=True)
+            nan_state = replace(base_state, last_timestamp=torch.tensor([float("nan")]))
+            with pytest.raises(ValueError, match="Non-finite"):
+                slots_mod(rgb=rgb2, patch_tokens=t2.patch_tokens, geo_out=g2, timestamps=torch.tensor([[1.0, 2.0]]), prev_state=nan_state, streaming_causal=True)
+            ok_state = replace(base_state, last_timestamp=torch.tensor([0.5]))
+            with pytest.raises(ValueError, match="Non-finite"):
+                slots_mod(rgb=rgb2, patch_tokens=t2.patch_tokens, geo_out=g2, timestamps=torch.tensor([[float("nan"), 2.0]]), prev_state=ok_state, streaming_causal=True)
+
+        # 6. P1.2: Saturated z_final == max_depth=100 still satisfies exact d_shape + mu_view + log_gamma_scene == log_depth!
+        with torch.no_grad():
+            # Force large z0 (~80m) and focal_ratio=2.0 -> zK=160 clamped to max_depth=100!
+            orig_dhead_fwd = dhead.forward
+
+            def _high_z0_fwd(*args, **kwargs):
+                dout, fp = orig_dhead_fwd(*args, **kwargs)
+                z80 = torch.full_like(dout.depth, 80.0)
+                return replace(dout, depth=z80, log_depth=torch.log(z80), d_shape=torch.zeros_like(dout.d_shape), mu_view=torch.zeros_like(dout.mu_view), log_gamma_scene=torch.full_like(dout.log_gamma_scene, math.log(80.0))), fp
+
+            dhead.forward = _high_z0_fwd  # type: ignore[method-assign]
+            try:
+                K_2x = torch.tensor([[[16.0, 0.0, 2.0], [0.0, 16.0, 2.0], [0.0, 0.0, 1.0]]]).expand(1, 2, 3, 3)
+                g_sat = phead(t2, dhead, K_supplied=K_2x, K_ref_hw=(4, 4), streaming_causal=False)
+            finally:
+                dhead.forward = orig_dhead_fwd  # type: ignore[method-assign]
+        assert float(g_sat.z_final.max().item()) == 100.0
+        recon_sat = g_sat.depth_out.d_shape + g_sat.depth_out.mu_view[:, :, None, None] + g_sat.depth_out.log_gamma_scene[:, None, None, None]
+        assert float((g_sat.depth_out.log_depth - recon_sat).abs().max().item()) <= 1e-5
+        assert float(g_sat.depth_out.d_shape.mean(dim=(-2, -1)).abs().max().item()) <= 1e-5
+
+        # 7. P1.3: Masked NaN camera height does NOT poison valid views!
+        rgb4 = torch.randn(1, 4, 3, 56, 56)
+        vm4 = torch.tensor([[True, True, False, False]])
+        with torch.no_grad():
+            t4 = trunk(rgb4, view_mask=vm4)
+            g_ch_fin = phead(t4, dhead, cam_height_m=torch.tensor([[1.6, 1.6, 9.9, 9.9]]), view_mask=vm4, streaming_causal=False)
+            g_ch_nan = phead(t4, dhead, cam_height_m=torch.tensor([[1.6, 1.6, float("nan"), float("nan")]]), view_mask=vm4, streaming_causal=False)
+        assert bool(torch.isfinite(g_ch_nan.s_anchor).all().item())
+        assert float((g_ch_fin.s_anchor - g_ch_nan.s_anchor).abs().max().item()) <= 1e-6
+
+        # 8. P1.4: Reversal & reference_change mask labels & VLA targets + exact interior-seam flow_valid check!
+        b_gt, _ = build_synthetic_stage2_batch(
+            batch_size=1, num_views=4, grid_h=8, grid_w=8, seq_len=16, vocab_size=1024, teacher_dim=64, include_vla=True, seed=141
+        )
+        s_gt = {k: v[0] for k, v in b_gt.items() if torch.is_tensor(v)}
+        s_gt["has_lm_target"] = torch.tensor(True)
+        s_gt["vla_valid"] = torch.tensor(True)
+        s_gt["flow_valid"] = torch.ones_like(s_gt["flow_valid"], dtype=torch.bool)
+
+        tw_rev = apply_gauge_twin(s_gt, mode="reversal")
+        assert bool((tw_rev["labels"] == -100).all().item())
+        assert bool(tw_rev["has_lm_target"].item()) is False
+        assert bool(tw_rev["vla_valid"].item()) is False
+
+        tw_ref = apply_gauge_twin(s_gt, mode="reference_change", ref_shift=2, flow_horizons=(-1, 1, 4, 16))
+        assert bool((tw_ref["labels"] == -100).all().item())
+        assert bool(tw_ref["has_lm_target"].item()) is False
+        assert bool(tw_ref["vla_valid"].item()) is False
+        # Exact interior-seam check: order = [2, 3, 0, 1] -> seam sits between i=1 (orig 3) and i=2 (orig 0)!
+        assert not bool(tw_ref["flow_valid"][1, :, :, 1].any().item()), "Interior seam i=1, h=+1 (3->0) must be False!"
+        assert bool(tw_ref["flow_valid"][0, :, :, 1].all().item()), "Non-seam interior i=0, h=+1 (2->3) must be True!"
+        assert not bool(tw_ref["flow_valid"][2, :, :, 0].any().item()), "Interior seam i=2, h=-1 (0->3) must be False!"
+        assert bool(tw_ref["flow_valid"][3, :, :, 0].all().item()), "Non-seam interior i=3, h=-1 (1->0) must be True!"
+
+        # 9. P1.5: forward_unified(rgb_space='auto') ignores invalid pixel=200.0 on valid [0,1] frames!
+        rgb_u_a = torch.rand(1, 2, 3, 128, 128)
+        rgb_u_b = rgb_u_a.clone()
+        rgb_u_a[:, 1] = 0.0
+        rgb_u_b[:, 1] = 200.0  # Invalid frame has >1.5 value; MUST NOT trigger /255 on valid frame 0!
+        vm_u = torch.tensor([[True, False]])
+        ids_u = torch.randint(4, 100, (1, 10))
+        with torch.no_grad():
+            ou_a = ref_m.forward_unified(rgb=rgb_u_a, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True)
+            ou_b = ref_m.forward_unified(rgb=rgb_u_b, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True)
+        assert ou_a.geometry is not None and ou_b.geometry is not None
+        assert ou_a.logits is not None and ou_b.logits is not None
+        assert float((ou_a.geometry.z_final[:, :1] - ou_b.geometry.z_final[:, :1]).abs().max().item()) == 0.0
+        assert float((ou_a.logits - ou_b.logits).abs().max().item()) <= 1e-5
+
+        # 10. P1.7: Explicit t_goal kwarg reaches FlowExpert.compute_loss during training (not overwritten by batch.get)!
+        fe_m = SpatialV2(
+            frontend="arm_c_native",
+            teacher_dim=64,
+            use_geo_slots=True,
+            vla_head_mode="flow_expert",
+            vla_chunk_size=8,
+            vla_action_dim=7,
+            vla_proprio_dim=8,
+            tiny=True,
+            gradient_checkpointing=False,
+        ).train()
+        seen_train_t_goal = {}
+        orig_cl = fe_m.flow_expert.compute_loss  # type: ignore[union-attr]
+
+        def _spy_cl(*args, **kwargs):
+            seen_train_t_goal["t_goal"] = kwargs.get("t_goal")
+            return orig_cl(*args, **kwargs)
+
+        fe_m.flow_expert.compute_loss = _spy_cl  # type: ignore[union-attr]
+        t_goal_kw = torch.eye(4).unsqueeze(0)
+        t_goal_kw[0, :3, 3] = torch.tensor([2.25, -1.5, 0.75])
+        b_fe, _ = build_synthetic_stage2_batch(
+            batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=16, vocab_size=1024, teacher_dim=64, include_vla=True, seed=171
+        )
+        # Deliberately omit t_goal from batch dict; pass ONLY via forward(..., t_goal=t_goal_kw)!
+        _, _, _ = fe_m(
+            rgb_qwen=b_fe["rgb_qwen"],
+            rgb_da3=b_fe["rgb_da3"],
+            input_ids=b_fe["input_ids"],
+            attention_mask=b_fe["attention_mask"],
+            prompt_attention_mask=b_fe["prompt_attention_mask"],
+            labels=b_fe["labels"],
+            timestamps=b_fe["timestamps"],
+            view_mask=b_fe["view_mask"],
+            batch={"proprio": b_fe["proprio"], "actions_gt": b_fe["actions_gt"]},
+            t_goal=t_goal_kw,
+            return_logits=False,
+        )
+        assert "t_goal" in seen_train_t_goal and seen_train_t_goal["t_goal"] is not None
+        assert torch.allclose(seen_train_t_goal["t_goal"], t_goal_kw)
+
+        # 11. P1.9: No dead zero-init scale_donor stub; explicit scale_donor_ckpt fails closed or loads real shift!
+        assert ref_m.scale_donor.loaded is False
+        assert sum(p.numel() for p in ref_m.scale_donor.parameters()) == 0
+        with pytest.raises(FileNotFoundError, match="scale_donor_ckpt"):
+            SpatialV2(frontend="arm_c_native", scale_donor_ckpt="/nonexistent/donor.pt", tiny=True)
+        donor_p = Path(tmpdir) / "real_donor.pt"
+        torch.save({"log_gamma_donor": torch.tensor([0.35], dtype=torch.float32)}, donor_p)
+        m_donor = SpatialV2(frontend="arm_c_native", scale_donor_ckpt=donor_p, tiny=True)
+        assert m_donor.scale_donor.loaded is True
+        assert abs(float(m_donor.scale_donor.log_gamma_donor.item()) - 0.35) < 1e-6  # type: ignore[union-attr]
+
+        # 12. Orchard launcher syntax & fail-closed checks
+        launcher = Path("/scratch/jjyeung/orch_home_distill/spatial_v2/orchard_stage2_launch.sh")
+        txt = launcher.read_text(encoding="utf-8")
+        assert 'FRONTEND="${1:-${FRONTEND:-arm_c_native}}"' in txt
+        assert "--arm-c-ckpt" in txt
+        assert "--manifest" in txt and "--e05-jsonl" in txt and "--export-bundle-dir" in txt
+        chk = subprocess.run(["bash", "-n", str(launcher)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, f"orchard_stage2_launch.sh syntax error: {chk.stderr}"
+
 

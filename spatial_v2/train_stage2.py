@@ -243,6 +243,7 @@ def export_consolidated_bundle(
     sharding: str = "none",
     rank: int = 0,
     extra_metadata: Optional[Dict[str, object]] = None,
+    optimizer_steps: Optional[int] = None,
 ) -> Dict[str, object]:
     """Export a self-contained single-checkpoint Spatial-V2 deployment bundle (P0.3, P0.4, P0.8).
 
@@ -290,7 +291,11 @@ def export_consolidated_bundle(
     os.replace(tmp_weights, weights_path)
     weights_sha256 = _sha256_file(weights_path)
 
+    eff_opt_steps = int(
+        optimizer_steps if optimizer_steps is not None else getattr(model, "optimizer_steps", 0)
+    )
     model_cfg: Dict[str, object] = dict(model.export_config_dict())
+    model_cfg["optimizer_steps"] = eff_opt_steps
     model_cfg["format"] = "spatial_v2_consolidated_v2"
     model_cfg["requires_teacher_files"] = False
     model_cfg["external_tool_calls_at_inference"] = False
@@ -417,6 +422,7 @@ def cold_load_consolidated_bundle(
             skip_pretrained_load=True,  # ZERO external DA3 teacher/YAML files touched!
             gradient_checkpointing=False,
             tiny=bool(model_cfg.get("tiny", False)),
+            param_dtype=dtype,
         )
 
         # P0.3: Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -469,6 +475,15 @@ def save_stage2_checkpoint(
         model.enforce_gated_deltanet_fp32()
     fp32_manifest = collect_fp32_dtype_manifest(model)
     full_sd = _gather_full_state_dict(model, is_dist=is_dist, sharding=sharding)
+    save_full = bool(getattr(args, "save_full_lm", True)) or model.tiny
+    want_opt_save = bool(getattr(args, "save_optimizer", False)) or not (is_dist and sharding == "fsdp2")
+    full_opt_sd: Optional[Dict[str, object]] = None
+    if save_full and want_opt_save and is_dist and sharding == "fsdp2":
+        from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimizer_state_dict
+
+        full_opt_sd = get_optimizer_state_dict(
+            model, optimizer, options=StateDictOptions(full_state_dict=True, cpu_offload=True)
+        )
 
     if is_dist and rank != 0:
         return
@@ -479,7 +494,6 @@ def save_stage2_checkpoint(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".pt.tmp")
-    save_full = bool(getattr(args, "save_full_lm", True)) or model.tiny
     payload: Dict[str, object] = {
         "step": step,
         "model_config": model.export_config_dict(),
@@ -519,8 +533,16 @@ def save_stage2_checkpoint(
     if save_full:
         payload["model_state_dict"] = full_sd
         payload["lm_state_dict"] = _sub_sd("lm")
-        if not (is_dist and sharding == "fsdp2"):
+        if full_opt_sd is not None:
+            payload["optimizer_state_dict"] = full_opt_sd
+            payload["optimizer_state_saved"] = True
+        elif not (is_dist and sharding == "fsdp2"):
             payload["optimizer_state_dict"] = optimizer.state_dict()
+            payload["optimizer_state_saved"] = True
+        else:
+            payload["optimizer_state_saved"] = False
+    else:
+        payload["optimizer_state_saved"] = False
     torch.save(payload, tmp)
     os.replace(tmp, path)
     if gcs_sync_uri:
@@ -594,6 +616,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--save-every", type=int, default=250)
     ap.add_argument("--save-full-lm", dest="save_full_lm", action="store_true", default=True)
     ap.add_argument("--no-save-full-lm", dest="save_full_lm", action="store_false")
+    ap.add_argument(
+        "--save-optimizer",
+        action="store_true",
+        help="Gather and save full AdamW optimizer state on FSDP2 periodic checkpoints (off by default to keep checkpoints lean).",
+    )
     ap.add_argument("--export-bundle-dir", type=str, default="")
     ap.add_argument("--skip-final-save", action="store_true")
     ap.add_argument("--gcs-sync-uri", type=str, default="")
@@ -612,11 +639,16 @@ def main() -> None:
     args = parse_args()
     is_dist, rank, world_size, local_rank = init_distributed()
     is_main = rank == 0
-    seed_everything(args.seed + rank)
+    # Identical single-seed init across ALL ranks BEFORE model construction and FSDP2 sharding!
+    # Per-rank RNG offset (`args.seed + rank`) is applied ONLY to data sampling AFTER sharding.
+    seed_everything(args.seed)
 
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     use_amp = device.type == "cuda"
+    # FSDP2 keeps FP32 master parameters so AdamW updates at lr=1e-5 never underflow in BF16;
+    # MixedPrecisionPolicy(param_dtype=bfloat16, reduce_dtype=float32) performs BF16 compute!
+    model_param_dtype = torch.float32 if args.sharding == "fsdp2" else (amp_dtype if device.type == "cuda" else torch.float32)
 
     out_dir = Path(args.out_dir)
     if is_main:
@@ -661,8 +693,8 @@ def main() -> None:
         allow_compact_fallback=args.allow_compact_fallback,
         gradient_checkpointing=(not args.no_grad_ckpt),
         tiny=args.tiny,
-        param_dtype=amp_dtype if device.type == "cuda" else torch.float32,
-    ).to(device=device, dtype=amp_dtype if device.type == "cuda" else torch.float32)
+        param_dtype=model_param_dtype,
+    ).to(device=device, dtype=model_param_dtype)
     model.verify_fp32_deltanet(expected_count=72)
 
     param_counts = model.parameter_counts()
@@ -681,6 +713,9 @@ def main() -> None:
             device_ids=[local_rank] if device.type == "cuda" else None,
             find_unused_parameters=True,
         )
+
+    # Apply per-rank RNG offset ONLY after identical model construction & sharding!
+    seed_everything(args.seed + rank)
 
     # Measure post-sharding weight allocation so activation delta (post_fwd - weights) stays on one basis (P2)
     weights_vram_gib = (
@@ -719,6 +754,7 @@ def main() -> None:
         resolved_tokenizer_path = args.init_ckpt
 
     train_ds: Optional[Stage2SpatialDataset] = None
+    e05_join_stats: Dict[str, object] = {}
     if not args.synthetic_data:
         if model.use_vla_aux:
             raise ValueError(
@@ -726,6 +762,11 @@ def main() -> None:
                 f"so vla_head_mode={model.vla_head_mode!r} would leave l_vla_aux=0.0 (P1.7). "
                 "Use --vla-head-mode none for K1+E05 training or run a VLA dataset/synthetic smoke."
             )
+        e05_jsonl_eff: Optional[str] = (
+            args.e05_jsonl
+            if (args.e05_jsonl is not None and str(args.e05_jsonl).strip().lower() not in ("", "none"))
+            else None
+        )
         train_ds = Stage2SpatialDataset(
             split="train",
             num_views=args.num_views,
@@ -736,13 +777,20 @@ def main() -> None:
             manifest_path=args.manifest,
             frames_root=args.frames_root,
             excl_dir=args.excl_dir,
-            e05_jsonl=args.e05_jsonl,
+            e05_jsonl=e05_jsonl_eff,
             random_subsample=args.random_subsample,
             seed=args.seed,
             tokenizer_path=resolved_tokenizer_path,
             allow_surrogate_tokenizer=bool(args.tiny and resolved_tokenizer_path is None),
             use_gauge_twins=bool(args.use_gauge_twins),
         )
+        e05_join_stats = dict(train_ds.join_stats)
+        if e05_jsonl_eff is not None and int(e05_join_stats.get("matched", 0)) == 0:
+            raise RuntimeError(
+                f"E05 exact join matched 0 supervised QA rows from {e05_jsonl_eff!r} "
+                f"(join_stats={e05_join_stats}); refusing silent geometry-only training! "
+                "Pass --e05-jsonl '' explicitly for geometry-only mode."
+            )
         split_summary = getattr(train_ds, "split_summary", {"train_captures": len(train_ds)})
         train_sampler = (
             DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed)
@@ -794,6 +842,7 @@ def main() -> None:
             "init_time_s": round(init_time_s, 3),
             "param_counts": param_counts,
             "split_summary": split_summary,
+            "e05_join_stats": e05_join_stats,
         }
         print(f"[Stage-2 Startup] {json.dumps(header)}", flush=True)
         (out_dir / "config_summary.json").write_text(json.dumps(header, indent=2) + "\n")
@@ -892,6 +941,19 @@ def main() -> None:
         if not math.isfinite(grad_norm):
             raise RuntimeError(f"Non-finite gradient norm detected at step {step}: grad_norm={grad_norm}")
         optimizer.step()
+        model.optimizer_steps = step
+
+        # All-reduce scalar step metrics across ranks so rank 0 logs true cluster-wide means!
+        if is_dist and accum_metrics:
+            metric_keys = sorted(accum_metrics.keys())
+            m_tensor = torch.tensor(
+                [float(accum_metrics[k]) for k in metric_keys],
+                dtype=torch.float64,
+                device=device,
+            )
+            dist.all_reduce(m_tensor, op=dist.ReduceOp.AVG)
+            for k, val_r in zip(metric_keys, m_tensor.tolist()):
+                accum_metrics[k] = float(val_r)
 
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -991,6 +1053,7 @@ def main() -> None:
             is_dist=is_dist,
             sharding=args.sharding,
             rank=rank,
+            optimizer_steps=int(model.optimizer_steps),
         )
 
     if is_main:

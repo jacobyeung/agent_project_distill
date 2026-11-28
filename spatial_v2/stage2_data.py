@@ -410,12 +410,252 @@ def _clean_text_field(
     return strip_privileged_text(s) if strip_privileged else s
 
 
+_TOOL_TELEMETRY_RE = re.compile(
+    r"\bs\d{2,}\b"
+    r"|\bf\d{1,2}\b"
+    r"|\b(?:reproj(?:ection)?|parallax|box_1000|tool_response|tool_obs|visible_targets|"
+    r"teacher_trace|teacher_tag|slot_id|first_t|best_t|vis_f|obb_lwh|pose_cond|"
+    r"margin_top2|baseline_ratio|ego_polar|surface_gap|gt_box|gt_depth|gt_pose|"
+    r"gt_scale|gt_trans|gt_rot|gt_gravity)\b"
+    r"|</?(?:geo|tool_obs|tool_response|gt_box|teacher_tag|think|verify)>",
+    re.IGNORECASE,
+)
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
 def assert_no_privileged_tokens(wire_text: str) -> None:
     """Fail closed if any privileged tool/GT/teacher markup remains in student input text."""
     lower = wire_text.lower()
     for marker in _PRIVILEGED_MARKERS:
         if marker.lower() in lower:
             raise ValueError(f"Privileged marker {marker!r} physically present in student input sequence!")
+
+
+def assert_no_tool_telemetry(text: str, field_name: str = "student_text") -> None:
+    """Fail closed if ANY teacher tool-calling telemetry (slot IDs, parallax, reproj, <geo>, <think>, etc.) leaks (P0.7)."""
+    assert_no_privileged_tokens(text)
+    m = _TOOL_TELEMETRY_RE.search(text)
+    if m is not None:
+        raise ValueError(
+            f"Teacher tool telemetry {m.group(0)!r} detected in zero-tool {field_name!r}; failing closed!"
+        )
+
+
+def is_e05_v2_row(row: Dict[str, object]) -> bool:
+    """Identify real E05 v2 capture-level QA rows (`gt_solver`, `exclusion_sha256`, `contact_frames_1idx`)."""
+    gt_solver = row.get("gt_solver")
+    return (
+        isinstance(gt_solver, dict)
+        and "canonical_answer" in gt_solver
+        and "exclusion_sha256" in row
+        and "contact_frames_1idx" in row
+    )
+
+
+def verify_e05_v2_capture_join(
+    row: Dict[str, object],
+    rec: CaptureRecord,
+    guard: Stage2RoomExclusionGuard,
+    num_views: int,
+    expected_exclusion_sha256: Optional[str] = None,
+) -> Tuple[int, ...]:
+    """Fail-closed exact capture-level join for real E05 v2 schema (P0.6 & P0.7).
+
+    Validates:
+      1. Exact `(canonical_scene / canonical_room, dataset)` match against leak-checked K1 train capture.
+      2. Hard `Stage2RoomExclusionGuard` check on BOTH row and capture.
+      3. Valid 64-hex `exclusion_sha256` (matching `expected_exclusion_sha256` if specified).
+      4. Non-empty in-bounds `contact_frames_1idx` (`1 <= f <= len(rec.anchor_frame_paths)`), with
+         unique contact frame count `<= num_views`, converted `1-idx -> 0-idx` `cf0`.
+      5. Capture-level vs instance-grounded separation: explicitly instance-grounded rows fail closed
+         without a capture instance target.
+      6. Non-empty clean `prompt` and `gt_solver['canonical_answer']` passing `assert_no_tool_telemetry`.
+    """
+    row_scene = str(row.get("canonical_capture", row.get("canonical_scene", row.get("canonical", "")))).strip()
+    row_room = str(row.get("canonical_room", row.get("room", row_scene))).strip()
+    if not row_scene or row_scene != rec.canonical:
+        raise ValueError(f"Mismatched canonical_scene in E05 v2 join: row={row_scene!r} != capture={rec.canonical!r}")
+
+    row_ds = row.get("dataset")
+    if row_ds is not None and str(row_ds).strip() != "" and str(row_ds).strip() != rec.dataset:
+        raise ValueError(f"Mismatched dataset in E05 v2 join for {rec.canonical!r}: row={row_ds!r} != {rec.dataset!r}")
+
+    if row_room:
+        cap_room_keys = canonical_room_keys(rec.canonical, rec.room)
+        row_room_keys = canonical_room_keys(row_scene, row_room)
+        if not (cap_room_keys & row_room_keys):
+            raise ValueError(
+                f"Mismatched canonical_room in E05 v2 join for {rec.canonical!r}: row={row_room!r} != capture={rec.room!r}"
+            )
+
+    guard.assert_room_allowed_for_train(rec.canonical, rec.room, k1_split=rec.k1_split)
+    guard.assert_room_allowed_for_train(row_scene, row_room)
+
+    # Validate exclusion_sha256
+    excl_sha = str(row.get("exclusion_sha256", "")).strip()
+    if not _HEX64_RE.match(excl_sha):
+        raise ValueError(f"Missing or malformed exclusion_sha256 in E05 v2 join for {rec.canonical!r}: {excl_sha!r}")
+    if expected_exclusion_sha256 is not None and excl_sha.lower() != expected_exclusion_sha256.lower():
+        raise ValueError(
+            f"Mismatched exclusion_sha256 in E05 v2 join for {rec.canonical!r}: "
+            f"row={excl_sha!r} != expected={expected_exclusion_sha256!r}"
+        )
+
+    # Separate capture-level QA rows from explicitly instance-grounded rows (still fail closed on instance mismatch!)
+    row_inst = row.get("instance_id")
+    if bool(row.get("instance_grounded", False)) or (row_inst is not None and str(row_inst).strip() != ""):
+        raise ValueError(
+            f"Instance-grounded E05 v2 row (instance_id={row_inst!r}) cannot join capture-level K1 record {rec.canonical!r}; failing closed."
+        )
+
+    # Validate 1-indexed contact_frames_1idx strictly within capture frame count and num_views budget
+    cf0_raw = _extract_row_frame_ids_0idx(row, rec.canonical)
+    n_cap_frames = len(rec.anchor_frame_paths)
+    if n_cap_frames <= 0:
+        raise ValueError(f"Capture {rec.canonical!r} has 0 anchor frames.")
+    for f0 in cf0_raw:
+        if f0 < 0 or f0 >= n_cap_frames:
+            raise ValueError(
+                f"Out-of-bounds contact_frames_1idx entry ({f0 + 1}) for capture {rec.canonical!r} (n_frames={n_cap_frames})"
+            )
+    cf0 = tuple(sorted(set(cf0_raw)))
+    if len(cf0) > num_views:
+        raise ValueError(
+            f"contact_frames_exceed_num_views: row requires {len(cf0)} contact frames > num_views={num_views} for {rec.canonical!r}"
+        )
+
+    # Validate zero-tool prompt and gt_solver.canonical_answer (NEVER reads teacher trace_turns prose!)
+    gt_solver = row.get("gt_solver")
+    if not isinstance(gt_solver, dict):
+        raise ValueError(f"Missing gt_solver dict in E05 v2 row for {rec.canonical!r}")
+    canon_ans = str(gt_solver.get("canonical_answer", "")).strip()
+    if not canon_ans:
+        raise ValueError(f"Empty gt_solver.canonical_answer in E05 v2 row for {rec.canonical!r}")
+    prompt_str = str(row.get("prompt", "")).strip()
+    if not prompt_str:
+        raise ValueError(f"Empty prompt in E05 v2 row for {rec.canonical!r}")
+
+    assert_no_tool_telemetry(prompt_str, field_name="e05_v2.prompt")
+    assert_no_tool_telemetry(canon_ans, field_name="e05_v2.canonical_answer")
+    return cf0
+
+
+def encode_e05_student_qa(
+    prompt: str,
+    canonical_answer: str,
+    tokenizer: Optional[object] = None,
+    max_seq_len: int = 512,
+    vocab_size: int = 248320,
+    allow_surrogate_tokenizer: bool = False,
+    reject_truncated_answer: bool = True,
+) -> EncodedEpistemicTrace:
+    """Zero-tool Spatial-V2 student QA encoder strictly from `(prompt, gt_solver.canonical_answer)` (P0.7).
+
+    NEVER includes teacher tool-calling `trace_turns[*]['think']`, `<verify>`, `<think>`, `<geo>`,
+    `<tool_response>`, or `<tool_obs>` prose in student `input_ids` or `labels`.
+    Enforces fail-closed telemetry checks on BOTH rendered wire text AND decoded token IDs!
+    """
+    if tokenizer is None:
+        if not allow_surrogate_tokenizer:
+            raise ValueError(
+                "Real checkpoint tokenizer is required by default (`allow_surrogate_tokenizer=False`). "
+                "Pass a loaded checkpoint tokenizer or explicitly set `allow_surrogate_tokenizer=True` "
+                "ONLY in tiny CPU unit tests."
+            )
+        tok: object = DeterministicTraceTokenizer(vocab_size=vocab_size)
+    else:
+        if isinstance(tokenizer, DeterministicTraceTokenizer) and not allow_surrogate_tokenizer:
+            raise ValueError(
+                "DeterministicTraceTokenizer surrogate is forbidden when `allow_surrogate_tokenizer=False`."
+            )
+        tok = tokenizer
+
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("Zero-tool student QA requires non-empty string prompt.")
+    if not isinstance(canonical_answer, str) or not canonical_answer.strip():
+        raise ValueError("Zero-tool student QA requires non-empty string canonical_answer.")
+
+    prompt_clean = prompt.strip()
+    ans_clean = canonical_answer.strip()
+    assert_no_tool_telemetry(prompt_clean, field_name="student_prompt")
+    assert_no_tool_telemetry(ans_clean, field_name="student_canonical_answer")
+
+    if hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
+        user_prefix = str(
+            tok.apply_chat_template(
+                [{"role": "user", "content": prompt_clean}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        )
+        # Qwen3.5's chat_template auto-appends `<think>\n` (or empty `<think>\n\n</think>\n\n`)
+        # after `<|im_start|>assistant\n`; strip that empty template stub so zero-tool student
+        # inputs/labels contain ZERO `<think>` markup while preserving exact ChatML framing!
+        user_prefix = re.sub(r"<think>\s*(?:</think>\s*)?$", "", user_prefix)
+    else:
+        user_prefix = f"<|im_start|>user\n{prompt_clean}<|im_end|>\n<|im_start|>assistant\n"
+
+    asst_text = f"<answer>{ans_clean}</answer><|im_end|>\n"
+    wire_text = user_prefix + asst_text
+    assert_no_tool_telemetry(wire_text, field_name="student_wire_text")
+
+    def _enc(s: str) -> List[int]:
+        if hasattr(tok, "encode"):
+            return list(tok.encode(s, add_special_tokens=False))
+        return list(tok(s, add_special_tokens=False)["input_ids"])
+
+    u_ids = _enc(user_prefix)
+    a_ids = _enc(asst_text)
+    if len(a_ids) == 0:
+        raise ValueError(f"Zero assistant tokens encoded for canonical_answer={ans_clean!r}")
+
+    input_ids = u_ids + a_ids
+    labels = [-100] * len(u_ids) + a_ids
+    prompt_mask_list = [1] * len(u_ids) + [0] * len(a_ids)
+    answer_end_idx = len(input_ids)
+
+    if len(input_ids) > max_seq_len:
+        if reject_truncated_answer and answer_end_idx > max_seq_len:
+            raise ValueError(
+                f"Truncated answer rejected: answer ends at token {answer_end_idx} > max_seq_len={max_seq_len}."
+            )
+        input_ids = input_ids[:max_seq_len]
+        labels = labels[:max_seq_len]
+        prompt_mask_list = prompt_mask_list[:max_seq_len]
+
+    valid_len = len(input_ids)
+    attn_mask = [1] * valid_len
+    pad_id = int(getattr(tok, "pad_token_id", 0) or 0)
+    if valid_len < max_seq_len:
+        pad_n = max_seq_len - valid_len
+        input_ids.extend([pad_id] * pad_n)
+        labels.extend([-100] * pad_n)
+        attn_mask.extend([0] * pad_n)
+        prompt_mask_list.extend([0] * pad_n)
+
+    # Verify decoded student tokens (BOTH full input_ids AND supervised labels) contain ZERO tool telemetry!
+    if hasattr(tok, "decode"):
+        decoded_full = str(tok.decode(input_ids[:valid_len], skip_special_tokens=False))
+        assert_no_tool_telemetry(decoded_full, field_name="decoded_student_input_ids")
+        sup_ids = [tid for tid, lbl in zip(input_ids, labels) if lbl != -100]
+        decoded_sup = str(tok.decode(sup_ids, skip_special_tokens=False))
+        assert_no_tool_telemetry(decoded_sup, field_name="decoded_student_labels")
+
+    ids_t = torch.tensor(input_ids, dtype=torch.long)
+    attn_t = torch.tensor(attn_mask, dtype=torch.long)
+    lbl_t = torch.tensor(labels, dtype=torch.long)
+    pmask_t = torch.tensor(prompt_mask_list, dtype=torch.long)
+    asst_cnt = int((lbl_t != -100).sum().item())
+    masked_cnt = int(((lbl_t == -100) & (attn_t == 1)).sum().item())
+    return EncodedEpistemicTrace(
+        input_ids=ids_t,
+        attention_mask=attn_t,
+        labels=lbl_t,
+        assistant_token_count=asst_cnt,
+        masked_token_count=masked_cnt,
+        wire_text=wire_text,
+        prompt_attention_mask=pmask_t,
+    )
 
 
 @dataclass(frozen=True)
@@ -601,6 +841,8 @@ def build_spans_from_e05_row(
                 add_generation_prompt=True,
             )
         )
+        if strip_privileged:
+            user_prefix = re.sub(r"<think>\s*(?:</think>\s*)?$", "", user_prefix)
     else:
         user_prefix = f"<|im_start|>user\n{prompt_clean}<|im_end|>\n<|im_start|>assistant\n"
 
@@ -694,8 +936,29 @@ def encode_e05_epistemic_trace(
     allow_surrogate_tokenizer: bool = False,
     reject_truncated_answer: bool = True,
     reject_structured_text_fields: bool = False,
+    gt_solver: Optional[Dict[str, object]] = None,
+    student_answer_only: bool = True,
 ) -> EncodedEpistemicTrace:
-    """Encode an E05 trace with real checkpoint tokenizer default, privileged stripping, and truncation guard."""
+    """Encode an E05 trace with real checkpoint tokenizer default, zero-tool student targets, and truncation guard."""
+    # P0.7: Whenever `strip_privileged=True` and a verified `gt_solver.canonical_answer` is supplied,
+    # NEVER encode teacher tool-calling `trace_turns[*]['think']` prose into student `input_ids` or `labels`!
+    if strip_privileged and isinstance(gt_solver, dict) and str(gt_solver.get("canonical_answer", "")).strip():
+        prompt_clean = _clean_text_field(
+            prompt,
+            field_name="prompt",
+            strip_privileged=True,
+            reject_structured_text_fields=reject_structured_text_fields,
+        )
+        return encode_e05_student_qa(
+            prompt=prompt_clean,
+            canonical_answer=str(gt_solver["canonical_answer"]).strip(),
+            tokenizer=tokenizer,
+            max_seq_len=max_seq_len,
+            vocab_size=vocab_size,
+            allow_surrogate_tokenizer=allow_surrogate_tokenizer,
+            reject_truncated_answer=reject_truncated_answer,
+        )
+
     if tokenizer is None:
         if not allow_surrogate_tokenizer:
             raise ValueError(
@@ -711,10 +974,35 @@ def encode_e05_epistemic_trace(
             )
         tok = tokenizer
 
+    # In zero-tool student mode (`strip_privileged=True` & `student_answer_only=True`), drop teacher
+    # `verify`/`think` prose whenever an explicit `answer` exists so tool measurements never leak!
+    eff_turns = trace_turns
+    eff_wire = wire_xml
+    if strip_privileged and student_answer_only:
+        if trace_turns:
+            if reject_structured_text_fields:
+                for turn in trace_turns:
+                    for fk in ("verify", "think", "answer"):
+                        if fk in turn and isinstance(turn[fk], (dict, list, tuple)):
+                            raise TypeError(
+                                f"Structured {type(turn[fk]).__name__} is disallowed in text field {fk!r}; expected str."
+                            )
+            ans_turns = [
+                {"answer": turn["answer"]}
+                for turn in trace_turns
+                if ("answer" in turn and turn["answer"] is not None and str(turn["answer"]).strip() != "")
+            ]
+            if ans_turns:
+                eff_turns = [ans_turns[-1]]
+        elif wire_xml:
+            ans_matches = _ANSWER_SPAN_RE.findall(wire_xml)
+            if ans_matches:
+                eff_wire = ans_matches[-1]
+
     spans = build_spans_from_e05_row(
         prompt=prompt,
-        trace_turns=trace_turns,
-        wire_xml=wire_xml,
+        trace_turns=eff_turns,
+        wire_xml=eff_wire,
         strip_privileged=strip_privileged,
         tokenizer=tok,
         reject_structured_text_fields=reject_structured_text_fields,
@@ -748,6 +1036,8 @@ def encode_e05_epistemic_trace(
     wire_text = "".join(wire_chunks)
     if strip_privileged:
         assert_no_privileged_tokens(wire_text)
+        if student_answer_only:
+            assert_no_tool_telemetry(wire_text, field_name="student_wire_text")
 
     if len(input_ids) > max_seq_len:
         if reject_truncated_answer and answer_end_idx is not None and answer_end_idx > max_seq_len:
@@ -907,6 +1197,7 @@ class Stage2SpatialDataset(Dataset):
         self.epoch = 0
         self.strip_privileged = bool(strip_privileged)
         self.strict_exact_joins = bool(strict_exact_joins)
+        self.allow_surrogate_tokenizer_flag = bool(allow_surrogate_tokenizer)
         self.use_gauge_twins = bool(use_gauge_twins)
         self.gauge_twin_modes = tuple(gauge_twin_modes)
         self.join_stats: Dict[str, Any] = {
@@ -950,6 +1241,7 @@ class Stage2SpatialDataset(Dataset):
 
         self.e05_rows: List[Dict[str, object]] = []
         self.e05_by_scene: Dict[str, List[Dict[str, object]]] = {}
+        self.verified_e05_v2_by_scene: Dict[str, List[Tuple[Dict[str, object], Tuple[int, ...]]]] = {}
         if split == "train" and e05_jsonl is not None:
             e05_p = Path(e05_jsonl)
             if not e05_p.is_file():
@@ -958,11 +1250,130 @@ class Stage2SpatialDataset(Dataset):
                 )
             self.e05_rows, self.e05_by_scene = load_clean_e05_traces(e05_p, guard=self.guard, missing_ok=False)
 
+        # Deterministic pre-validation of ALL E05 rows on the main process BEFORE DataLoader workers spawn (P0.6)
+        self._prevalidate_e05_joins()
+
+    def _prevalidate_e05_joins(self) -> None:
+        """Compute deterministic join_stats at __init__ on the main process (never lost inside worker forks)."""
+        rec_by_scene = {r.canonical: r for r in self.records}
+        matched_rows = 0
+        rejected_rows = 0
+        reasons: Dict[str, int] = {}
+        self.verified_e05_v2_by_scene = {}
+        legacy_by_scene: Dict[str, List[Dict[str, object]]] = {}
+
+        for row in self.e05_rows:
+            scene = str(row.get("canonical_capture", row.get("canonical_scene", row.get("canonical", "")))).strip()
+            rec = rec_by_scene.get(scene)
+            if rec is None:
+                rejected_rows += 1
+                reasons["scene_not_in_split"] = reasons.get("scene_not_in_split", 0) + 1
+                continue
+            if is_e05_v2_row(row):
+                try:
+                    cf0 = verify_e05_v2_capture_join(
+                        row=row,
+                        rec=rec,
+                        guard=self.guard,
+                        num_views=self.num_views,
+                    )
+                except ValueError as exc:
+                    rejected_rows += 1
+                    bucket = str(exc).split(":")[0].strip()[:80]
+                    reasons[bucket] = reasons.get(bucket, 0) + 1
+                    continue
+                self.verified_e05_v2_by_scene.setdefault(scene, []).append((row, cf0))
+                matched_rows += 1
+            else:
+                # Non-v2 explicit-key rows require crop_k_hash + timestamps + frame_ids verified at __getitem__
+                has_hash = bool(str(row.get("crop_k_hash", "")).strip())
+                has_ts = (row.get("timestamps") is not None) or (row.get("timestamp") is not None)
+                has_fr = (row.get("frame_ids") is not None) or (row.get("contact_frames_1idx") is not None)
+                if has_hash and has_ts and has_fr:
+                    legacy_by_scene.setdefault(scene, []).append(row)
+                    matched_rows += 1
+                else:
+                    rejected_rows += 1
+                    missing_f = (
+                        "missing_crop_k_hash" if not has_hash else ("missing_timestamps" if not has_ts else "missing_frame_ids")
+                    )
+                    reasons[missing_f] = reasons.get(missing_f, 0) + 1
+
+        self.e05_by_scene = legacy_by_scene
+        matched_captures = len(set(self.verified_e05_v2_by_scene.keys()) | set(legacy_by_scene.keys()))
+        self.join_stats = {
+            "total_e05_rows": len(self.e05_rows),
+            "matched": matched_rows,
+            "matched_captures": matched_captures,
+            "rejected": rejected_rows,
+            "geometry_only": max(0, len(self.records) - matched_captures),
+            "rejection_reasons": reasons,
+        }
+
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
 
     def __len__(self) -> int:
         return len(self.records)
+
+    def _select_indices_with_contact_frames(
+        self,
+        canonical: str,
+        valid_flags: np.ndarray,
+        contact_frames_0idx: Tuple[int, ...],
+    ) -> np.ndarray:
+        """Anchor all `contact_frames_0idx` in the N sampled views, filling remaining slots uniformly in sorted order."""
+        n_total = len(valid_flags)
+        cf_set = set(int(f) for f in contact_frames_0idx)
+        if len(cf_set) > self.num_views:
+            raise ValueError(
+                f"Contact frame count {len(cf_set)} exceeds num_views={self.num_views} for {canonical!r}"
+            )
+        for f0 in cf_set:
+            if f0 < 0 or f0 >= n_total:
+                raise ValueError(f"Contact frame {f0} out of bounds [0, {n_total}) for {canonical!r}")
+            if not bool(valid_flags[f0]):
+                raise ValueError(f"Contact frame {f0} has invalid/non-finite pose or depth for {canonical!r}")
+
+        need = self.num_views - len(cf_set)
+        if need == 0:
+            sel = np.asarray(sorted(cf_set), dtype=np.int64)
+            return sel
+
+        valid_rem = np.asarray([i for i in range(n_total) if bool(valid_flags[i]) and i not in cf_set], dtype=np.int64)
+        rem_pool = (
+            valid_rem
+            if len(valid_rem) >= need
+            else np.asarray([i for i in range(n_total) if i not in cf_set], dtype=np.int64)
+        )
+        if len(rem_pool) == need:
+            extra = rem_pool
+        elif len(rem_pool) > need:
+            if self.random_subsample:
+                key_str = f"{canonical}::cf={sorted(cf_set)}::seed={self.seed}::epoch={self.epoch}"
+                sub_seed = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:8], "little")
+                local_rng = np.random.default_rng(sub_seed)
+                edges = np.linspace(0, len(rem_pool), need + 1)
+                extra_list = []
+                for i in range(need):
+                    lo = int(math.floor(edges[i]))
+                    hi = min(max(lo + 1, int(math.floor(edges[i + 1]))), len(rem_pool))
+                    extra_list.append(int(rem_pool[int(local_rng.integers(lo, hi))]))
+                extra = np.asarray(extra_list, dtype=np.int64)
+            else:
+                pos = np.linspace(0, len(rem_pool) - 1, need).round().astype(np.int64)
+                extra = rem_pool[pos].astype(np.int64)
+        else:
+            # Capture shorter than num_views: pad deterministically with uniform draws from valid frames
+            pad_pool = np.where(valid_flags)[0]
+            if len(pad_pool) == 0:
+                pad_pool = np.arange(n_total, dtype=np.int64)
+            pad_pos = np.linspace(0, len(pad_pool) - 1, need - len(rem_pool)).round().astype(np.int64)
+            extra = np.concatenate([rem_pool, pad_pool[pad_pos].astype(np.int64)])
+
+        sel = np.sort(np.concatenate([np.asarray(sorted(cf_set), dtype=np.int64), extra]))
+        assert cf_set.issubset(set(int(x) for x in sel.tolist()))
+        return sel
 
     def _select_indices_deterministic(self, canonical: str, valid_flags: np.ndarray) -> np.ndarray:
         """Capture/epoch-keyed view sampling (fixes Codex Stage-1A item #2)."""
@@ -1069,12 +1480,31 @@ class Stage2SpatialDataset(Dataset):
             valid_all = z["valid"].astype(bool)
 
         finite_pose = np.isfinite(c2w_all).all(axis=(1, 2)) & np.isfinite(K_all).all(axis=(1, 2))
-        sel = self._select_indices_deterministic(rec.canonical, valid_all & finite_pose)
+        valid_joint = valid_all & finite_pose
+
+        # If capture has pre-verified E05 v2 row(s), anchor sampled views on ALL contact_frames_1idx!
+        selected_v2_row: Optional[Dict[str, object]] = None
+        selected_v2_cf0: Optional[Tuple[int, ...]] = None
+        sel: Optional[np.ndarray] = None
+        v2_candidates = self.verified_e05_v2_by_scene.get(rec.canonical)
+        if v2_candidates:
+            n_cand = len(v2_candidates)
+            for offset in range(n_cand):
+                cand_row, cand_cf0 = v2_candidates[(idx + self.epoch + offset) % n_cand]
+                try:
+                    sel = self._select_indices_with_contact_frames(rec.canonical, valid_joint, cand_cf0)
+                    selected_v2_row = cand_row
+                    selected_v2_cf0 = cand_cf0
+                    break
+                except ValueError:
+                    continue
+        if sel is None:
+            sel = self._select_indices_deterministic(rec.canonical, valid_joint)
 
         depth_sel = depth_all[sel]
         K_sel = K_all[sel]
         c2w_sel = c2w_all[sel].astype(np.float64)
-        vm_sel = (valid_all & finite_pose)[sel]
+        vm_sel = valid_joint[sel]
         src_h, src_w = depth_sel.shape[1], depth_sel.shape[2]
 
         R_c2w = c2w_sel[:, :3, :3]
@@ -1112,10 +1542,33 @@ class Stage2SpatialDataset(Dataset):
 
         frame_paths = [rec.anchor_frame_paths[int(i)] for i in sel]
         timestamps = torch.tensor([rec.anchor_timestamps[int(i)] for i in sel], dtype=torch.float32)
+        crop_k_hash = compute_crop_k_hash(K_fine, (self.grid_h, self.grid_w))
 
-        trace, has_lm_target = self._build_trace_for_capture(
-            rec, idx, sel, K_fine, timestamps, depth_gt, depth_valid_t, trans_gt
-        )
+        if selected_v2_row is not None and selected_v2_cf0 is not None:
+            if not bool(torch.isfinite(timestamps).all()):
+                raise ValueError(f"Non-finite timestamps on joined E05 v2 capture {rec.canonical!r}")
+            sampled_set = {int(i) for i in sel.tolist()}
+            if not set(selected_v2_cf0).issubset(sampled_set):
+                raise RuntimeError(
+                    f"Contact frames {selected_v2_cf0} missing from sampled frame_ids {sorted(sampled_set)} for {rec.canonical!r}"
+                )
+            gt_solver = selected_v2_row["gt_solver"]
+            assert isinstance(gt_solver, dict)
+            trace = encode_e05_student_qa(
+                prompt=str(selected_v2_row["prompt"]),
+                canonical_answer=str(gt_solver["canonical_answer"]),
+                tokenizer=self.tokenizer,
+                max_seq_len=self.max_seq_len,
+                vocab_size=self.vocab_size,
+                allow_surrogate_tokenizer=isinstance(self.tokenizer, DeterministicTraceTokenizer)
+                and self.allow_surrogate_tokenizer_flag,
+                reject_truncated_answer=True,
+            )
+            has_lm_target = True
+        else:
+            trace, has_lm_target = self._build_trace_for_capture(
+                rec, idx, sel, K_fine, timestamps, depth_gt, depth_valid_t, trans_gt
+            )
         n_horiz = len(self.flow_horizons)
         prompt_mask = (
             trace.prompt_attention_mask
@@ -1150,6 +1603,8 @@ class Stage2SpatialDataset(Dataset):
             "view_mask": torch.from_numpy(vm_sel.astype(bool)),
             "timestamps": timestamps,
             "frame_ids": torch.from_numpy(sel.astype(np.int64)),
+            "crop_k_hash": crop_k_hash,
+            "contact_frames_0idx": list(selected_v2_cf0) if selected_v2_cf0 is not None else [],
             "capture_id": rec.canonical,
             "room_id": rec.room,
             "dataset": rec.dataset,
@@ -1306,6 +1761,7 @@ def apply_gauge_twin(
     flow_horizons: Tuple[int, ...] = (-1, 1, 4, 16),
     mirror_signed_fx_only: bool = False,
     chiral_text_invariant: bool = False,
+    temporal_text_invariant: bool = False,
 ) -> Dict[str, object]:
     """Generate an exact matched GaugeTwin sample with physically consistent geometry.
 
@@ -1592,6 +2048,15 @@ def apply_gauge_twin(
                             dp_rot[i, :, :, h_idx, :] = 0.0
                 out["delta_p_gt"] = dp_rot
                 out["flow_valid"] = fv_ord
+
+        # Temporal-order safety (P1.4): reordering observations via reversal/reference_change invalidates
+        # temporal-order QA targets ("which appeared first?") and action sequences unless explicitly invariant!
+        if not temporal_text_invariant:
+            if "labels" in out and torch.is_tensor(out["labels"]):
+                out["labels"] = torch.full_like(out["labels"], -100)
+            out["has_lm_target"] = torch.tensor(False, dtype=torch.bool)
+        if any(k in out for k in ("actions_gt", "nav_action_gt", "polar_subgoal_gt")):
+            out["vla_valid"] = torch.tensor(False, dtype=torch.bool)
 
         out["gauge_twin_mode"] = mode
         return out

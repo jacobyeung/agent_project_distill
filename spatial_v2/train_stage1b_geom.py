@@ -217,7 +217,10 @@ class Stage1BGaugeTwinK1Dataset(Dataset):
         return np.asarray(chosen, dtype=np.int64)
 
     def __getitem__(self, idx: int) -> Dict[str, object]:
-        rng = np.random.default_rng([self.seed, self.epoch, int(idx)])
+        return self.get_item_with_draw(idx, draw_id=0)
+
+    def get_item_with_draw(self, idx: int, draw_id: int = 0) -> Dict[str, object]:
+        rng = np.random.default_rng([self.seed, self.epoch, int(idx), int(draw_id)])
         rec = self.records[idx]
 
         with np.load(rec.gt_path, allow_pickle=False) as z:
@@ -362,6 +365,7 @@ class Stage1BGaugeTwinK1Dataset(Dataset):
             "plucker_gt": plucker_gt,
             "pmap_gt": pmap_gt,
             "metric_scale_locked": torch.tensor(1.0, dtype=torch.float32),
+            "use_da3_teacher": torch.tensor(1.0, dtype=torch.float32),
             "view_mask": torch.from_numpy(vm_sel.astype(bool)),
             "capture_id": rec.canonical,
             "room_id": rec.room,
@@ -369,6 +373,314 @@ class Stage1BGaugeTwinK1Dataset(Dataset):
             "aug_mode": aug_mode,
             "n_views": int(n_views),
         }
+
+
+DEFAULT_MP3D_MULTIFOV_MANIFEST = (
+    "/scratch/jjyeung/orch_home_distill/work_hab_multifov_train/out/manifest.jsonl"
+)
+
+
+class MultiFovMP3DTrainDataset(Dataset):
+    """Zero-leak multi-FoV (55/72/90/105 deg) Matterport3D train dataset in exact K1 OpenCV +Z-up convention."""
+
+    def __init__(
+        self,
+        manifest_jsonl: str | Path = DEFAULT_MP3D_MULTIFOV_MANIFEST,
+        habitat_meta: str | Path = DEFAULT_HABITAT_E0_META,
+        excl_dir: str | Path = DEFAULT_EXCL_DIR,
+        grid_h: int = 20,
+        grid_w: int = 20,
+        mixed_views: bool = True,
+        seed: int = 42,
+        enable_gauge_twins: bool = True,
+    ) -> None:
+        super().__init__()
+        mpath = Path(manifest_jsonl)
+        if not mpath.is_file():
+            raise FileNotFoundError(f"MP3D multi-FoV manifest not found: {mpath}")
+        self.root = mpath.parent
+        rows = [json.loads(l) for l in mpath.read_text().splitlines() if l.strip()]
+        if not rows:
+            raise RuntimeError(f"Empty MP3D multi-FoV manifest: {mpath}")
+
+        # Fail-closed leakage verification against leak_audit.json, Habitat E0 meta, and 6-blocklist guard
+        audit_path = self.root / "leak_audit.json"
+        if not audit_path.is_file():
+            raise FileNotFoundError(f"Required MP3D leak_audit.json missing next to manifest: {audit_path}")
+        audit = json.loads(audit_path.read_text())
+        if not audit.get("all_checks_passed", False):
+            raise RuntimeError(f"MP3D leak_audit.json failed checks: {audit_path}")
+
+        forbidden_scenes: set[str] = set()
+        for sc_list in audit.get("forbidden_mp3d_scenes", {}).values():
+            forbidden_scenes.update(str(s) for s in sc_list)
+        if Path(habitat_meta).is_file():
+            hm = json.loads(Path(habitat_meta).read_text())
+            for r in hm.get("records", []):
+                sc = r.get("scene") or r.get("scene_id")
+                if sc:
+                    forbidden_scenes.add(str(sc))
+
+        guard2 = Stage2RoomExclusionGuard(excl_dir=excl_dir)
+        for r in rows:
+            sc = str(r["scene_id"])
+            if sc in forbidden_scenes:
+                raise RuntimeError(f"Forbidden MP3D eval/test scene leaked into train manifest: {sc}")
+            if guard2.is_forbidden_for_train(f"mp3d/{sc}", sc, k1_split="train"):
+                raise RuntimeError(f"MP3D scene blocked by Stage2RoomExclusionGuard: {sc}")
+            if str(r.get("coord_convention", "")) != "opencv_c2w_zup_world_v1":
+                raise RuntimeError(f"Unexpected MP3D coord_convention: {r.get('coord_convention')}")
+            clip_p = self.root / r["clip_relpath"]
+            if not clip_p.is_file():
+                raise FileNotFoundError(f"MP3D clip file missing: {clip_p}")
+
+        self.records: List[Dict[str, Any]] = rows
+        self.grid_h = int(grid_h)
+        self.grid_w = int(grid_w)
+        self.hm = self.grid_h // 2
+        self.wm = self.grid_w // 2
+        self.mixed_views = bool(mixed_views)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.enable_gauge_twins = bool(enable_gauge_twins)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def _sample_num_views(self, rng: np.random.Generator) -> int:
+        if not self.mixed_views:
+            return 16
+        u = float(rng.random())
+        if u < 0.35:
+            return 16
+        if u < 0.70:
+            return 5
+        if u < 0.85:
+            return 8
+        if u < 0.93:
+            return 2
+        return 1
+
+    def _select_indices(self, n_total: int, n_views: int, rng: np.random.Generator) -> np.ndarray:
+        if n_views >= n_total:
+            return np.arange(n_total, dtype=np.int64)
+        if n_views == 1:
+            return np.asarray([int(rng.integers(0, n_total))], dtype=np.int64)
+        # 50% contiguous sub-trajectory snippet (online nav prefix), 50% full-clip span (Habitat E0 episode)
+        if n_views <= 8 and float(rng.random()) < 0.50:
+            max_span = min(n_total, max(n_views, n_views * 2))
+            span = int(rng.integers(n_views, max_span + 1))
+            start = int(rng.integers(0, max(1, n_total - span + 1)))
+            pos = np.linspace(start, start + span - 1, n_views).round().astype(np.int64)
+            return np.clip(pos, 0, n_total - 1)
+        edges = np.linspace(0, n_total, n_views + 1)
+        chosen = []
+        for i in range(n_views):
+            lo = int(math.floor(edges[i]))
+            hi = min(n_total, max(lo + 1, int(math.floor(edges[i + 1]))))
+            chosen.append(int(rng.integers(lo, hi)))
+        return np.asarray(chosen, dtype=np.int64)
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        return self.get_item_with_draw(idx, draw_id=0)
+
+    def get_item_with_draw(self, idx: int, draw_id: int = 0) -> Dict[str, object]:
+        rng = np.random.default_rng([self.seed + 7919, self.epoch, int(idx), int(draw_id)])
+        rec = self.records[idx]
+        clip_p = self.root / rec["clip_relpath"]
+
+        with np.load(clip_p, allow_pickle=False) as z:
+            rgb_all = z["rgb"]                      # [16, 280, 280, 3] uint8
+            depth_all = z["depth_m"].astype(np.float32)  # [16, 280, 280]
+            K_all = z["K"].astype(np.float64)       # [16, 3, 3]
+            c2w_all = z["c2w"].astype(np.float64)   # [16, 4, 4]
+
+        n_total = int(rgb_all.shape[0])
+        n_views = self._sample_num_views(rng)
+        sel = self._select_indices(n_total, n_views, rng)
+
+        # Preserve exact rendered multi-FoV (55/72/90/105 deg): clean / physical mirror / reversal (NO zoom-in crop!)
+        aug_mode = "clean"
+        do_mirror = False
+        do_reverse = False
+        if self.enable_gauge_twins:
+            u = float(rng.random())
+            if u < 0.65:
+                aug_mode = "clean"
+            elif u < 0.85:
+                aug_mode = "mirror"
+                do_mirror = True
+            else:
+                aug_mode = "reversal"
+                do_reverse = True
+
+        if do_reverse and n_views > 1:
+            sel = sel[::-1].copy()
+
+        rgb_sel = rgb_all[sel]           # [N, H, W, 3] uint8
+        depth_sel = depth_all[sel]       # [N, H, W] float32
+        K_sel = K_all[sel].copy()        # [N, 3, 3] float64
+        c2w_sel = c2w_all[sel]           # [N, 4, 4] float64
+        vm_sel = np.isfinite(c2w_sel).all(axis=(1, 2)) & np.isfinite(K_sel).all(axis=(1, 2))
+        src_h, src_w = int(depth_sel.shape[1]), int(depth_sel.shape[2])
+
+        R_c2w = c2w_sel[:, :3, :3]
+        t_c2w = c2w_sel[:, :3, 3]
+        R_w2c = np.swapaxes(R_c2w, -1, -2)
+        t_w2c = -np.einsum("nij,nj->ni", R_w2c, t_c2w)
+
+        z_world = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        grav_cam = np.einsum("nij,j->ni", R_w2c, z_world)
+        grav_cam = grav_cam / np.linalg.norm(grav_cam, axis=-1, keepdims=True).clip(min=1e-7)
+
+        rot_t = torch.from_numpy(R_w2c.astype(np.float32)).unsqueeze(0)
+        trans_t = torch.from_numpy(t_w2c.astype(np.float32)).unsqueeze(0)
+        grav_t = torch.from_numpy(grav_cam.astype(np.float32)).unsqueeze(0)
+        rot_canon, trans_canon = compute_gravity_leveled_poses(rot_t, trans_t, grav_t[:, 0])
+        rot_gt = rot_canon.squeeze(0)
+        trans_gt = trans_canon.squeeze(0)
+        gravity_gt = grav_t.squeeze(0)
+
+        if do_mirror:
+            rgb_sel = np.ascontiguousarray(rgb_sel[:, :, ::-1, :])
+            depth_sel = np.ascontiguousarray(depth_sel[:, :, ::-1])
+            K_sel[:, 0, 2] = float(src_w) - K_sel[:, 0, 2]
+            M = torch.diag(torch.tensor([-1.0, 1.0, 1.0], dtype=torch.float32))
+            rot_gt = M @ rot_gt @ M
+            trans_gt = torch.einsum("ij,nj->ni", M, trans_gt)
+            gravity_gt = torch.einsum("ij,nj->ni", M, gravity_gt)
+
+        fx_w = np.clip(np.abs(K_sel[:, 0, 0]) / float(src_w), 0.1, 10.0)
+        fy_h = np.clip(np.abs(K_sel[:, 1, 1]) / float(src_h), 0.1, 10.0)
+        log_fx_w_gt = torch.from_numpy(np.log(fx_w).astype(np.float32))
+        log_fy_h_gt = torch.from_numpy(np.log(fy_h).astype(np.float32))
+
+        depth_fine, depth_valid = _masked_downsample_depth(depth_sel, self.grid_h, self.grid_w)
+        depth_gt = torch.from_numpy(depth_fine)
+        depth_valid_t = torch.from_numpy(depth_valid) & torch.from_numpy(vm_sel)[:, None, None]
+
+        K_fine = torch.from_numpy(_scale_intrinsics(K_sel, src_h, src_w, self.grid_h, self.grid_w))
+        K_merged = torch.from_numpy(_scale_intrinsics(K_sel, src_h, src_w, self.hm, self.wm))
+
+        plucker_gt = compute_plucker_rays(K_merged, rot_gt, trans_gt, self.hm, self.wm)
+        pmap_gt = unproject_depth(depth_gt, K_fine, rot_gt, trans_gt)
+        pmap_gt = torch.where(depth_valid_t.unsqueeze(-1), pmap_gt, torch.zeros_like(pmap_gt))
+
+        out_h, out_w = self.grid_h * 14, self.grid_w * 14
+        rgb_t = torch.from_numpy(rgb_sel.astype(np.float32) / 255.0).permute(0, 3, 1, 2).contiguous()
+        if rgb_t.shape[-2:] != (out_h, out_w):
+            rgb_t = F.interpolate(rgb_t, size=(out_h, out_w), mode="bilinear", align_corners=False)
+        m = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+        s = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
+        rgb_da3 = (rgb_t - m) / s
+
+        return {
+            "rgb_da3": rgb_da3,
+            "depth_gt": depth_gt,
+            "depth_valid": depth_valid_t,
+            "rot_gt": rot_gt,
+            "trans_gt": trans_gt,
+            "gravity_gt": gravity_gt,
+            "log_fx_w_gt": log_fx_w_gt,
+            "log_fy_h_gt": log_fy_h_gt,
+            "K_fine": K_fine,
+            "K_merged": K_merged,
+            "plucker_gt": plucker_gt,
+            "pmap_gt": pmap_gt,
+            "metric_scale_locked": torch.tensor(1.0, dtype=torch.float32),
+            "use_da3_teacher": torch.tensor(0.0, dtype=torch.float32),
+            "view_mask": torch.from_numpy(vm_sel.astype(bool)),
+            "capture_id": f"mp3d/{rec['scene_id']}_ep{rec['episode_id']}_fov{int(round(rec['hfov_deg']))}",
+            "room_id": str(rec["scene_id"]),
+            "dataset": "hab_multifov_train",
+            "aug_mode": aug_mode,
+            "n_views": int(n_views),
+        }
+
+
+class BalancedMultiSourceDataset(Dataset):
+    """Dataset-balanced deterministic schedule across K1 datasets and optional multi-FoV MP3D train clips."""
+
+    def __init__(
+        self,
+        k1_ds: Stage1BGaugeTwinK1Dataset,
+        mp3d_ds: Optional[MultiFovMP3DTrainDataset] = None,
+        mp3d_prob: float = 0.28,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        self.k1_ds = k1_ds
+        self.mp3d_ds = mp3d_ds
+        self.seed = int(seed)
+        self.epoch = 0
+
+        # Group K1 indices by dataset name
+        self.k1_groups: Dict[str, List[int]] = {}
+        for i, rec in enumerate(k1_ds.records):
+            self.k1_groups.setdefault(rec.dataset, []).append(i)
+
+        k1_total_prob = 1.0 - float(mp3d_prob) if mp3d_ds is not None else 1.0
+        # Target K1 ratios: slightly emphasize scannet & scannetpp while keeping strong arkitscenes coverage
+        # Default with mp3d_prob=0.28 -> arkitscenes=0.26, scannet=0.23, scannetpp=0.23, hab_multifov_train=0.28
+        raw_k1_weights = {"arkitscenes": 0.26, "scannet": 0.23, "scannetpp": 0.23}
+        self.group_names: List[str] = []
+        self.group_probs: List[float] = []
+        k1_names = sorted(self.k1_groups.keys())
+        k1_w = [raw_k1_weights.get(n, 0.23) for n in k1_names]
+        k1_w_sum = sum(k1_w)
+        for n, w in zip(k1_names, k1_w):
+            self.group_names.append(n)
+            self.group_probs.append(k1_total_prob * (w / k1_w_sum))
+        if mp3d_ds is not None:
+            self.group_names.append("hab_multifov_train")
+            self.group_probs.append(float(mp3d_prob))
+
+        self.epoch_len = len(k1_ds) + (len(mp3d_ds) if mp3d_ds is not None else 0)
+        self.schedule: List[Tuple[str, int, int]] = []
+        self.set_epoch(0)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self.k1_ds.set_epoch(epoch)
+        if self.mp3d_ds is not None:
+            self.mp3d_ds.set_epoch(epoch)
+
+        rng = np.random.default_rng([self.seed + 31337, self.epoch])
+        counts = [int(round(p * self.epoch_len)) for p in self.group_probs]
+        diff = self.epoch_len - sum(counts)
+        if diff != 0:
+            counts[0] += diff
+
+        slots: List[Tuple[str, int, int]] = []
+        for gname, cnt in zip(self.group_names, counts):
+            pool = list(range(len(self.mp3d_ds))) if gname == "hab_multifov_train" else list(self.k1_groups[gname])
+            # Draw via shuffled full passes so every clip in the group is visited evenly, with unique draw_id
+            drawn: List[int] = []
+            while len(drawn) < cnt:
+                perm = rng.permutation(pool).tolist()
+                drawn.extend(perm)
+            drawn = drawn[:cnt]
+            seen_cnt: Dict[int, int] = {}
+            for idx in drawn:
+                d_id = seen_cnt.get(idx, 0)
+                seen_cnt[idx] = d_id + 1
+                slots.append((gname, int(idx), int(d_id)))
+
+        order = rng.permutation(len(slots))
+        self.schedule = [slots[int(i)] for i in order]
+
+    def __len__(self) -> int:
+        return len(self.schedule)
+
+    def __getitem__(self, slot_idx: int) -> Dict[str, object]:
+        gname, idx, draw_id = self.schedule[slot_idx]
+        if gname == "hab_multifov_train":
+            assert self.mp3d_ds is not None
+            return self.mp3d_ds.get_item_with_draw(idx, draw_id=draw_id)
+        return self.k1_ds.get_item_with_draw(idx, draw_id=draw_id)
 
 
 def build_deployable_state_dict(
@@ -628,10 +940,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-gauge-twins", action="store_true")
     p.add_argument("--resume", type=str, default=None, help="Resume Stage-1B checkpoint (.pt) cleanly")
     p.add_argument(
+        "--init-weights",
+        type=str,
+        default=None,
+        help="Warm-start model weights ONLY from a Stage-1B checkpoint (.pt) with fresh step=0 optimizer/schedule",
+    )
+    p.add_argument(
         "--resume-warmup-steps",
         type=int,
         default=20,
         help="Short LR ramp when resuming from a weights-only checkpoint without optimizer state",
+    )
+    p.add_argument(
+        "--mp3d-manifest",
+        type=str,
+        default=None,
+        help="Optional zero-leak multi-FoV Matterport3D train manifest.jsonl",
+    )
+    p.add_argument(
+        "--mp3d-prob",
+        type=float,
+        default=0.28,
+        help="Batch sampling probability for multi-FoV MP3D train clips (when --mp3d-manifest is set)",
+    )
+    p.add_argument(
+        "--balanced-sampling",
+        action="store_true",
+        help="Use dataset-balanced sampling across arkitscenes, scannet, scannetpp, and optional hab_multifov_train",
     )
     return p.parse_args()
 
@@ -645,8 +980,11 @@ def main() -> None:
     log_path = out_dir / "train_log.jsonl"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # 1. Build leakage-verified K1 train & heldout val datasets
-    train_ds = Stage1BGaugeTwinK1Dataset(
+    if args.resume and args.init_weights:
+        raise ValueError("Pass at most one of --resume and --init-weights.")
+
+    # 1. Build leakage-verified K1 train (+ optional zero-leak multi-FoV MP3D train) & heldout val datasets
+    k1_train_ds = Stage1BGaugeTwinK1Dataset(
         manifest_path=args.manifest,
         frames_root=args.frames_root,
         excl_dir=args.excl_dir,
@@ -657,6 +995,28 @@ def main() -> None:
         seed=args.seed,
         enable_gauge_twins=not args.no_gauge_twins,
     )
+    mp3d_train_ds: Optional[MultiFovMP3DTrainDataset] = None
+    if args.mp3d_manifest:
+        mp3d_train_ds = MultiFovMP3DTrainDataset(
+            manifest_jsonl=args.mp3d_manifest,
+            habitat_meta=args.habitat_meta,
+            excl_dir=args.excl_dir,
+            grid_h=args.grid_size,
+            grid_w=args.grid_size,
+            mixed_views=not args.no_mixed_views,
+            seed=args.seed,
+            enable_gauge_twins=not args.no_gauge_twins,
+        )
+    use_balanced_loader = bool(args.balanced_sampling or mp3d_train_ds is not None)
+    if use_balanced_loader:
+        train_ds: Dataset = BalancedMultiSourceDataset(
+            k1_ds=k1_train_ds,
+            mp3d_ds=mp3d_train_ds,
+            mp3d_prob=args.mp3d_prob,
+            seed=args.seed,
+        )
+    else:
+        train_ds = k1_train_ds
     val_ds = LocalK1CaptureDataset(
         split="val",
         num_views=args.num_views,
@@ -719,17 +1079,18 @@ def main() -> None:
     resume_epoch: Optional[int] = None
     resume_opt_state: Optional[Dict[str, Any]] = None
     resume_payload: Optional[Dict[str, Any]] = None
-    if args.resume:
-        resume_path = Path(args.resume)
-        if not resume_path.is_file():
-            raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
-        resume_payload = torch.load(str(resume_path), map_location="cpu", weights_only=False)
-        sd_check = resume_payload.get("trainable_state_dict", resume_payload)
+    warm_ckpt_path = args.resume or args.init_weights
+    if warm_ckpt_path:
+        ckpt_p = Path(warm_ckpt_path)
+        if not ckpt_p.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {ckpt_p}")
+        ckpt_loaded = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+        sd_check = ckpt_loaded.get("trainable_state_dict", ckpt_loaded)
         bad_keys = [k for k in sd_check.keys() if "da3_metric" in k]
         if bad_keys:
-            raise RuntimeError(f"Resume checkpoint illegally contains da3_metric keys: {bad_keys[:5]}")
+            raise RuntimeError(f"Checkpoint illegally contains da3_metric keys: {bad_keys[:5]}")
         res_manifest = trunk.load_arm_c_delta(
-            delta_ckpt=resume_path,
+            delta_ckpt=ckpt_p,
             aux_modules={"depth_head": depth_head, "pose_head": pose_head},
             strict_trunk_keys=True,
             compute_file_hashes=True,
@@ -748,22 +1109,24 @@ def main() -> None:
         miss_pose = sorted(set(pose_head.state_dict().keys()) - loaded_pose)
         if miss_depth or miss_pose:
             raise RuntimeError(
-                f"Resume checkpoint {resume_path} missing native head keys: "
+                f"Checkpoint {ckpt_p} missing native head keys: "
                 f"depth={miss_depth[:5]}, pose={miss_pose[:5]}"
             )
-        resume_step = int(resume_payload.get("step", 0))
-        if "epoch" in resume_payload:
-            resume_epoch = int(resume_payload["epoch"])
-        if "optimizer_state_dict" in resume_payload:
-            resume_opt_state = resume_payload["optimizer_state_dict"]
-        else:
-            opt_sidecar = resume_path.parent / "resume_opt_state.pt"
-            if opt_sidecar.is_file():
-                side_payload = torch.load(str(opt_sidecar), map_location="cpu", weights_only=False)
-                if int(side_payload.get("step", -1)) == resume_step and "optimizer_state_dict" in side_payload:
-                    resume_opt_state = side_payload["optimizer_state_dict"]
-                    if "epoch" in side_payload:
-                        resume_epoch = int(side_payload["epoch"])
+        if args.resume:
+            resume_payload = ckpt_loaded
+            resume_step = int(resume_payload.get("step", 0))
+            if "epoch" in resume_payload:
+                resume_epoch = int(resume_payload["epoch"])
+            if "optimizer_state_dict" in resume_payload:
+                resume_opt_state = resume_payload["optimizer_state_dict"]
+            else:
+                opt_sidecar = ckpt_p.parent / "resume_opt_state.pt"
+                if opt_sidecar.is_file():
+                    side_payload = torch.load(str(opt_sidecar), map_location="cpu", weights_only=False)
+                    if int(side_payload.get("step", -1)) == resume_step and "optimizer_state_dict" in side_payload:
+                        resume_opt_state = side_payload["optimizer_state_dict"]
+                        if "epoch" in side_payload:
+                            resume_epoch = int(side_payload["epoch"])
 
     trunk = trunk.to(device)
     depth_head = depth_head.to(device)
@@ -815,16 +1178,24 @@ def main() -> None:
     n_trunk_tr = sum(p.numel() for p in trunk_params)
     n_depth_tr = sum(p.numel() for p in depth_head.parameters() if p.requires_grad)
     n_pose_tr = sum(p.numel() for p in pose_head.parameters() if p.requires_grad)
+    sampling_mix = (
+        dict(zip(train_ds.group_names, [round(p, 4) for p in train_ds.group_probs]))
+        if isinstance(train_ds, BalancedMultiSourceDataset)
+        else {"k1_uniform": 1.0}
+    )
     run_meta = {
-        "stage": "stage1b_geom_v2",
+        "stage": "stage1b_geom_v4" if args.mp3d_manifest else "stage1b_geom_v2",
         "da3_metric_exported": False,
         "train_only_da3_metric_teacher": True,
+        "init_weights": str(args.init_weights) if args.init_weights else None,
         "resumed_from": str(args.resume) if args.resume else None,
         "resumed_step": resume_step,
         "restored_optimizer_state": has_restored_opt,
-        "split_sha256": train_ds.split_sha256,
-        "train_captures": len(train_ds),
-        "train_rooms": train_ds.split_summary["train_rooms"],
+        "split_sha256": k1_train_ds.split_sha256,
+        "train_captures": len(k1_train_ds),
+        "train_rooms": k1_train_ds.split_summary["train_rooms"],
+        "mp3d_train_clips": len(mp3d_train_ds) if mp3d_train_ds is not None else 0,
+        "sampling_mix": sampling_mix,
         "val_captures": len(val_ds),
         "val_rooms": val_ds.split_summary["val_rooms"],
         "mixed_views": not args.no_mixed_views,
@@ -840,16 +1211,14 @@ def main() -> None:
     meta_name = "run_meta_resume.json" if args.resume else "run_meta.json"
     (out_dir / meta_name).write_text(json.dumps(run_meta, indent=2) + "\n")
     print(
-        f"[Stage1B-Geom Init] train={len(train_ds)} ({train_ds.split_summary['train_rooms']} rooms) | "
-        f"val={len(val_ds)} (sha256={train_ds.split_sha256[:12]}) | "
+        f"[Stage1B-Geom Init] k1_train={len(k1_train_ds)} ({k1_train_ds.split_summary['train_rooms']} rooms) "
+        f"mp3d_train={len(mp3d_train_ds) if mp3d_train_ds is not None else 0} | "
+        f"val={len(val_ds)} (sha256={k1_train_ds.split_sha256[:12]}) | "
         f"trainable={(n_trunk_tr+n_depth_tr+n_pose_tr)/1e6:.2f}M | "
-        f"mixed_views={not args.no_mixed_views} gauge_twins={not args.no_gauge_twins} "
-        f"head_lr={args.head_lr} trunk_lr={args.trunk_lr}"
-        + (
-            f" | RESUME step={resume_step} opt_restored={has_restored_opt}"
-            if args.resume
-            else ""
-        ),
+        f"mix={sampling_mix} | mixed_views={not args.no_mixed_views} gauge_twins={not args.no_gauge_twins} "
+        f"head_lr={args.head_lr} trunk_lr={args.trunk_lr} cam_dec_lr={args.cam_dec_lr}"
+        + (f" | INIT_WEIGHTS={Path(args.init_weights).name}" if args.init_weights else "")
+        + (f" | RESUME step={resume_step} opt_restored={has_restored_opt}" if args.resume else ""),
         flush=True,
     )
 
@@ -878,7 +1247,7 @@ def main() -> None:
                 device=device,
                 fail_on_nan=True,
             )
-            k1_res["split_sha256"] = train_ds.split_sha256
+            k1_res["split_sha256"] = k1_train_ds.split_sha256
             hab_res = evaluate_habitat_e0(
                 trunk=trunk,
                 depth_head=depth_head,
@@ -1011,12 +1380,12 @@ def main() -> None:
         train_loader = DataLoader(
             train_ds,
             batch_size=args.batch_size,
-            shuffle=True,
+            shuffle=(not use_balanced_loader),
             num_workers=args.num_workers,
             collate_fn=collate_k1_batch,
             pin_memory=(device.type == "cuda"),
             drop_last=True,
-            generator=loader_gen,
+            generator=loader_gen if not use_balanced_loader else None,
         )
 
         for batch in train_loader:
@@ -1049,8 +1418,18 @@ def main() -> None:
                 continue
 
             # P0.3: keep CameraDec, DualDPT, SE(3) pose & scale math strictly in FP32
+            use_teacher_batch = (
+                bool(batch["use_da3_teacher"][0].item() > 0.5)
+                if "use_da3_teacher" in batch
+                else True
+            )
             with torch.amp.autocast(device_type=device.type, enabled=False):
-                tout = trunk(rgb_da3)
+                saved_tea_flag = trunk.include_metric_teacher
+                trunk.include_metric_teacher = bool(saved_tea_flag and use_teacher_batch and args.w_da3_distill > 0.0)
+                try:
+                    tout = trunk(rgb_da3)
+                finally:
+                    trunk.include_metric_teacher = saved_tea_flag
                 geo_raw = pose_head(tout, depth_head, K_supplied=None, view_mask=vm)
 
                 # Single focal-normalized depth zK (detached log_fx_w_pred -> ZERO z0 vs zK conflict!)
@@ -1120,19 +1499,23 @@ def main() -> None:
                     l_equiv = rgb_da3.new_zeros(())
                     m_equiv = {"equiv_total": 0.0, "equiv_gamma": 0.0, "equiv_shape": 0.0}
 
-                # Term 4: 0.5*(fx+fy)-consistent frozen da3_metric distillation on GT holes + dense SI
-                assert tout.da3_metric_depth is not None
-                l_tea, m_tea = compute_da3_teacher_distill_loss(
-                    depth_out_zK=depth_out_zK,
-                    da3_metric_depth=tout.da3_metric_depth,
-                    log_fx_w_base=tout.log_fx_w_base,
-                    log_fy_h_base=tout.log_fy_h_base,
-                    log_fx_w_gt=log_fx_w_gt,
-                    log_fy_h_gt=log_fy_h_gt,
-                    depth_gt=depth_gt,
-                    gt_valid=gt_valid,
-                    view_mask=vm,
-                )
+                # Term 4: 0.5*(fx+fy)-consistent frozen da3_metric distillation on K1 GT holes + dense SI
+                # (Skipped on exact synthetic multi-FoV MP3D clips where dense GT depth/pose/FoV are exact!)
+                if use_teacher_batch and tout.da3_metric_depth is not None and args.w_da3_distill > 0.0:
+                    l_tea, m_tea = compute_da3_teacher_distill_loss(
+                        depth_out_zK=depth_out_zK,
+                        da3_metric_depth=tout.da3_metric_depth,
+                        log_fx_w_base=tout.log_fx_w_base,
+                        log_fy_h_base=tout.log_fy_h_base,
+                        log_fx_w_gt=log_fx_w_gt,
+                        log_fy_h_gt=log_fy_h_gt,
+                        depth_gt=depth_gt,
+                        gt_valid=gt_valid,
+                        view_mask=vm,
+                    )
+                else:
+                    l_tea = rgb_da3.new_zeros(())
+                    m_tea = {"tea_distill": 0.0, "tea_hole_l1": 0.0, "tea_si_l1": 0.0, "tea_hole_px": 0.0}
 
                 # Term 5: Pose, gravity, strong L1 FoV, Plucker ray, and masked world pointmap loss
                 # Use focal-scaled pmap_world with GT K during pmap loss for consistent scale supervision
@@ -1245,6 +1628,7 @@ def main() -> None:
                         "fov_l1": float(fov_l1.detach().item()),
                         "valid_gt_px": n_valid_gt,
                         "n_views": int(rgb_da3.shape[1]),
+                        "dataset": str(batch["dataset"][0]),
                         "aug_mode": str(batch["aug_mode"][0]),
                         **m_direct,
                         **m_equiv,
@@ -1254,7 +1638,7 @@ def main() -> None:
                     with open(log_path, "a") as f:
                         f.write(json.dumps(rec) + "\n")
                     print(
-                        f"[Stage1B] step={step}/{args.max_steps} N={rec['n_views']:2d} loss={rec['loss_total']:.3f} "
+                        f"[Stage1B] step={step}/{args.max_steps} ds={rec['dataset'][:8]:8s} N={rec['n_views']:2d} loss={rec['loss_total']:.3f} "
                         f"(scL1={rec['direct_scale_l1']:.3f} logL1={rec['direct_log_l1']:.3f} "
                         f"eqG={rec['equiv_gamma']:.3f} tea={rec['tea_distill']:.3f} "
                         f"pose={rec['pose']:.3f} grav={rec['gravity']:.4f} fovL1={rec['fov_l1']:.3f}) "

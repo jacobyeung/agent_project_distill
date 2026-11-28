@@ -1,0 +1,120 @@
+{
+  "status": "PASS",
+  "host": "trinity-2-28",
+  "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+  "cuda_visible_devices": "7",
+  "torch_version": "2.10.0+cu128",
+  "total_params": 10817392309,
+  "total_params_billions": 10.817,
+  "weights_sources": {
+    "qwen35_ckpt": "/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights",
+    "da3_dir": "/scratch/jjyeung/geo_bakeoff_kit/assets/da3",
+    "arm_c_delta_ckpt": "/scratch/jjyeung/orch_home_distill/spatial_v2/runs/kt6_s1a_arm_c_v1/ckpt_step_001000.pt",
+    "arm_c_delta_loaded_keys": 84,
+    "da3_metric_exported": false
+  },
+  "real_e05_v2_s3_batch": {
+    "source_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_traces.jsonl",
+    "join_stats": {
+      "total_e05_rows": 2500,
+      "matched": 2500,
+      "matched_captures": 184,
+      "rejected": 0,
+      "geometry_only": 49,
+      "rejection_reasons": {}
+    },
+    "capture_id": "arkitscenes/41069076",
+    "has_lm_target": true,
+    "supervised_label_tokens": 9,
+    "contact_frames_0idx": [
+      0,
+      5,
+      10,
+      19,
+      20,
+      23
+    ],
+    "sampled_frame_ids": [
+      0,
+      1,
+      5,
+      10,
+      19,
+      20,
+      23,
+      31
+    ],
+    "all_contact_frames_present": true,
+    "crop_k_hash": "3b9f0777847065aa",
+    "tool_telemetry_leaks": 0
+  },
+  "fsdp2_real_weights_step": {
+    "backend": "nccl",
+    "fsdp2_group_counts": {
+      "bf16_groups": 221,
+      "fp32_groups": 53
+    },
+    "conv1d_is_separate_fsdp_child": false,
+    "conv30_forward_probe": {
+      "is_dtensor_in_forward": false,
+      "weight_dtype_in_forward": "torch.float32",
+      "weight_shape": [
+        8192,
+        1,
+        4
+      ]
+    },
+    "hooked_deltanet_fp32_count": 72,
+    "sentinel_inside_fsdp2_forward": {
+      "model.language_model.layers.0.linear_attn.A_log": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.dt_bias": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.norm.weight": 1.000100016593933
+    },
+    "lr": 1e-05,
+    "loss": 8.419836,
+    "l_lm": 3.161033,
+    "l_geo": 4.524711,
+    "l_vla_aux": 1.468184,
+    "grad_norm_pre_clip": 97.893227,
+    "fp32_master_param_deltas_lr1e5": {
+      "layer30_mlp_down_proj_max_abs_delta": 1.0028481483459473e-05,
+      "layer30_deltanet_a_log_max_abs_delta": 1.0251998901367188e-05,
+      "layer30_deltanet_conv1d_max_abs_delta": 1.0073184967041016e-05,
+      "frontend_depth_head_max_abs_delta": 9.999977919505909e-06
+    },
+    "nan_or_inf_count": 0,
+    "step_sec": 2.871,
+    "peak_vram_gib": 28.684
+  },
+  "export_and_isolated_subprocess_cold_reload": {
+    "bundle_dir": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/g0_receipts/g0_v3_gpu7_bundle",
+    "export_sec": 32.37,
+    "weights_sha256": "6c9af66cd5d62d9a0be9996e3aa3b71a5b3f6c525eb284606a6087f8ae9bcfa2",
+    "total_tensors": 2025,
+    "tokenizer_saved": true,
+    "status": "PASS",
+    "isolated_subprocess_pid": 1175242,
+    "reload_sec": 238.18,
+    "verified_fp32_count": 72,
+    "optimizer_steps": 1,
+    "trinity_path_free": true,
+    "rotary_dtypes": {
+      "text_inv_freq": "torch.float32",
+      "text_original_inv_freq": "torch.float32",
+      "vision_inv_freq": "torch.float32"
+    },
+    "sentinel_inside_cold_reloaded_forward": {
+      "model.language_model.layers.0.linear_attn.A_log": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.dt_bias": 1.000100016593933,
+      "model.language_model.layers.0.linear_attn.norm.weight": 1.000100016593933
+    },
+    "parity": {
+      "logits_max_abs_diff": 0.0,
+      "z_final_max_abs_diff": 0.0,
+      "actions_mean_max_abs_diff": 0.0
+    },
+    "fast_eval_heads_trained": true,
+    "fast_eval_optimizer_steps": 1
+  },
+  "total_elapsed_sec": 531.49
+}

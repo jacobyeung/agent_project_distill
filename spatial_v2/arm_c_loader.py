@@ -635,13 +635,56 @@ class ArmCPretrainedTrunk(nn.Module):
         self.load_manifest.delta_key_map = key_map
         return self.load_manifest
 
+    @staticmethod
+    def _build_view_global_attn_mask(
+        view_mask: Optional[torch.Tensor],
+        bsz: int,
+        n_views: int,
+        tokens_per_view: int,
+        streaming_causal: bool,
+        device: torch.device,
+    ) -> Optional[torch.Tensor]:
+        """Build `[B, N*T, N*T]` boolean SDPA mask (`True = attend`) for single-pass collective-safe global attn.
+
+        - Non-streaming with all valid views -> returns `None` (full unmasked SDPA).
+        - Non-streaming with masked views -> query view `q` attends ONLY to valid key views `k` (`vm[b, k]`).
+        - Streaming causal -> query view `q` attends ONLY to valid prefix key views `k <= q & vm[b, k]`.
+        - Empty prefix / all-invalid row fallback -> self-view diagonal `k == q` prevents NaN in SDPA while
+          post-forward masking zeroes invalid-view outputs cleanly.
+        """
+        vm_b = (
+            view_mask.to(device=device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        )
+        all_valid = bool(vm_b.all().item())
+        if (not streaming_causal) and all_valid:
+            return None
+
+        if streaming_causal and n_views > 1:
+            idx = torch.arange(n_views, device=device)
+            causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [N, N]: k <= q
+            view_allow = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)  # [B, N, N]
+        else:
+            view_allow = vm_b.unsqueeze(1).expand(bsz, n_views, n_views).clone()  # [B, N, N]
+
+        eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
+        view_allow = torch.where(view_allow.any(dim=-1, keepdim=True), view_allow, eye_n)
+        return view_allow.repeat_interleave(tokens_per_view, dim=1).repeat_interleave(tokens_per_view, dim=2)
+
     def _run_backbone_live(
         self,
         rgb: torch.Tensor,
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
+        view_mask: Optional[torch.Tensor] = None,
     ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
-        """Run DA3 40-block ViT-G/14 keeping live blocks & norm differentiable and enforcing streaming causality."""
+        """Run DA3 40-block ViT-G/14 in ONE uniform collective-safe pass per batch (zero view_mask branching!).
+
+        Invokes every `vit.blocks[i]` (0..39) and `vit.norm` EXACTLY ONCE per batch regardless of
+        `view_mask` sparsity or `streaming_causal`, so multi-rank FSDP2 ranks with different valid-view
+        masks always execute identical all-gather / reduce-scatter collective sequences (P0).
+        """
         from depth_anything_3.model.reference_view_selector import (
             reorder_by_reference,
             restore_original_order,
@@ -653,24 +696,49 @@ class ArmCPretrainedTrunk(nn.Module):
         bsz, n_views, _, h, w = rgb.shape
         patch_start = 1 + vit.num_register_tokens
 
-        # In causal streaming mode, never reorder views based on future frames!
+        vm_b = (
+            view_mask.to(device=rgb.device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=rgb.device)
+        )
+        all_valid = bool(vm_b.all().item())
         effective_ref = "first" if streaming_causal else ref_view_strategy
 
-        # Non-streaming lora16 can use native backbone forward directly;
-        # streaming_causal lora16 MUST run the explicit causal loop so global attention is masked!
-        if self.trunk_mode == "lora16" and not streaming_causal:
-            feats, _ = self.da3.backbone(
-                rgb, cam_token=None, export_feat_layers=[], ref_view_strategy=effective_ref
-            )
-            return list(feats)
-
         # Split frozen stem vs live differentiable tail:
-        #   - lora16: blocks 0..12 frozen, blocks 13..39 live differentiable (with causal global attn!)
+        #   - lora16: blocks 0..12 frozen, blocks 13..39 live differentiable
         #   - last4 / frozen: blocks 0..35 frozen, blocks 36..39 live differentiable
         live_start = 13 if self.trunk_mode == "lora16" else self.split_block_idx
 
+        def _assign_camera_tokens(tensor_x: torch.Tensor) -> torch.Tensor:
+            if all_valid or n_views == 1:
+                ref_token = vit.camera_token[:, :1].expand(bsz, -1, -1)
+                if n_views > 1:
+                    src_token = vit.camera_token[:, 1:].expand(bsz, n_views - 1, -1)
+                    cam_tok = torch.cat([ref_token, src_token], dim=1)
+                else:
+                    cam_tok = ref_token
+            else:
+                # Place ref_token on each sample's first valid view so masked leading views never take ref slot
+                first_v = vm_b.long().argmax(dim=1)  # [B]
+                is_ref = torch.arange(n_views, device=tensor_x.device).unsqueeze(0) == first_v.unsqueeze(1)
+                ref_tok = vit.camera_token[:, :1].expand(bsz, n_views, -1)
+                src_tok = vit.camera_token[:, 1:].expand(bsz, n_views, -1)
+                cam_tok = torch.where(is_ref.unsqueeze(-1), ref_tok, src_tok)
+            out_t = tensor_x.clone()
+            out_t[:, :, 0] = cam_tok.to(dtype=tensor_x.dtype)
+            return out_t
+
         with torch.no_grad():
             x = vit.prepare_tokens_with_masks(rgb)
+            toks_per_view = x.shape[2]
+            global_attn_mask = self._build_view_global_attn_mask(
+                view_mask=vm_b,
+                bsz=bsz,
+                n_views=n_views,
+                tokens_per_view=toks_per_view,
+                streaming_causal=streaming_causal,
+                device=x.device,
+            )
             pos, pos_nodiff = vit._prepare_rope(bsz, n_views, h, w, x.device)
             out_early: List[Tuple[torch.Tensor, torch.Tensor]] = []
             local_x: Optional[torch.Tensor] = None
@@ -682,6 +750,7 @@ class ArmCPretrainedTrunk(nn.Module):
 
                 if (
                     (not streaming_causal)
+                    and all_valid
                     and vit.alt_start != -1
                     and i == vit.alt_start - 1
                     and x.shape[1] >= THRESH_FOR_REF_SELECTION
@@ -691,16 +760,10 @@ class ArmCPretrainedTrunk(nn.Module):
                     local_x = reorder_by_reference(local_x, b_idx)
 
                 if vit.alt_start != -1 and i == vit.alt_start:
-                    ref_token = vit.camera_token[:, :1].expand(bsz, -1, -1)
-                    src_token = vit.camera_token[:, 1:].expand(bsz, n_views - 1, -1)
-                    cam_token = torch.cat([ref_token, src_token], dim=1)
-                    x[:, :, 0] = cam_token
+                    x = _assign_camera_tokens(x)
 
                 if vit.alt_start != -1 and i >= vit.alt_start and i % 2 == 1:
-                    if streaming_causal and n_views > 1:
-                        x = self._causal_global_step(vit, x, blk, pos=g_pos)
-                    else:
-                        x = vit.process_attention(x, blk, "global", pos=g_pos)
+                    x = vit.process_attention(x, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
                 else:
                     x = vit.process_attention(x, blk, "local", pos=l_pos)
                     local_x = x
@@ -719,7 +782,7 @@ class ArmCPretrainedTrunk(nn.Module):
             x_stem = x.detach()
             local_x_stem = local_x.detach() if local_x is not None else x.detach()
 
-        # Live differentiable tail (blocks live_start..39 + norm)
+        # Live differentiable tail (blocks live_start..39 + norm) — always 1 call per block!
         x_s = x_stem
         local_s = local_x_stem
         for idx in range(live_start, len(vit.blocks)):
@@ -727,17 +790,10 @@ class ArmCPretrainedTrunk(nn.Module):
             g_pos, l_pos = (None, None) if (idx < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
 
             if vit.alt_start != -1 and idx == vit.alt_start:
-                ref_token = vit.camera_token[:, :1].expand(bsz, -1, -1)
-                src_token = vit.camera_token[:, 1:].expand(bsz, n_views - 1, -1)
-                cam_token = torch.cat([ref_token, src_token], dim=1)
-                x_s = x_s.clone()
-                x_s[:, :, 0] = cam_token
+                x_s = _assign_camera_tokens(x_s)
 
             if vit.alt_start != -1 and idx >= vit.alt_start and idx % 2 == 1:
-                if streaming_causal and n_views > 1:
-                    x_s = self._causal_global_step(vit, x_s, blk, pos=g_pos)
-                else:
-                    x_s = vit.process_attention(x_s, blk, "global", pos=g_pos)
+                x_s = vit.process_attention(x_s, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
             else:
                 x_s = vit.process_attention(x_s, blk, "local", pos=l_pos)
                 local_s = x_s
@@ -763,20 +819,6 @@ class ArmCPretrainedTrunk(nn.Module):
         )[..., patch_start:, :]
 
         return out_early + [(p_39, c_39)]
-
-    @staticmethod
-    def _causal_global_step(
-        vit: nn.Module, x: torch.Tensor, blk: nn.Module, pos: Optional[torch.Tensor]
-    ) -> torch.Tensor:
-        """Strictly causal view-prefix global attention: view t only attends to views <= t."""
-        n_views = x.shape[1]
-        outs = []
-        for t in range(n_views):
-            x_prefix = x[:, : t + 1]
-            p_prefix = pos[:, : t + 1] if (pos is not None and pos.ndim >= 3 and pos.shape[1] == n_views) else pos
-            y_prefix = vit.process_attention(x_prefix, blk, "global", pos=p_prefix)
-            outs.append(y_prefix[:, -1:])
-        return torch.cat(outs, dim=1)
 
     @torch.no_grad()
     def _compute_reference_metric_depth(
@@ -828,22 +870,34 @@ class ArmCPretrainedTrunk(nn.Module):
         ).reshape(bsz, n_views, h2, w2)
         return depth_grid, scale_factor
 
-    def _forward_unmasked(
+    def forward(
         self,
         rgb_da3: torch.Tensor,
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
+        view_mask: Optional[torch.Tensor] = None,
     ) -> ArmCTrunkOutput:
+        """Collective-order-safe single-pass forward (ALWAYS runs backbone, cam_dec, head ONCE per batch!)."""
         bsz, n_views, _, h, w = rgb_da3.shape
         h2, w2 = h // self.patch_size, w // self.patch_size
         ph, pw = h // h2, w // w2
-        device_type = rgb_da3.device.type
+        device = rgb_da3.device
+        device_type = device.type
 
-        # Match backbone input dtype (supports both BF16 and FP32 backbone weights cleanly)
+        vm_b = (
+            view_mask.to(device=device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        )
+        all_valid = bool(vm_b.all().item())
+
+        # Match backbone input dtype and zero invalid views BEFORE patch_embed so invalid pixels never leak
         backbone_dtype = self.da3.backbone.pretrained.patch_embed.proj.weight.dtype
         rgb_bb = rgb_da3.to(dtype=backbone_dtype)
+        if not all_valid:
+            rgb_bb = torch.where(vm_b[:, :, None, None, None], rgb_bb, torch.zeros_like(rgb_bb))
 
-        # 1. Live multi-view ViT-G/14 alternating-attention trunk
+        # 1. Single uniform pass through DA3 40-block ViT-G/14 with masked global attention
         with torch.amp.autocast(
             device_type=device_type,
             dtype=torch.bfloat16,
@@ -853,10 +907,11 @@ class ArmCPretrainedTrunk(nn.Module):
                 rgb_bb,
                 ref_view_strategy=ref_view_strategy,
                 streaming_causal=streaming_causal,
+                view_mask=vm_b,
             )
         patch_tokens_39, cam_tokens_39 = feats[-1]
 
-        # 2. Live fp32 CameraDec & relative DualDPT (explicit FP32 storage + compute, NO .detach()!)
+        # 2. Single uniform pass through FP32 CameraDec & relative DualDPT (strictly per-view ops, NO .detach()!)
         with torch.amp.autocast(device_type=device_type, enabled=False):
             pose_enc = self.da3.cam_dec(cam_tokens_39.float())  # [B, N, 9]
             c2w_da3, ixts_da3 = self._pose_encoding_to_extri_intri(pose_enc, (h, w))
@@ -885,6 +940,11 @@ class ArmCPretrainedTrunk(nn.Module):
         fy_norm = (ixts_da3[:, :, 1, 1].abs() * fov_rope_scale / float(h)).clamp(min=0.2, max=4.0)
         cx_norm = (ixts_da3[:, :, 0, 2] / float(w)).clamp(min=0.1, max=0.9)
         cy_norm = (ixts_da3[:, :, 1, 2] / float(h)).clamp(min=0.1, max=0.9)
+        log_fx_w = torch.log(fx_norm)
+        log_fy_h = torch.log(fy_norm)
+        patch_tokens = patch_tokens_39.float()
+        cam_tokens = cam_tokens_39.float()
+        ixts_raw = ixts_da3.float()
 
         metric_depth = None
         metric_scale = None
@@ -893,91 +953,21 @@ class ArmCPretrainedTrunk(nn.Module):
                 rgb_da3, rel_depth_full.detach(), rel_conf_full.detach(), ixts_da3.detach(), (h2, w2)
             )
 
-        return ArmCTrunkOutput(
-            patch_tokens=patch_tokens_39.float(),
-            cam_tokens=cam_tokens_39.float(),
-            r_base=r_base,
-            t_base=t_base,
-            log_fx_w_base=torch.log(fx_norm),
-            log_fy_h_base=torch.log(fy_norm),
-            cx_norm_base=cx_norm,
-            cy_norm_base=cy_norm,
-            z_rel=z_rel,
-            z_rel_conf=z_rel_conf,
-            ixts_raw=ixts_da3.float(),
-            grid_hw=(h2, w2),
-            da3_metric_depth=metric_depth,
-            da3_metric_scale=metric_scale,
-        )
-
-    def forward(
-        self,
-        rgb_da3: torch.Tensor,
-        ref_view_strategy: str = "saddle_balanced",
-        streaming_causal: bool = False,
-        view_mask: Optional[torch.Tensor] = None,
-    ) -> ArmCTrunkOutput:
-        if view_mask is None or bool(view_mask.bool().all()):
-            return self._forward_unmasked(
-                rgb_da3,
-                ref_view_strategy=ref_view_strategy,
-                streaming_causal=streaming_causal,
-            )
-
-        # Strictly exclude invalid views BEFORE global cross-view attention, CameraDec, and DualDPT
-        # so mutating invalid-view pixels produces exact 0.0 change on every valid-view output.
-        bsz, n_views, _, h, w = rgb_da3.shape
-        h2, w2 = h // self.patch_size, w // self.patch_size
-        n_p = h2 * w2
-        device = rgb_da3.device
-        vm = view_mask.bool()
-
-        patch_tokens = torch.zeros((bsz, n_views, n_p, self.d_cat), device=device, dtype=torch.float32)
-        cam_tokens = torch.zeros((bsz, n_views, self.d_cat), device=device, dtype=torch.float32)
-        r_base = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
-        t_base = torch.zeros((bsz, n_views, 3), device=device, dtype=torch.float32)
-        log_fx_w = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
-        log_fy_h = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
-        cx_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
-        cy_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
-        z_rel = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
-        z_rel_conf = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
-        ixts_raw = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
-        metric_depth = (
-            torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
-            if (self.include_metric_teacher and self.da3_metric is not None)
-            else None
-        )
-        metric_scale = (
-            torch.ones((bsz,), device=device, dtype=torch.float32)
-            if (self.include_metric_teacher and self.da3_metric is not None)
-            else None
-        )
-
-        for b in range(bsz):
-            v_idx = vm[b].nonzero(as_tuple=False).squeeze(-1)
-            if v_idx.numel() == 0:
-                continue
-            sub = self._forward_unmasked(
-                rgb_da3[b : b + 1, v_idx],
-                ref_view_strategy=ref_view_strategy,
-                streaming_causal=streaming_causal,
-            )
-            patch_tokens[b, v_idx] = sub.patch_tokens[0]
-            cam_tokens[b, v_idx] = sub.cam_tokens[0]
-            r_base[b, v_idx] = sub.r_base[0]
-            t_base[b, v_idx] = sub.t_base[0]
-            log_fx_w[b, v_idx] = sub.log_fx_w_base[0]
-            log_fy_h[b, v_idx] = sub.log_fy_h_base[0]
-            cx_norm[b, v_idx] = sub.cx_norm_base[0]
-            cy_norm[b, v_idx] = sub.cy_norm_base[0]
-            z_rel[b, v_idx] = sub.z_rel[0]
-            z_rel_conf[b, v_idx] = sub.z_rel_conf[0]
-            ixts_raw[b, v_idx] = sub.ixts_raw[0]
-            if metric_depth is not None and sub.da3_metric_depth is not None:
-                metric_depth[b, v_idx] = sub.da3_metric_depth[0]
-            if metric_scale is not None and sub.da3_metric_scale is not None:
-                metric_scale[b] = sub.da3_metric_scale[0]
+        if not all_valid:
+            eye3 = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3)
+            patch_tokens = torch.where(vm_b[:, :, None, None], patch_tokens, torch.zeros_like(patch_tokens))
+            cam_tokens = torch.where(vm_b[:, :, None], cam_tokens, torch.zeros_like(cam_tokens))
+            r_base = torch.where(vm_b[:, :, None, None], r_base, eye3)
+            t_base = torch.where(vm_b[:, :, None], t_base, torch.zeros_like(t_base))
+            log_fx_w = torch.where(vm_b, log_fx_w, torch.zeros_like(log_fx_w))
+            log_fy_h = torch.where(vm_b, log_fy_h, torch.zeros_like(log_fy_h))
+            cx_norm = torch.where(vm_b, cx_norm, torch.full_like(cx_norm, 0.5))
+            cy_norm = torch.where(vm_b, cy_norm, torch.full_like(cy_norm, 0.5))
+            z_rel = torch.where(vm_b[:, :, None, None], z_rel, torch.ones_like(z_rel))
+            z_rel_conf = torch.where(vm_b[:, :, None, None], z_rel_conf, torch.ones_like(z_rel_conf))
+            ixts_raw = torch.where(vm_b[:, :, None, None], ixts_raw, eye3)
+            if metric_depth is not None:
+                metric_depth = torch.where(vm_b[:, :, None, None], metric_depth, torch.ones_like(metric_depth))
 
         return ArmCTrunkOutput(
             patch_tokens=patch_tokens,
@@ -1106,50 +1096,72 @@ class TinyArmCTrunk(nn.Module):
         self._restore_fp32_geometry(snaps)
         return res
 
-    def _forward_unmasked(
+    def forward(
         self,
         rgb_da3: torch.Tensor,
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
+        view_mask: Optional[torch.Tensor] = None,
     ) -> ArmCTrunkOutput:
+        """Collective-order-safe single-pass forward (ALWAYS runs every submodule ONCE per batch!)."""
         from .geo_heads import so3_exp
 
         bsz, n_views, _, h, w = rgb_da3.shape
         h2, w2 = h // self.patch_size, w // self.patch_size
         n_p = h2 * w2
-        device_type = rgb_da3.device.type
+        device = rgb_da3.device
+        device_type = device.type
+
+        vm_b = (
+            view_mask.to(device=device).bool()
+            if view_mask is not None
+            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        )
+        all_valid = bool(vm_b.all().item())
 
         trunk_dtype = self.patch_embed.weight.dtype
         rgb_in = rgb_da3.to(dtype=trunk_dtype)
+        if not all_valid:
+            rgb_in = torch.where(vm_b[:, :, None, None, None], rgb_in, torch.zeros_like(rgb_in))
 
         p = self.patch_embed(rgb_in.reshape(bsz * n_views, 3, h, w))
         patches = p.flatten(2).transpose(1, 2).reshape(bsz, n_views, n_p, self.hidden_size)
-        toks = torch.cat([self.cam_token.to(dtype=trunk_dtype).expand(bsz, n_views, 1, self.hidden_size), patches], dim=2)
+        toks = torch.cat(
+            [self.cam_token.to(dtype=trunk_dtype).expand(bsz, n_views, 1, self.hidden_size), patches], dim=2
+        )
 
-        # Local intra-view attention
+        # Local intra-view attention (strictly per-view)
         toks_flat = toks.reshape(bsz * n_views, n_p + 1, self.hidden_size)
         h_loc = self.local_norm(toks_flat)
         loc_out, _ = self.local_attn(h_loc, h_loc, h_loc, need_weights=False)
         local_x = (toks_flat + loc_out).reshape(bsz, n_views, n_p + 1, self.hidden_size)
 
-        # Global cross-view attention (strictly causal across views when streaming_causal=True)
+        # Global cross-view attention (single uniform call with masked invalid/future key views!)
         g_in = self.global_norm(local_x).reshape(bsz, n_views * (n_p + 1), self.hidden_size)
         attn_mask = None
-        if streaming_causal and n_views > 1:
-            t_per_tok = torch.arange(n_views, device=rgb_da3.device).repeat_interleave(n_p + 1)
-            # Disallow attending to strictly future views (key_view > query_view)
-            attn_mask = t_per_tok.unsqueeze(0) > t_per_tok.unsqueeze(1)
+        if (streaming_causal and n_views > 1) or (not all_valid):
+            if streaming_causal and n_views > 1:
+                idx = torch.arange(n_views, device=device)
+                causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [N, N]
+                view_allow = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)  # [B, N, N]
+            else:
+                view_allow = vm_b.unsqueeze(1).expand(bsz, n_views, n_views).clone()
+            eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
+            view_allow = torch.where(view_allow.any(dim=-1, keepdim=True), view_allow, eye_n)
+            tok_allow = view_allow.repeat_interleave(n_p + 1, dim=1).repeat_interleave(n_p + 1, dim=2)
+            # nn.MultiheadAttention boolean attn_mask uses True = mask out!
+            attn_mask = (~tok_allow).repeat_interleave(self.global_attn.num_heads, dim=0)
         g_out, _ = self.global_attn(g_in, g_in, g_in, attn_mask=attn_mask, need_weights=False)
         x = local_x + g_out.reshape(bsz, n_views, n_p + 1, self.hidden_size)
         x = x + self.tail_mlp(x)
 
         cat = torch.cat([local_x, self.norm(x)], dim=-1)  # [B, N, P+1, d_cat]
-        cam_tokens = cat[:, :, 0, :]
-        patch_tokens = cat[:, :, 1:, :]
+        cam_tokens = cat[:, :, 0, :].float()
+        patch_tokens = cat[:, :, 1:, :].float()
 
-        # CameraDec & relative DualDPT strictly in FP32 storage + compute
+        # CameraDec & relative DualDPT strictly in FP32 storage + compute (called ONCE per batch!)
         with torch.amp.autocast(device_type=device_type, enabled=False):
-            cam_raw = self.cam_dec(cam_tokens.float())
+            cam_raw = self.cam_dec(cam_tokens)
             r_base = so3_exp(0.2 * torch.tanh(cam_raw[..., :3]))
             t_base = 0.5 * torch.tanh(cam_raw[..., 3:6])
             log_fx_w = (0.5 * torch.tanh(cam_raw[..., 6])).clamp(-1.5, 1.5)
@@ -1157,7 +1169,7 @@ class TinyArmCTrunk(nn.Module):
             cx_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 8])
             cy_norm = 0.5 + 0.05 * torch.tanh(cam_raw[..., 9])
 
-            p_2d = patch_tokens.float().transpose(2, 3).reshape(bsz * n_views, self.d_cat, h2, w2)
+            p_2d = patch_tokens.transpose(2, 3).reshape(bsz * n_views, self.d_cat, h2, w2)
             dpt_raw = self.rel_dpt(p_2d)
             z_rel = torch.exp(dpt_raw[:, 0].clamp(-2.0, 3.0)).reshape(bsz, n_views, h2, w2)
             z_rel_conf = (F.softplus(dpt_raw[:, 1]) + 0.1).reshape(bsz, n_views, h2, w2)
@@ -1177,74 +1189,19 @@ class TinyArmCTrunk(nn.Module):
             dim=-2,
         )
 
-        return ArmCTrunkOutput(
-            patch_tokens=patch_tokens.float(),
-            cam_tokens=cam_tokens.float(),
-            r_base=r_base,
-            t_base=t_base,
-            log_fx_w_base=log_fx_w,
-            log_fy_h_base=log_fy_h,
-            cx_norm_base=cx_norm,
-            cy_norm_base=cy_norm,
-            z_rel=z_rel,
-            z_rel_conf=z_rel_conf,
-            ixts_raw=ixts_raw,
-            grid_hw=(h2, w2),
-        )
-
-    def forward(
-        self,
-        rgb_da3: torch.Tensor,
-        ref_view_strategy: str = "saddle_balanced",
-        streaming_causal: bool = False,
-        view_mask: Optional[torch.Tensor] = None,
-    ) -> ArmCTrunkOutput:
-        if view_mask is None or bool(view_mask.bool().all()):
-            return self._forward_unmasked(
-                rgb_da3,
-                ref_view_strategy=ref_view_strategy,
-                streaming_causal=streaming_causal,
-            )
-
-        # Exclude invalid views strictly BEFORE global attention so invalid pixels cannot affect valid views.
-        bsz, n_views, _, h, w = rgb_da3.shape
-        h2, w2 = h // self.patch_size, w // self.patch_size
-        n_p = h2 * w2
-        device = rgb_da3.device
-        vm = view_mask.bool()
-
-        patch_tokens = torch.zeros((bsz, n_views, n_p, self.d_cat), device=device, dtype=torch.float32)
-        cam_tokens = torch.zeros((bsz, n_views, self.d_cat), device=device, dtype=torch.float32)
-        r_base = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
-        t_base = torch.zeros((bsz, n_views, 3), device=device, dtype=torch.float32)
-        log_fx_w = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
-        log_fy_h = torch.zeros((bsz, n_views), device=device, dtype=torch.float32)
-        cx_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
-        cy_norm = torch.full((bsz, n_views), 0.5, device=device, dtype=torch.float32)
-        z_rel = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
-        z_rel_conf = torch.ones((bsz, n_views, h2, w2), device=device, dtype=torch.float32)
-        ixts_raw = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3).clone()
-
-        for b in range(bsz):
-            v_idx = vm[b].nonzero(as_tuple=False).squeeze(-1)
-            if v_idx.numel() == 0:
-                continue
-            sub = self._forward_unmasked(
-                rgb_da3[b : b + 1, v_idx],
-                ref_view_strategy=ref_view_strategy,
-                streaming_causal=streaming_causal,
-            )
-            patch_tokens[b, v_idx] = sub.patch_tokens[0]
-            cam_tokens[b, v_idx] = sub.cam_tokens[0]
-            r_base[b, v_idx] = sub.r_base[0]
-            t_base[b, v_idx] = sub.t_base[0]
-            log_fx_w[b, v_idx] = sub.log_fx_w_base[0]
-            log_fy_h[b, v_idx] = sub.log_fy_h_base[0]
-            cx_norm[b, v_idx] = sub.cx_norm_base[0]
-            cy_norm[b, v_idx] = sub.cy_norm_base[0]
-            z_rel[b, v_idx] = sub.z_rel[0]
-            z_rel_conf[b, v_idx] = sub.z_rel_conf[0]
-            ixts_raw[b, v_idx] = sub.ixts_raw[0]
+        if not all_valid:
+            eye3 = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3)
+            patch_tokens = torch.where(vm_b[:, :, None, None], patch_tokens, torch.zeros_like(patch_tokens))
+            cam_tokens = torch.where(vm_b[:, :, None], cam_tokens, torch.zeros_like(cam_tokens))
+            r_base = torch.where(vm_b[:, :, None, None], r_base, eye3)
+            t_base = torch.where(vm_b[:, :, None], t_base, torch.zeros_like(t_base))
+            log_fx_w = torch.where(vm_b, log_fx_w, torch.zeros_like(log_fx_w))
+            log_fy_h = torch.where(vm_b, log_fy_h, torch.zeros_like(log_fy_h))
+            cx_norm = torch.where(vm_b, cx_norm, torch.full_like(cx_norm, 0.5))
+            cy_norm = torch.where(vm_b, cy_norm, torch.full_like(cy_norm, 0.5))
+            z_rel = torch.where(vm_b[:, :, None, None], z_rel, torch.ones_like(z_rel))
+            z_rel_conf = torch.where(vm_b[:, :, None, None], z_rel_conf, torch.ones_like(z_rel_conf))
+            ixts_raw = torch.where(vm_b[:, :, None, None], ixts_raw, eye3)
 
         return ArmCTrunkOutput(
             patch_tokens=patch_tokens,

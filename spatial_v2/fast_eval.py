@@ -293,7 +293,8 @@ def eval_k1_native_bundle(
     from .stage2_model import ArmCNativeFrontend
     from .train_stage2 import cold_load_consolidated_bundle
 
-    model, meta = cold_load_consolidated_bundle(bundle_dir, device=device, offline=offline)
+    load_dtype = torch.bfloat16 if device.type == "cuda" else None
+    model, meta = cold_load_consolidated_bundle(bundle_dir, device=device, dtype=load_dtype, offline=offline)
     model.eval()
     if not isinstance(model.frontend, ArmCNativeFrontend):
         raise RuntimeError(
@@ -375,10 +376,13 @@ def eval_k1_native_bundle(
     )
     comparison = _compare_to_reference(overall, ref_json)
 
+    model_cfg = meta.get("model_config", {})
+    opt_steps = int(model_cfg.get("optimizer_steps", 0)) if isinstance(model_cfg, dict) else 0
     return {
         "eval_mode": "native_k1",
         "bundle_dir": str(bundle_dir),
-        "heads_trained": True,
+        "heads_trained": bool(opt_steps > 0),
+        "optimizer_steps": opt_steps,
         "da3_metric_exported": False,
         "verified_fp32_count": meta.get("verified_fp32_count"),
         "num_clips": len(per_clip),
@@ -430,13 +434,15 @@ def eval_habitat_e0_fov(
 
     img_hw = (grid_size * 14, grid_size * 14)
     heads_trained = False
+    optimizer_steps = 0
     weights_source = "random_init_native_heads"
 
     if bundle_dir is not None and str(bundle_dir) != "":
         from .stage2_model import ArmCNativeFrontend
         from .train_stage2 import cold_load_consolidated_bundle
 
-        bundle_model, _ = cold_load_consolidated_bundle(bundle_dir, device=device, offline=offline)
+        load_dtype = torch.bfloat16 if device.type == "cuda" else None
+        bundle_model, meta = cold_load_consolidated_bundle(bundle_dir, device=device, dtype=load_dtype, offline=offline)
         bundle_model.eval()
         if not isinstance(bundle_model.frontend, ArmCNativeFrontend):
             raise RuntimeError(
@@ -445,7 +451,9 @@ def eval_habitat_e0_fov(
         trunk: ArmCPretrainedTrunk | TinyArmCTrunk = bundle_model.frontend.trunk
         native_depth = bundle_model.frontend.depth_head
         native_pose = bundle_model.frontend.pose_head
-        heads_trained = True
+        b_cfg = meta.get("model_config", {})
+        optimizer_steps = int(b_cfg.get("optimizer_steps", 0)) if isinstance(b_cfg, dict) else 0
+        heads_trained = bool(optimizer_steps > 0)
         weights_source = str(bundle_dir)
     elif tiny:
         trunk = TinyArmCTrunk(hidden_size=64, num_heads=4).to(device).eval()
@@ -564,6 +572,7 @@ def eval_habitat_e0_fov(
         "grid_hw": [grid_size, grid_size],
         "da3_metric_exported": False,
         "heads_trained": heads_trained,
+        "optimizer_steps": optimizer_steps,
         "weights_source": weights_source,
         "raw": _agg(raw_rows),
         "fovfix": _agg(fovfix_rows),

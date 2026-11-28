@@ -1,0 +1,170 @@
+{
+  "status": "PASS",
+  "elapsed_sec": 8.621,
+  "e05_v2_s3": {
+    "source_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_traces.jsonl",
+    "join_stats": {
+      "total_e05_rows": 2500,
+      "matched": 2500,
+      "matched_captures": 184,
+      "rejected": 0,
+      "geometry_only": 49,
+      "rejection_reasons": {}
+    },
+    "encoded_zero_tool_rows": 2500,
+    "tool_telemetry_leaks": 0,
+    "assistant_tokens_min": 5,
+    "assistant_tokens_max": 22,
+    "sampled_k1_batches": [
+      {
+        "capture_id": "arkitscenes/41069076",
+        "has_lm_target": true,
+        "supervised_label_tokens": 9,
+        "contact_frames_0idx": [
+          0,
+          5,
+          10,
+          19,
+          20,
+          23
+        ],
+        "sampled_frame_ids": [
+          0,
+          1,
+          5,
+          10,
+          19,
+          20,
+          23,
+          31
+        ],
+        "all_contact_frames_present": true,
+        "crop_k_hash": "c4cad8f01aefe071",
+        "timestamps_finite": true
+      },
+      {
+        "capture_id": "arkitscenes/41098061",
+        "has_lm_target": true,
+        "supervised_label_tokens": 8,
+        "contact_frames_0idx": [
+          0,
+          5,
+          10,
+          15,
+          16,
+          20
+        ],
+        "sampled_frame_ids": [
+          0,
+          1,
+          5,
+          10,
+          15,
+          16,
+          20,
+          31
+        ],
+        "all_contact_frames_present": true,
+        "crop_k_hash": "c4cad8f01aefe071",
+        "timestamps_finite": true
+      },
+      {
+        "capture_id": "arkitscenes/41098085",
+        "has_lm_target": true,
+        "supervised_label_tokens": 8,
+        "contact_frames_0idx": [
+          0,
+          5,
+          7,
+          10,
+          24,
+          26
+        ],
+        "sampled_frame_ids": [
+          0,
+          1,
+          5,
+          7,
+          10,
+          24,
+          26,
+          31
+        ],
+        "all_contact_frames_present": true,
+        "crop_k_hash": "4d7b4f8ccb8c1e71",
+        "timestamps_finite": true
+      },
+      {
+        "capture_id": "arkitscenes/41098191",
+        "has_lm_target": true,
+        "supervised_label_tokens": 9,
+        "contact_frames_0idx": [
+          0,
+          2,
+          5,
+          6,
+          10,
+          24
+        ],
+        "sampled_frame_ids": [
+          0,
+          1,
+          2,
+          5,
+          6,
+          10,
+          24,
+          31
+        ],
+        "all_contact_frames_present": true,
+        "crop_k_hash": "c4cad8f01aefe071",
+        "timestamps_finite": true
+      }
+    ]
+  },
+  "fsdp2_two_rank_gloo": {
+    "world_size": 2,
+    "backend": "gloo",
+    "rank0_view_mask": [
+      [
+        true,
+        true
+      ],
+      [
+        true,
+        true
+      ]
+    ],
+    "rank1_view_mask": [
+      [
+        true,
+        false
+      ],
+      [
+        false,
+        false
+      ]
+    ],
+    "fsdp2_group_counts": {
+      "bf16_groups": 158,
+      "fp32_groups": 53
+    },
+    "conv1d_probe": {
+      "called": true,
+      "is_dtensor": false,
+      "x_dtype": "torch.bfloat16",
+      "w_dtype": "torch.bfloat16",
+      "alog_dtype": "torch.float32"
+    },
+    "master_weight_dtype": "torch.float32",
+    "lr": 1e-05,
+    "mlp_delta_max_abs": 1.0000541806221008e-05,
+    "conv1d_delta_max_abs": 1.0000541806221008e-05,
+    "a_log_delta_max_abs": 1.0013580322265625e-05,
+    "grad_norm_clipped": 27.054777145385742,
+    "rank_avg_loss": 10.638582229614258,
+    "cold_reload_fp32_count": 72,
+    "cold_reload_optimizer_steps": 1,
+    "export_weights_sha256": "f20fdb95ddf215ad66fa0724e5fbdfdef7c4868de0200091f606d6ac88c2e36c"
+  }
+}
