@@ -412,8 +412,18 @@ def normalize_row(benchmark: str, row: Mapping[str, Any], idx: int = 0) -> Dict[
         if k in row and k not in out["media"]:
             v = row[k]
             out["media"][k] = v.tolist() if hasattr(v, "tolist") else v
+    if "canonical_scene" in row and "canonical_scene" not in out["media"]:
+        out["media"]["canonical_scene"] = str(row["canonical_scene"])
     if "lineage_clean" in row:
         out["lineage_clean"] = bool(row["lineage_clean"])
+    aug = row.get("aug")
+    if aug is not None and str(aug) in ("std", "reverse", "hflip", "reverse_hflip"):
+        # DSI-Bench ships each aug as its own clip (scene_id = sha1(aug/relative_path)[:16]): record the
+        # transform for the builder's provenance check; the media itself is already transformed.
+        out["eval_transforms"] = [] if str(aug) == "std" else str(aug).split("_")
+        out["media"].setdefault("pre_transformed", True)
+    if "eval_transforms" in row and "eval_transforms" not in out:
+        out["eval_transforms"] = list(row["eval_transforms"])
     out["answer_type"] = _infer_answer_type({**row, "options": out["options"]})
     return out
 
@@ -653,6 +663,7 @@ class ZeroToolAdapter:
         media_root: Optional[str] = None,
         max_new_tokens: int = 32,
         runtime_guard: bool = True,
+        builder_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> None:
         if not hasattr(model, "generate_zero_tool"):
             raise AttributeError("Model has no generate_zero_tool(); Stage-3 core (stage2_model.py) must provide it")
@@ -663,7 +674,9 @@ class ZeroToolAdapter:
         self.media_root = media_root
         self.max_new_tokens = max_new_tokens
         self.runtime_guard = runtime_guard
+        self.builder_kwargs = dict(builder_kwargs or {})
         self.is_mock = bool(getattr(model, "is_mock", False))
+        self.last_media_meta: Optional[Dict[str, Any]] = None
 
     def eval_state(self) -> Dict[str, Any]:
         training = bool(getattr(self.model, "training", False))
@@ -675,10 +688,12 @@ class ZeroToolAdapter:
         assert_no_gold_in_model_input(model_input)
         inputs = _call_filtered(
             self.input_builder, dict(model_input), tokenizer=self.tokenizer, model=self.model,
-            device=self.device, media_root=self.media_root,
+            device=self.device, media_root=self.media_root, return_meta=True, **self.builder_kwargs,
         )
         if not isinstance(inputs, dict):
             raise TypeError("input builder must return a dict of generate_zero_tool kwargs")
+        meta = inputs.pop("eval_media_meta", None)
+        self.last_media_meta = dict(meta) if isinstance(meta, Mapping) else None
         assert_no_gold_in_model_input({k: v for k, v in inputs.items() if not hasattr(v, "shape")}, "builder_output")
         sync = _cuda_sync_fn(self.device)
         with NoExternalCallsGuard(self.runtime_guard) as guard:
@@ -725,13 +740,17 @@ def _cuda_sync_fn(device: Any) -> Callable[[], None]:
 def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> ZeroToolAdapter:
     """Mock factory (`--mock-model mod:fn`) or real cold-loaded consolidated bundle."""
     builder = _resolve_callable(args.input_builder) if getattr(args, "input_builder", None) else None
+    bkw = builder_kwargs_from_args(args)
     if getattr(args, "mock_model", None):
         model = _call_filtered(_resolve_callable(args.mock_model), bundle_dir=args.bundle_dir)
-        return ZeroToolAdapter(model, input_builder=builder, max_new_tokens=args.max_new_tokens,
-                               runtime_guard=not args.no_runtime_guard)
+        return ZeroToolAdapter(model, input_builder=builder, media_root=getattr(args, "media_root", None),
+                               max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                               builder_kwargs=bkw)
     import torch
 
     from .train_stage2 import cold_load_consolidated_bundle
+
+    tok = load_eval_tokenizer(args.bundle_dir, getattr(args, "tokenizer_path", None))  # fail closed before the cold load
 
     device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32, "fp16": torch.float16}[args.dtype]
@@ -740,16 +759,59 @@ def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> Ze
     cnt, bad = model.verify_fp32_deltanet(expected_count=None if bundle_info.get("tiny") else 72)
     if bad:
         raise BundleVerificationError(f"GDN params not FP32 after cold load: {bad[:3]}")
-    tok = None
-    tok_dir = Path(args.bundle_dir) / "tokenizer"
-    if tok_dir.is_dir():
-        from transformers import AutoTokenizer
-
-        tok = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
     if builder is None:
-        builder = _resolve_callable("spatial_v2.stage3_data:build_zero_tool_eval_inputs")
+        builder = _resolve_callable(DEFAULT_INPUT_BUILDER)
     return ZeroToolAdapter(model, tokenizer=tok, input_builder=builder, device=device, media_root=args.media_root,
-                           max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard)
+                           max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                           builder_kwargs=bkw)
+
+
+DEFAULT_INPUT_BUILDER = "spatial_v2.stage3_data:build_zero_tool_eval_inputs"
+
+
+def load_eval_tokenizer(bundle_dir: str | Path, tokenizer_path: Optional[str] = None) -> Any:
+    """Bundle tokenizer (`<bundle>/tokenizer`) or `--tokenizer-path`; fail closed when neither exists."""
+    cands = [Path(tokenizer_path)] if tokenizer_path else []
+    cands.append(Path(bundle_dir) / "tokenizer")
+    for d in cands:
+        if d.is_dir() and ((d / "tokenizer.json").is_file() or (d / "tokenizer_config.json").is_file()):
+            from transformers import AutoTokenizer
+
+            tok = AutoTokenizer.from_pretrained(str(d), local_files_only=True)
+            if tok is None:
+                break
+            return tok
+    raise BundleVerificationError(
+        f"No tokenizer for real bundle {bundle_dir} (tried {[str(c) for c in cands]}); pass --tokenizer-path"
+    )
+
+
+def builder_kwargs_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k in ("num_views", "timestamp_mode", "num_anchor_frames"):
+        v = getattr(args, k, None)
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def preflight_media(items: Sequence["EvalItem"], media_root: Optional[str]) -> Dict[str, Any]:
+    """Resolve every item's media before any model load; fail closed listing the missing items."""
+    from .stage3_data import EvalMediaNotFound, resolve_eval_media
+
+    missing: Dict[str, List[str]] = {}
+    kinds: Dict[str, int] = {}
+    for it in items:
+        try:
+            res = resolve_eval_media(dict(it.model_input), media_root)
+        except EvalMediaNotFound:
+            missing.setdefault(it.benchmark, []).append(it.qid)
+            continue
+        kinds[f"{it.benchmark}:{res['kind']}"] = kinds.get(f"{it.benchmark}:{res['kind']}", 0) + 1
+    if missing:
+        summary = {b: {"n_missing": len(q), "first": q[:5]} for b, q in sorted(missing.items())}
+        raise FileNotFoundError(f"Media preflight: {sum(len(q) for q in missing.values())} items lack staged media: {summary}")
+    return {"n_items": len(items), "kinds": dict(sorted(kinds.items()))}
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -763,6 +825,7 @@ def evaluate_items(adapter: ZeroToolAdapter, items: Sequence[EvalItem], slot_int
     for i, it in enumerate(items):
         res = adapter.generate(it.model_input, slot_intervention_mode=slot_intervention_mode, seed=seed)
         score, parsed = score_prediction(it.answer_type, res.text, it.gold, it.options, it.label_set)
+        mm = getattr(adapter, "last_media_meta", None) or {}
         rows.append(
             {
                 "qid": it.qid,
@@ -777,6 +840,8 @@ def evaluate_items(adapter: ZeroToolAdapter, items: Sequence[EvalItem], slot_int
                 "latency_ms": round(res.latency_ms, 4),
                 "prefill_ms": res.prefill_ms,
                 "tool_calls": 0,
+                **({"media_kind": mm.get("kind"), "applied_transforms": mm.get("applied_transforms"),
+                    "baked_transforms": mm.get("baked_transforms")} if mm else {}),
                 **{k: v for k, v in it.extra.items() if k != "lineage_clean"},
             }
         )
@@ -888,10 +953,15 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     items, meta = collect_items(args)
     full_sha = item_set_sha256(items)
     shard = select_shard(items, args.shard_idx, args.num_shards)
+    media_check = None
+    if not args.no_media_preflight and not (getattr(args, "mock_model", None) and not args.input_builder):
+        media_check = preflight_media(shard, args.media_root)
     adapter = load_adapter(args, bundle)
     eval_state = adapter.eval_state()
     t0 = time.time()
-    rows = evaluate_items(adapter, shard, "none", log_every=args.log_every)
+    # Scene-grouped order keeps the video anchor cache hot; merge/aggregate re-sort by qid.
+    ordered = sorted(shard, key=lambda it: (it.benchmark, str(it.model_input.get("scene_id", "")), it.qid))
+    rows = evaluate_items(adapter, ordered, "none", log_every=args.log_every)
     out_dir = Path(args.out_dir)
     tag = f"shard{args.shard_idx:02d}of{args.num_shards:02d}"
     header = {
@@ -913,6 +983,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         "zero_tool": {"tool_calls": 0, "runtime_guard": not args.no_runtime_guard, "tool_markers_found": 0},
         "model_source": "mock" if adapter.is_mock else "bundle",
         "dataset_meta": meta,
+        "media_preflight": media_check,
+        "builder_kwargs": adapter.builder_kwargs,
         "preds_file": f"preds_{tag}.jsonl",
         "preds_sha256": sha256_file(out_dir / f"preds_{tag}.jsonl"),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -1022,7 +1094,14 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--expected-fp32-gdn", type=int, default=72)
     ap.add_argument("--mock-model", default=None, help="module:factory returning a mock model (tests only)")
     ap.add_argument("--input-builder", default=None, help="module:fn building generate_zero_tool kwargs from a gold-free item")
-    ap.add_argument("--media-root", default=None)
+    ap.add_argument("--media-root", default=None,
+                    help="Media root(s), os.pathsep/comma separated (extracted vsibench_videos/, 32_frame/, frames/, "
+                         "DSI-Bench/videos/, k1 manifest_train_clean.json + frames/)")
+    ap.add_argument("--tokenizer-path", default=None, help="Tokenizer dir when the bundle has no tokenizer/")
+    ap.add_argument("--num-views", type=int, default=None, help="Builder views per item (default: builder's 16)")
+    ap.add_argument("--num-anchor-frames", type=int, default=None, help="Anchor grid size (default 32)")
+    ap.add_argument("--timestamp-mode", choices=("anchor_norm", "seconds"), default=None)
+    ap.add_argument("--no-media-preflight", action="store_true")
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", choices=("bf16", "fp32", "fp16"), default="bf16")
     ap.add_argument("--max-new-tokens", type=int, default=32)

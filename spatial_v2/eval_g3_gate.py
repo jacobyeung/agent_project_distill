@@ -2,7 +2,8 @@
 
 Sub-gates (each `PASS` / `FAIL` / `SKIPPED` in `g3_gate_receipt.json`):
   1. `r0_dev_delta`      R0-dev direct zero-tool QA, paired delta vs `--baseline-preds-jsonl` (B0) >= +3.0 pp.
-  2. `dev_twins`         unseen counterfactual twins: both_twins_correct >= 80 %, ordinary_non_twin drop <= 1 pp
+  2. `dev_twins`         Stage-3-held-out counterfactual twins (Stage-2 trained K1 geometry on these 30 rooms;
+                         the receipt's `dev_twins_lineage` records both facts): both_twins_correct >= 80 %, ordinary_non_twin drop <= 1 pp
                          vs B0 on the same rows; correct_flip reported (optional `--min-correct-flip-pct`).
   3. `slot_shuffle_drop` the same questions under `slot_intervention_mode="none"` vs `"shuffle"`, drop >= 10 pp.
   4. `geometry`          optional (`--run-geom-eval`): `fast_eval.py` K1-heldout + Hab90 non-regression vs
@@ -35,6 +36,7 @@ from .eval_7bench_qa import (
     is_correct,
     load_adapter,
     load_items,
+    preflight_media,
     read_pred_jsonl,
     score_prediction,
     sha256_file,
@@ -221,15 +223,44 @@ def gate_slot_shuffle(rows_none: Sequence[Mapping[str, Any]], rows_shuf: Sequenc
     }
 
 
+GEOM_PATH_FLAGS = (
+    ("k1_manifest", "--manifest"),
+    ("k1_frames_root", "--frames-root"),
+    ("k1_gt_root", "--gt-root"),
+    ("k1_excl_dir", "--excl-dir"),
+    ("hab_npz", "--habitat-npz"),
+    ("geom_da3_dir", "--da3-dir"),
+)
+
+
+def geometry_path_args(args: argparse.Namespace) -> List[str]:
+    """Explicit `fast_eval.py` data paths (Orchard-staged K1 / Hab90 / DA3) so no Trinity default is used."""
+    out: List[str] = []
+    for attr, flag in GEOM_PATH_FLAGS:
+        v = getattr(args, attr, None)
+        if v:
+            if not Path(v).exists():
+                raise FileNotFoundError(f"--{attr.replace('_', '-')} {v} does not exist")
+            out += [flag, str(v)]
+    return out
+
+
 def gate_geometry(args: argparse.Namespace, out_dir: Path, th: Mapping[str, float]) -> Dict[str, Any]:
     """Call `fast_eval.py` (K1-heldout native + Hab90) and compare to `--geom-ref-json`."""
     py = args.geom_python or sys.executable
     pkg_root = str(Path(__file__).resolve().parents[1])
     recs: Dict[str, Any] = {}
+    try:
+        path_args = geometry_path_args(args)
+    except FileNotFoundError as exc:
+        return {"verdict": "FAIL", "reason": str(exc)}
+    if not path_args and not getattr(args, "allow_trinity_geom_defaults", False):
+        return {"verdict": "FAIL", "reason": "geometry gate needs explicit --k1-manifest/--k1-frames-root/--k1-gt-root/"
+                "--k1-excl-dir/--hab-npz (or --allow-trinity-geom-defaults)"}
     for mode, name in (("native_k1", "k1_heldout"), ("habitat_e0", "hab90")):
         out_json = out_dir / f"geom_{name}.json"
         cmd = [py, "-B", "-m", "spatial_v2.fast_eval", "--mode", mode, "--bundle-dir", args.bundle_dir,
-               "--out-json", str(out_json)] + list(args.geom_extra_args or [])
+               "--out-json", str(out_json)] + path_args + list(args.geom_extra_args or [])
         proc = subprocess.run(cmd, cwd=pkg_root, capture_output=True, text=True)
         if proc.returncode != 0:
             return {"verdict": "FAIL", "reason": f"fast_eval {mode} exit {proc.returncode}", "stderr_tail": proc.stderr[-2000:]}
@@ -244,7 +275,7 @@ def gate_geometry(args: argparse.Namespace, out_dir: Path, th: Mapping[str, floa
         "hab90_fovfix_delta1": hab.get("fovfix", {}).get("delta1"),
         "latency_p95_ms": k1.get("latency_batch1_ms", {}).get("p95"),
     }
-    res: Dict[str, Any] = {"current": cur, "receipts": {k: f"geom_{k}.json" for k in recs}}
+    res: Dict[str, Any] = {"current": cur, "receipts": {k: f"geom_{k}.json" for k in recs}, "path_args": path_args}
     reasons: List[str] = []
     lat = cur["latency_p95_ms"]
     if lat is None or float(lat) > th["latency_max_p95_ms"]:
@@ -348,6 +379,44 @@ def prepare_dev_twins(cache_dir: str, out_jsonl: str, split: str = "dev_twins") 
 
 
 # ---------------------------------------------------------------------------------------------------
+# dev_twins lineage (which training stages saw the 30 dev_twins K1 rooms)
+# ---------------------------------------------------------------------------------------------------
+
+
+def dev_twins_lineage(args: argparse.Namespace, tw_items: Sequence[EvalItem]) -> Dict[str, Any]:
+    """Receipt block stating whether the evaluated bundle (and its Stage-2 parent) trained on dev_twins rooms."""
+    scenes = sorted({str((it.model_input.get("media") or {}).get("canonical_scene") or it.model_input.get("scene_id", ""))
+                     for it in tw_items} - {""})
+    man: Dict[str, Any] = {}
+    mp = Path(args.bundle_dir) / "manifest.json"
+    if mp.is_file():
+        man = json.loads(mp.read_text())
+    excl = dict(man.get("stage3_eval_exclusions") or {})
+    excluded = set(excl.get("exclude_scenes") or [])
+    dropped = set(excl.get("dropped_captures") or [])
+    s3_qa_excluded = bool(scenes) and set(scenes) <= (excluded | dropped)
+    in_k1_train: Optional[int] = None
+    if getattr(args, "k1_manifest", None) and Path(args.k1_manifest).is_file():
+        caps = json.loads(Path(args.k1_manifest).read_text())["captures"]
+        caps = caps if isinstance(caps, list) else list(caps.values())
+        split = {str(c["canonical"]): str(c.get("k1_split", c.get("split", ""))) for c in caps}
+        in_k1_train = sum(1 for s in scenes if split.get(s) == "train")
+    s2_flag = getattr(args, "parent_s2_trained_dev_twins_rooms", "yes")
+    return {
+        "n_dev_twins_scenes": len(scenes),
+        "stage": man.get("stage"),
+        "stage3_excluded_dev_twins_from_qa_and_k1_replay": s3_qa_excluded,
+        "stage3_exclude_scenes_sha256": excl.get("exclude_scenes_sha256"),
+        "stage3_qa_rows_dropped": excl.get("dropped_qa_rows"),
+        "dev_twins_scenes_with_k1_split_train": in_k1_train,
+        "parent_stage2_trained_geometry_on_dev_twins_rooms": {"yes": True, "no": False}.get(s2_flag),
+        "parent_bundle_sha256": man.get("parent_bundle_sha256"),
+        "heldout_scope": ("qa_only: Stage-2 trained K1 geometry on these rooms; use vsi5130/dsi/R0-dev for "
+                          "fully unseen-room claims") if s2_flag != "no" else "qa_and_geometry",
+    }
+
+
+# ---------------------------------------------------------------------------------------------------
 # Main gate
 # ---------------------------------------------------------------------------------------------------
 
@@ -371,6 +440,12 @@ def run_gate(args: argparse.Namespace) -> Dict[str, Any]:
     clash = {it.qid for it in r0_items} & {it.qid for it in tw_items}
     if clash:
         raise ValueError(f"R0-dev and dev_twins share qids: {sorted(clash)[:5]}")
+    lineage = dev_twins_lineage(args, tw_items)
+    if args.require_stage3_dev_twins_exclusion and not lineage["stage3_excluded_dev_twins_from_qa_and_k1_replay"]:
+        raise RuntimeError(f"Bundle manifest does not record the dev_twins Stage-3 exclusion: {lineage}")
+    media_check = None
+    if not args.no_media_preflight and not (args.mock_model and not args.input_builder):
+        media_check = preflight_media(r0_items + tw_items, args.media_root)
     adapter = load_adapter(args, bundle)
     eval_state = adapter.eval_state()
 
@@ -378,10 +453,17 @@ def run_gate(args: argparse.Namespace) -> Dict[str, Any]:
     rows_tw = evaluate_items(adapter, tw_items, "none", log_every=args.log_every)
     shuffle_items = (r0_items if args.shuffle_on in ("r0", "both") else []) + (tw_items if args.shuffle_on in ("twins", "both") else [])
     rows_sh = evaluate_items(adapter, shuffle_items, "shuffle", seed=args.shuffle_seed, log_every=args.log_every)
+    rows_zero: List[Dict[str, Any]] = []
+    if args.report_zero_drop:
+        # `shuffle` splices channel groups across slot types; `zero` removes slot content outright. Reporting both
+        # separates "slots carry the answer" from "out-of-manifold slot chimeras break decoding" (audit P2-3).
+        rows_zero = evaluate_items(adapter, shuffle_items, "zero", seed=args.shuffle_seed, log_every=args.log_every)
     hdr = {"bundle_sha256": bundle["bundle_sha256"], "kind": "g3_gate_preds"}
     write_jsonl(out_dir / "preds_r0_dev_none.jsonl", hdr, rows_r0)
     write_jsonl(out_dir / "preds_dev_twins_none.jsonl", hdr, rows_tw)
     write_jsonl(out_dir / "preds_shuffle.jsonl", hdr, rows_sh)
+    if rows_zero:
+        write_jsonl(out_dir / "preds_zero.jsonl", hdr, rows_zero)
 
     baseline = load_baseline_scores(args.baseline_preds_jsonl, r0_items + tw_items)
     gates: Dict[str, Any] = {
@@ -391,7 +473,14 @@ def run_gate(args: argparse.Namespace) -> Dict[str, Any]:
         "slot_shuffle_drop": gate_slot_shuffle(rows_r0 + rows_tw, rows_sh, th["shuffle_min_drop_pp"]),
         "geometry": gate_geometry(args, out_dir, th) if args.run_geom_eval else {"verdict": "SKIPPED"},
     }
-    all_rows = rows_r0 + rows_tw + rows_sh
+    if rows_zero:
+        z = gate_slot_shuffle(rows_r0 + rows_tw, rows_zero, th["shuffle_min_drop_pp"])
+        z.pop("verdict", None)
+        z["note"] = "report only (not gating): slot_intervention_mode='zero' drop, paired with the shuffle gate"
+        gates_report = {"slot_zero_drop": z}
+    else:
+        gates_report = {}
+    all_rows = rows_r0 + rows_tw + rows_sh + rows_zero
     if any(TOOL_MARKER_RE.search(str(r["pred_text"])) for r in all_rows):
         raise ZeroToolViolation("Tool markers in G3 predictions")
     lats = [float(r["latency_ms"]) for r in rows_r0 + rows_tw]
@@ -406,6 +495,9 @@ def run_gate(args: argparse.Namespace) -> Dict[str, Any]:
         "zero_tool": {"tool_calls": 0, "tool_markers_found": 0, "runtime_guard": not args.no_runtime_guard},
         "thresholds": th,
         "gates": gates,
+        "reports": gates_report,
+        "dev_twins_lineage": lineage,
+        "media_preflight": media_check,
         "qa_latency_ms": {"p50": round(float(np.percentile(lats, 50)), 4) if lats else None,
                           "p95": round(float(np.percentile(lats, 95)), 4) if lats else None,
                           "note": "full zero-tool generation; the latency gate uses fast_eval batch-1 p95"},
@@ -438,9 +530,22 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--shuffle-on", choices=("r0", "twins", "both"), default="both")
     g.add_argument("--shuffle-seed", type=int, default=0)
     g.add_argument("--min-correct-flip-pct", type=float, default=None)
+    g.add_argument("--report-zero-drop", action="store_true",
+                   help="Also run slot_intervention_mode='zero' on the shuffle set and report its drop (not gating)")
     g.add_argument("--run-geom-eval", action="store_true")
     g.add_argument("--geom-ref-json", default=None, help='{"k1_rot_med_deg":..,"k1_absrel":..,"k1_delta1":..,"hab90_fovfix_absrel":..}')
     g.add_argument("--geom-python", default=None)
+    g.add_argument("--k1-manifest", default=None, help="fast_eval --manifest (Orchard: <k1>/manifest_train_clean.json)")
+    g.add_argument("--k1-frames-root", default=None, help="fast_eval --frames-root")
+    g.add_argument("--k1-gt-root", default=None, help="fast_eval --gt-root")
+    g.add_argument("--k1-excl-dir", default=None, help="fast_eval --excl-dir")
+    g.add_argument("--hab-npz", default=None, help="fast_eval --habitat-npz (Hab90)")
+    g.add_argument("--geom-da3-dir", default=None, help="fast_eval --da3-dir")
+    g.add_argument("--allow-trinity-geom-defaults", action="store_true")
+    g.add_argument("--parent-s2-trained-dev-twins-rooms", choices=("yes", "no", "unknown"), default="yes",
+                   help="Stage-2 parent trained K1 geometry on the dev_twins rooms (default yes: all 30 are k1_split=train)")
+    g.add_argument("--require-stage3-dev-twins-exclusion", action="store_true",
+                   help="Fail unless the bundle manifest records the dev_twins Stage-3 exclusion")
     g.add_argument("--geom-extra-args", nargs=argparse.REMAINDER, default=None)
     for k in DEFAULT_THRESHOLDS:
         g.add_argument("--" + k.replace("_", "-"), dest=k, type=float, default=None)

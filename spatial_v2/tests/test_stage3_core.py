@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import List
 
 import numpy as np
 import pytest
@@ -481,3 +482,186 @@ def test_real_e05_v2_zero_tool_join_5476_rows() -> None:
         assert_zero_tool_sample(it, ds.tokenizer)
         n_aux += sum(int(bool(it[v])) for _, v in AUX_SLOT_TARGET_KEYS.values())
     assert n_aux > 0
+
+
+# ---------------------------------------------------------------------------
+# Audit fixes: GaugeTwin labels (P1-2), dev_twins exclusion (P0-1), 32-anchor grid + PTS (P1-1)
+# ---------------------------------------------------------------------------
+
+
+def _fake_qa_ds(monkeypatch, twin_mode: str, twin_has_lm: bool):
+    from spatial_v2 import stage3_data as S3
+    from spatial_v2.stage2_data import Stage2SpatialDataset
+
+    tok = DeterministicTraceTokenizer(vocab_size=1024)
+    ids = torch.tensor(tok.encode("<|im_start|>user which is bigger<|im_end|><|im_start|>assistant\nmug"))
+    lbl = ids.clone()
+    lbl[:-1] = -100
+
+    def member(mode: str, has_lm: bool):
+        return {"input_ids": ids.clone(), "attention_mask": torch.ones_like(ids),
+                "labels": lbl.clone() if has_lm else torch.full_like(ids, -100),
+                "has_lm_target": torch.tensor(has_lm), "gauge_twin_mode": mode, "capture_id": "scannet/x"}
+
+    def fake_getitem(self, idx):
+        return {"__gauge_twin_pair__": True, "original": member("original", True), "twin": member(twin_mode, twin_has_lm)}
+
+    monkeypatch.setattr(Stage2SpatialDataset, "__getitem__", fake_getitem)
+    ds = S3.Stage3ZeroToolQADataset.__new__(S3.Stage3ZeroToolQADataset)
+    rec = type("R", (), {"canonical": "scannet/x", "room": "scannet/x"})()
+    row = {"row_id": "e05_v2_1", "prompt": "which is bigger", "gt_solver": {"op": "ego_polar_quadrant", "bearing_deg": 30.0,
+                                                                            "canonical_answer": "mug"}}
+    ds.records, ds.qa_index, ds.tokenizer = [rec], [(0, 0)], tok
+    ds.verified_e05_v2_by_scene = {"scannet/x": [(row, (0,))]}
+    return ds
+
+
+@pytest.mark.parametrize("mode", ["mirror", "reversal", "reference_change"])
+def test_use_gauge_twins_label_changing_twins_do_not_crash(monkeypatch, mode) -> None:
+    item = _fake_qa_ds(monkeypatch, mode, twin_has_lm=False)[0]
+    assert item["__gauge_twin_pair__"] is True
+    assert bool(item["original"]["has_lm_target"]) and not bool(item["twin"]["has_lm_target"])
+    assert item["twin"]["stage3_stream"] == "qa" and int((item["twin"]["labels"] != -100).sum()) == 0
+    if mode == "mirror":
+        assert float(item["twin"]["aux_chiral_cossin"][1]) < 0.0 and bool(item["twin"]["aux_chiral_valid"])
+    else:
+        assert not bool(item["twin"]["aux_chiral_valid"])
+
+
+def test_use_gauge_twins_label_preserving_twin_still_fails_closed(monkeypatch) -> None:
+    with pytest.raises(RuntimeError, match="geometry-only"):
+        _fake_qa_ds(monkeypatch, "intrinsics", twin_has_lm=False)[0]
+
+
+def test_scene_and_row_exclusion_loaders(tmp_path: Path) -> None:
+    from spatial_v2.stage3_data import load_row_id_exclusions, load_scene_exclusions
+
+    txt = tmp_path / "s.txt"
+    txt.write_text("# header\nscannet/scene0001_00\n\narkitscenes/123  # c\n")
+    assert load_scene_exclusions(str(txt)) == ["arkitscenes/123", "scannet/scene0001_00"]
+    jl = tmp_path / "dev_twins.jsonl"
+    jl.write_text(json.dumps({"qid": "dev_twins:e05_v2_00019_scannetpp_x", "scene_id": "scannetpp/x",
+                              "media": {"canonical_scene": "scannetpp/x"}}) + "\n")
+    assert load_scene_exclusions(str(jl)) == ["scannetpp/x"]
+    assert load_row_id_exclusions(str(jl)) == ["e05_v2_00019_scannetpp_x"]
+    shipped = Path(__file__).resolve().parents[1] / "manifests" / "dev_twins_30_scenes.txt"
+    assert len(load_scene_exclusions(str(shipped))) == 30
+
+
+def _write_frames(d: Path, n: int, h: int = 24, w: int = 32) -> List[str]:
+    from PIL import Image
+
+    d.mkdir(parents=True, exist_ok=True)
+    out = []
+    for i in range(n):
+        a = np.zeros((h, w, 3), dtype=np.uint8)
+        a[..., 0] = (i * 5) % 256
+        a[:, : w // 4, 1] = 255  # left-edge marker so hflip is visible
+        p = d / f"frame_{i:04d}.png"
+        Image.fromarray(a).save(p)
+        out.append(str(p))
+    return out
+
+
+def test_eval_dense_dir_maps_onto_32_anchor_grid_and_frame_refs(tmp_path: Path) -> None:
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    paths = _write_frames(tmp_path / "dense", 80)
+    tok = DeterministicTraceTokenizer(vocab_size=1024)
+    mi = {"qid": "vsti450:1", "benchmark": "vsti450", "question": "Which object is closest to the camera in frame 8 of 32?",
+          "media": {"frame_paths": paths, "fps": 10.0}, "scene_id": "x"}
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=tok, num_views=16, grid_hw=(4, 4), return_meta=True)
+    fi = kw["frame_indices"][0].tolist()
+    assert len(fi) == 16 and max(fi) <= 31 and 7 in fi and fi == sorted(fi)
+    meta = kw["eval_media_meta"]
+    assert meta["n_dense_frames"] == 80 and meta["n_anchor"] == 32
+    anchors = np.linspace(0, 79, 32).round().astype(int)
+    assert meta["timestamps_sec"] == [round(float(anchors[i]) / 10.0, 6) for i in fi]
+    ts = kw["timestamps"][0]
+    assert bool((ts[1:] > ts[:-1]).all()) and float(ts.min()) >= 0.0 and float(ts.max()) <= 1.0
+    sec = build_zero_tool_eval_inputs(mi, tokenizer=tok, num_views=16, grid_hw=(4, 4), timestamp_mode="seconds", return_meta=True)
+    assert torch.allclose(sec["timestamps"][0], torch.tensor(meta["timestamps_sec"]), atol=1e-5)
+
+
+def test_eval_video_pts_timestamps_and_transforms(tmp_path: Path) -> None:
+    av = pytest.importorskip("av")
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    vp = tmp_path / "clip.mp4"
+    with av.open(str(vp), "w") as c:
+        st = c.add_stream("mpeg4", rate=10)
+        st.width, st.height, st.pix_fmt = 64, 48, "yuv420p"
+        for i in range(64):
+            a = np.zeros((48, 64, 3), dtype=np.uint8)
+            a[..., 0] = (i * 4) % 256
+            a[:, :16, 1] = 255
+            for pkt in st.encode(av.VideoFrame.from_ndarray(a, format="rgb24")):
+                c.mux(pkt)
+        for pkt in st.encode():
+            c.mux(pkt)
+    tok = DeterministicTraceTokenizer(vocab_size=1024)
+    base = {"qid": "x:1", "benchmark": "x", "question": "How many chairs?", "media": {"video_path": str(vp)}, "scene_id": "s"}
+    kw = build_zero_tool_eval_inputs(base, tokenizer=tok, num_views=32, grid_hw=(4, 4), return_meta=True)
+    meta = kw["eval_media_meta"]
+    assert kw["frame_indices"][0].tolist() == list(range(32)) and meta["n_dense_frames"] == 64
+    anchors = np.linspace(0, 63, 32).round().astype(int)
+    assert np.allclose(meta["timestamps_sec"], (anchors - anchors[0]) / 10.0, atol=1e-3)
+    rev = build_zero_tool_eval_inputs({**base, "eval_transforms": ["reverse"]}, tokenizer=tok, num_views=32, grid_hw=(4, 4), return_meta=True)
+    hf = build_zero_tool_eval_inputs({**base, "eval_transforms": ["hflip"]}, tokenizer=tok, num_views=32, grid_hw=(4, 4), return_meta=True)
+    rh = build_zero_tool_eval_inputs({**base, "eval_transforms": "reverse_hflip"}, tokenizer=tok, num_views=32, grid_hw=(4, 4), return_meta=True)
+    q, qr, qh, qrh = kw["rgb_qwen"][0], rev["rgb_qwen"][0], hf["rgb_qwen"][0], rh["rgb_qwen"][0]
+    assert torch.equal(qr, torch.flip(q, dims=[0])) and not torch.equal(qr, q)
+    assert torch.equal(qh, torch.flip(q, dims=[-1])) and not torch.equal(qh, q)
+    assert torch.equal(qrh, torch.flip(q, dims=[0, -1]))
+    assert rev["eval_media_meta"]["applied_transforms"] == ["reverse"]
+    tr = rev["timestamps"][0]
+    assert bool((tr[1:] > tr[:-1]).all())
+    # hflip mirrors the horizontal principal point on supplied intrinsics
+    K = [[50.0, 0.0, 20.0], [0.0, 50.0, 24.0], [0.0, 0.0, 1.0]]
+    kk = build_zero_tool_eval_inputs({**base, "eval_transforms": ["hflip"], "media": {"video_path": str(vp), "K": K,
+                                      "K_ref_hw": [48, 64]}}, tokenizer=tok, num_views=4, grid_hw=(4, 4), return_meta=True)
+    assert float(kk["K_supplied"][0, 0, 0, 2]) == pytest.approx(64.0 - 20.0)
+
+
+_DEV_TWINS_JSONL = Path("/scratch/jjyeung/stage3_eval_assets/dev_twins.jsonl")
+
+
+@pytest.mark.skipif(not (_E05_V2.is_file() and _DEV_TWINS_JSONL.is_file()), reason="real E05 v2 / dev_twins not on this node")
+def test_real_dev_twins_exclusion_4641_rows_and_gauge_twins() -> None:
+    from spatial_v2.data_k1_local import DEFAULT_MANIFEST_PATH
+    from spatial_v2.stage2_data import Stage2SpatialDataset
+    from spatial_v2.stage3_data import Stage3ZeroToolQADataset, load_scene_exclusions
+
+    if not Path(DEFAULT_MANIFEST_PATH).is_file():
+        pytest.skip("K1 manifest not on this node")
+    shipped = Path(__file__).resolve().parents[1] / "manifests" / "dev_twins_30_scenes.txt"
+    scenes = load_scene_exclusions(str(shipped))
+    tw_rows = [json.loads(l) for l in _DEV_TWINS_JSONL.read_text().splitlines() if l.strip()]
+    assert sorted({r["media"]["canonical_scene"] for r in tw_rows}) == scenes
+    tw_qids = {r["qid"].split(":", 1)[1] for r in tw_rows}
+    ds = Stage3ZeroToolQADataset(
+        num_views=16, grid_h=4, grid_w=4, max_seq_len=192, vocab_size=1024, e05_jsonl=str(_E05_V2),
+        allow_surrogate_tokenizer=True, expected_matched_rows=4641, exclude_scenes=scenes,
+        use_gauge_twins=True, return_gauge_twin_pair=True,
+    )
+    assert len(ds) == 4641
+    st = ds.exclusion_stats
+    assert st["dropped_qa_rows"] == 835 and st["qa_rows_before"] == 5476 and not st["exclude_scenes_not_in_split"]
+    assert set(scenes) <= set(st["dropped_captures"])
+    kept_rows = {str(row["row_id"]) for lst in ds.verified_e05_v2_by_scene.values() for row, _ in lst}
+    assert len(kept_rows) == 4641 and not (kept_rows & tw_qids)
+    bad_rooms = {r.room for r in ds.records} & ds._excluded_rooms
+    assert not ({r.canonical for r in ds.records} & set(scenes)) and not bad_rooms
+    # K1 geometry replay is built from the same filtered records
+    k1_geo = Stage2SpatialDataset(split="train", num_views=16, grid_h=4, grid_w=4, max_seq_len=192, vocab_size=1024,
+                                  e05_jsonl=None, records_override=ds.records, tokenizer=ds.tokenizer,
+                                  allow_surrogate_tokenizer=True)
+    assert not ({r.canonical for r in k1_geo.records} & set(scenes))
+    modes = set()
+    for i in np.linspace(0, len(ds) - 1, 12).astype(int).tolist():
+        it = ds[i]
+        assert it["__gauge_twin_pair__"] is True and bool(it["original"]["has_lm_target"])
+        assert it["original"]["stage3_row_id"] not in tw_qids
+        modes.add(it["twin"]["gauge_twin_mode"])
+        assert_zero_tool_sample(it, ds.tokenizer)
+    assert modes - {"intrinsics"}, f"no label-changing twin mode sampled: {modes}"

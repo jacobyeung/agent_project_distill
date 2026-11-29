@@ -54,12 +54,18 @@ from .stage3_data import (
     assert_zero_tool_sample,
     build_synthetic_stage3_batch,
     collate_stage3_batch,
+    load_row_id_exclusions,
+    load_scene_exclusions,
 )
 from .train_stage2 import (
+    EpochRolloverIterator,
     _gather_full_state_dict,
+    build_stage2_train_loader,
     cold_load_consolidated_bundle,
     cosine_lr_multiplier,
+    enable_crash_tracebacks,
     export_consolidated_bundle,
+    host_mem_stats,
     init_distributed,
     inspect_base_vision_state,
     seed_everything,
@@ -345,8 +351,35 @@ def _opt_path(v: Optional[str]) -> Optional[str]:
     return v if (v is not None and str(v).strip().lower() not in ("", "none")) else None
 
 
+def _file_sha256(path: Optional[str]) -> Optional[str]:
+    if not path:
+        return None
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def stage3_exclusion_lineage(args: argparse.Namespace, qa_ds: Optional[Any] = None) -> Dict[str, Any]:
+    """Held-out eval lineage recorded in `manifest.json` (read by `eval_g3_gate.py`)."""
+    scenes_f = _opt_path(getattr(args, "exclude_scenes_file", None))
+    rows_f = _opt_path(getattr(args, "exclude_e05_qids_file", None))
+    stats = dict(getattr(qa_ds, "exclusion_stats", {}) or {})
+    return {
+        "exclude_scenes_file": scenes_f,
+        "exclude_scenes_sha256": _file_sha256(scenes_f),
+        "exclude_scenes": load_scene_exclusions(scenes_f) if scenes_f else [],
+        "exclude_e05_qids_file": rows_f,
+        "exclude_e05_qids_sha256": _file_sha256(rows_f),
+        "exclude_same_room": not bool(getattr(args, "no_exclude_same_room", False)),
+        "applies_to": ["stage3_zero_tool_qa", "stage3_k1_geometry_replay"],
+        **{k: v for k, v in stats.items() if k != "exclude_same_room"},
+    }
+
+
 def build_stage3_dataset(args: argparse.Namespace, vocab_size: int, tokenizer_path: Optional[str]) -> Stage3MixedDataset:
     stage1b = _opt_path(args.stage1b_mask_dir)
+    excl_scenes = load_scene_exclusions(_opt_path(args.exclude_scenes_file))
+    excl_rows = load_row_id_exclusions(_opt_path(args.exclude_e05_qids_file))
+    if _opt_path(args.exclude_scenes_file) and not excl_scenes:
+        raise RuntimeError(f"--exclude-scenes-file {args.exclude_scenes_file} lists no scenes; failing closed")
     qa_ds = Stage3ZeroToolQADataset(
         split="train",
         num_views=args.num_views,
@@ -367,7 +400,19 @@ def build_stage3_dataset(args: argparse.Namespace, vocab_size: int, tokenizer_pa
         return_gauge_twin_pair=bool(args.use_gauge_twins),
         stage1b_mask_dir=stage1b,
         expected_matched_rows=(int(args.expect_e05_rows) if int(args.expect_e05_rows) > 0 else None),
+        exclude_scenes=excl_scenes,
+        exclude_row_ids=excl_rows,
+        exclude_same_room=not bool(args.no_exclude_same_room),
     )
+    if excl_scenes:
+        cap_left = {r.canonical for r in qa_ds.records}
+        rooms_left = {r.room for r in qa_ds.records}
+        leaked = sorted(set(excl_scenes) & cap_left)
+        if leaked:
+            raise RuntimeError(f"Excluded scenes still in the Stage-3 capture set: {leaked[:5]}")
+        dropped_rooms = {r for r in getattr(qa_ds, "_excluded_rooms", set())}
+        if dropped_rooms & rooms_left:
+            raise RuntimeError("Excluded rooms still in the Stage-3 capture set")
     replay: Optional[Any] = None
     if float(args.replay_frac) > 0.0:
         k1_geo = Stage2SpatialDataset(
@@ -450,6 +495,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument("--use-gauge-twins", action="store_true", help="Paired GaugeTwin counterfactual QA twins")
     ap.add_argument("--e05-jsonl", type=str, default=DEFAULT_E05_JSONL)
     ap.add_argument("--expect-e05-rows", type=int, default=0, help="Fail closed unless exactly N rows join (0=off)")
+    ap.add_argument("--exclude-scenes-file", type=str, default=None,
+                    help="Held-out eval captures (txt/json/eval JSONL, e.g. manifests/dev_twins_30_scenes.txt) "
+                         "dropped from QA AND K1 geometry replay")
+    ap.add_argument("--exclude-e05-qids-file", "--exclude-row-ids-file", dest="exclude_e05_qids_file", type=str,
+                    default=None, help="E05 v2 row_ids (txt, or eval JSONL qids `<bench>:<row_id>`) dropped from QA")
+    ap.add_argument("--no-exclude-same-room", action="store_true",
+                    help="Keep other captures of an excluded capture's physical room (default: drop them)")
     ap.add_argument("--manifest", type=str, default=DEFAULT_MANIFEST_PATH)
     ap.add_argument("--frames-root", type=str, default=DEFAULT_FRAMES_ROOT)
     ap.add_argument("--gt-root", type=str, default=None)
@@ -496,6 +548,7 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
         raise ValueError("--init-bundle (verified Stage-2 consolidated bundle) is required")
     if not args.out_dir:
         raise ValueError("--out-dir is required")
+    enable_crash_tracebacks()
     is_dist, rank, world_size, local_rank = init_distributed()
     is_main = rank == 0
     seed_everything(args.seed)
@@ -518,9 +571,11 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
     train_ds: Optional[Stage3MixedDataset] = None
     tokenizer: Optional[Any] = None
     stream_summary: Dict[str, Any] = {"mode": "synthetic_zero_disk"}
+    exclusion_lineage: Dict[str, Any] = stage3_exclusion_lineage(args)
     if not args.synthetic_data:
         train_ds = build_stage3_dataset(args, vocab_size=vocab_size, tokenizer_path=tok_path)
         tokenizer = train_ds.tokenizer
+        exclusion_lineage = stage3_exclusion_lineage(args, train_ds.qa_ds)
         stream_summary = {**train_ds.stream_summary(), "e05_v2_rows": train_ds.n_qa, "join_stats": train_ds.join_stats}
         if is_main:
             print(f"[Stage-3 Data] {json.dumps(stream_summary, default=str)}", flush=True)
@@ -590,14 +645,14 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
             if is_dist
             else None
         )
-        loader = DataLoader(
+        # Non-persistent `forkserver` workers (fork from a small zygote, not the trainer's heap); the rollover
+        # iterator joins each epoch's workers and drops the old iterator before the next epoch's spawn.
+        loader = build_stage2_train_loader(
             train_ds,
             batch_size=args.batch_size,
-            shuffle=(sampler is None),
             sampler=sampler,
             num_workers=args.num_workers,
             pin_memory=(device.type == "cuda"),
-            drop_last=True,
             collate_fn=collate_stage3_batch,
             generator=torch.Generator().manual_seed(args.seed),
         )
@@ -616,14 +671,15 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
         "replay_frac": float(args.replay_frac),
         "use_gauge_twins": bool(args.use_gauge_twins),
         "stream_summary": stream_summary,
+        "stage3_eval_exclusions": exclusion_lineage,
+        "dataloader_mp_context": (loader.multiprocessing_context.get_start_method() if (loader is not None and loader.multiprocessing_context is not None) else None),
         "vision_step0": vision_step0,
     }
     if is_main:
         (out_dir / "config_summary.json").write_text(json.dumps(header, indent=2, default=str) + "\n")
 
     log_f = (out_dir / "train_log.jsonl").open("a") if is_main else None
-    data_iter = iter(loader) if loader is not None else None
-    epoch = 0
+    data_iter = EpochRolloverIterator(loader, sampler=sampler) if loader is not None else None
     loss_curve: List[Dict[str, Any]] = []
     train_engine.train()
     for step in range(1, args.steps + 1):
@@ -648,16 +704,7 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
                 )
             else:
                 assert data_iter is not None
-                try:
-                    raw = next(data_iter)
-                except StopIteration:
-                    epoch += 1
-                    if hasattr(loader.dataset, "set_epoch"):
-                        loader.dataset.set_epoch(epoch)  # type: ignore[union-attr]
-                    if sampler is not None:
-                        sampler.set_epoch(epoch)
-                    data_iter = iter(loader)
-                    raw = next(data_iter)
+                raw = data_iter.next()  # epoch rollover: join old workers + `del` old iterator before re-spawn
                 batch = {k: v.to(device, non_blocking=True) for k, v in raw.items() if torch.is_tensor(v)}
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                 _, loss, loss_dict = train_engine(
@@ -701,12 +748,28 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
             "lr_mult": round(lr_mult, 5),
             "step_time_s": round(time.monotonic() - t0, 3),
         }
+        if step == 1 or step % 10 == 0 or step == args.steps:
+            rec.update(host_mem_stats())
+            rec["rank"] = rank
+            rec["data_epoch"] = int(data_iter.epoch) if data_iter is not None else 0
+            if is_dist:
+                rss = torch.tensor([rec["host_rss_gib"], rec["child_rss_gib"]], dtype=torch.float64, device=device)
+                all_rss = [torch.zeros_like(rss) for _ in range(world_size)]
+                dist.all_gather(all_rss, rss)
+                rec["per_rank_host_rss_gib"] = [round(float(x[0]), 3) for x in all_rss]
+                rec["per_rank_child_rss_gib"] = [round(float(x[1]), 3) for x in all_rss]
+            print(f"[stage3 mem rank{rank} step{step}] host_rss={rec['host_rss_gib']:.2f} child_rss={rec['child_rss_gib']:.2f} "
+                  f"cgroup={rec['cgroup_mem_gib']:.2f} GiB epoch={rec['data_epoch']}", flush=True)
         loss_curve.append(rec)
         if is_main and (step % args.log_every == 0 or step in (1, args.steps)):
             print(f"[stage3 {step:05d}/{args.steps}] {json.dumps(rec)}", flush=True)
             assert log_f is not None
             log_f.write(json.dumps(rec) + "\n")
             log_f.flush()
+
+    if data_iter is not None:
+        data_iter.close()
+        del data_iter
 
     # 4. End-of-training frozen-ViT bit-identity check (collective under FSDP2).
     vision_end = inspect_base_vision_state(model, is_dist=is_dist, sharding=args.sharding)
@@ -768,6 +831,7 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
                 "replay_frac": float(args.replay_frac),
                 "use_gauge_twins": bool(args.use_gauge_twins),
                 "stream_summary": stream_summary,
+                "stage3_eval_exclusions": exclusion_lineage,
                 "grid_hw": [int(args.grid_h), int(args.grid_w)],
                 "tiny": bool(args.tiny),
                 "external_tool_calls_at_inference": False,

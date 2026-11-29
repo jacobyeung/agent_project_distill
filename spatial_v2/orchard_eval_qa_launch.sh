@@ -6,7 +6,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=32
-#SBATCH --mem=256G
+#SBATCH --mem=512G
 #SBATCH --time=12:00:00
 #SBATCH --output=/tmp/a15_s3_eval7_%j.out
 #SBATCH --error=/tmp/a15_s3_eval7_%j.err
@@ -19,10 +19,16 @@
 #   3. Run 4 shards in parallel (CUDA_VISIBLE_DEVICES=0..3), one process per GPU.
 #   4. Merge shards (exact per-benchmark / per-category tables) and upload receipts to GCS.
 #
-# Required env: GCS_BUNDLE_URI, EXPECTED_BUNDLE_SHA256, GCS_BENCH_URI.
-# Optional env: BENCHMARKS (default all), NUM_SHARDS (default 4), GCS_CODE_TAR,
-#               GCS_LINEAGE_EXCLUSIONS_URI (required when resti_clean is evaluated),
-#               GCS_OUT_URI, INPUT_BUILDER, MAX_NEW_TOKENS, DTYPE.
+# Required env: GCS_BUNDLE_URI, EXPECTED_BUNDLE_SHA256.
+# Optional env: BENCHMARKS (default vsi5130,revsi999,vsti450,dsi), NUM_SHARDS (default 4),
+#               GCS_CODE_TAR (default stage2_data_v1/spatial_v2_code_s3_v11.tar.zst),
+#               GCS_MANIFESTS_URI (stage3_eval_v1/manifests), GCS_MEDIA_URI (stage3_eval_v1/media),
+#               GCS_DSI_VIDEOS_TAR (DSI-Bench clips; dsi_frames.tar covers 8 of 922 clips),
+#               GCS_LINEAGE_EXCLUSIONS_URI (required for resti_clean), TOKENIZER_PATH,
+#               GCS_OUT_URI, INPUT_BUILDER, MAX_NEW_TOKENS, DTYPE, NUM_VIEWS.
+# Media layout under ${MEDIA_DIR}: vsibench_videos/ (vsi5130, vsti450), 32_frame/ (revsi999),
+# frames/ + DSI-Bench/videos/ (dsi), videos_* (resti_clean). Every shard resolves all of its
+# items' media before loading the model and fails closed on any missing clip.
 # Any failing step exits non-zero; receipts upload only after a clean merge.
 # ==============================================================================
 set -euo pipefail
@@ -38,25 +44,42 @@ LOG_DIR="${WORK_ROOT}/logs"
 E_SV="${E_SV:-/project/community/jjyeung/45e92888780e/envs/e_sv}"
 PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
 NUM_SHARDS="${NUM_SHARDS:-4}"
-BENCHMARKS="${BENCHMARKS:-all}"
+BENCHMARKS="${BENCHMARKS:-vsi5130,revsi999,vsti450,dsi}"
 DTYPE="${DTYPE:-bf16}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"
+NUM_VIEWS="${NUM_VIEWS:-16}"
 INPUT_BUILDER="${INPUT_BUILDER:-spatial_v2.stage3_data:build_zero_tool_eval_inputs}"
-MIN_FREE_TMP_GIB="${MIN_FREE_TMP_GIB:-150}"
+MIN_FREE_TMP_GIB="${MIN_FREE_TMP_GIB:-300}"
 
-GCS_CODE_TAR="${GCS_CODE_TAR:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage3_eval_v1/spatial_v2_code_s3eval_v1.tar.zst}"
+GCS_ROOT="${GCS_ROOT:-gs://cmu-gpucloud-jjyeung/spatial_v2}"
+GCS_DATA_BASE="${GCS_DATA_BASE:-${GCS_ROOT}/stage2_data_v1}"
+GCS_CODE_TAR="${GCS_CODE_TAR:-${GCS_DATA_BASE}/spatial_v2_code_s3_v11.tar.zst}"
+GCS_DA3_SRC_TAR="${GCS_DA3_SRC_TAR:-${GCS_DATA_BASE}/da3_src.tar.zst}"
+GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
+GCS_MANIFESTS_URI="${GCS_MANIFESTS_URI:-${GCS_ROOT}/stage3_eval_v1/manifests}"
+GCS_MEDIA_URI="${GCS_MEDIA_URI:-${GCS_ROOT}/stage3_eval_v1/media}"
+GCS_DSI_VIDEOS_TAR="${GCS_DSI_VIDEOS_TAR:-${GCS_MEDIA_URI}/dsi_bench_videos.tar}"
 GCS_BUNDLE_URI="${GCS_BUNDLE_URI:-}"
 EXPECTED_BUNDLE_SHA256="${EXPECTED_BUNDLE_SHA256:-}"
-GCS_BENCH_URI="${GCS_BENCH_URI:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage3_eval_v1/bench7}"
 GCS_LINEAGE_EXCLUSIONS_URI="${GCS_LINEAGE_EXCLUSIONS_URI:-}"
-GCS_OUT_URI="${GCS_OUT_URI:-gs://cmu-gpucloud-jjyeung/spatial_v2/eval7/${RUN_ID}}"
+GCS_OUT_URI="${GCS_OUT_URI:-${GCS_ROOT}/eval7/${RUN_ID}}"
 
 fatal() { echo "FATAL: $*" >&2; exit 1; }
 log() { echo "[$(date -u +%FT%TZ)] $*"; }
+has_bench() { [[ ",${BENCHMARKS}," == *",$1,"* ]]; }
 
 [ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
 [[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
 [[ "${NUM_SHARDS}" =~ ^[1-9][0-9]*$ ]] || fatal "NUM_SHARDS must be a positive integer"
+[ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
+for b in ${BENCHMARKS//,/ }; do
+  case "${b}" in
+    vsi5130|revsi999|vsti450|dsi) ;;
+    resti_clean) [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ] || fatal "resti_clean needs GCS_LINEAGE_EXCLUSIONS_URI (fail-closed lineage)" ;;
+    hd_epic|egoexo4d_2ab) log "WARNING: ${b} needs ${b}.jsonl with gold under ${GCS_MANIFESTS_URI} and media under ${GCS_MEDIA_URI}" ;;
+    *) fatal "Unknown benchmark ${b}" ;;
+  esac
+done
 [ -x "${PYTHON_BIN}" ] || fatal "Pinned Python not executable: ${PYTHON_BIN}"
 command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH"
 
@@ -75,6 +98,9 @@ export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export PYTHONFAULTHANDLER=1
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
 
 FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
@@ -89,24 +115,81 @@ extract_archive() {
   local archive="$1" dest="$2"
   mkdir -p "${dest}"
   case "${archive}" in
-    *.tar.zst) zstd -dc "${archive}" | tar -xf - -C "${dest}" ;;
+    *.tar.zst|*.tzst)
+      if command -v zstd >/dev/null 2>&1; then zstd -dc "${archive}" | tar -xf - -C "${dest}"
+      else tar --zstd -xf "${archive}" -C "${dest}"; fi ;;
     *.tar) tar -xf "${archive}" -C "${dest}" ;;
     *) fatal "Unknown archive type ${archive}" ;;
   esac
 }
 
-# 1a. Code
+# Copy one GCS object (+ its .sha256 sidecar when present) into a dir and verify it.
+stage_verified() {
+  local uri="$1" dir="$2" name
+  name="$(basename "${uri}")"
+  gcloud storage cp "${uri}" "${dir}/${name}"
+  if gcloud storage ls "${uri}.sha256" >/dev/null 2>&1; then
+    gcloud storage cp "${uri}.sha256" "${dir}/${name}.sha256"
+    (cd "${dir}" && sha256sum -c "${name}.sha256") || fatal "SHA-256 mismatch for ${uri}"
+  else
+    log "WARNING: no ${uri}.sha256 sidecar; ${name} unverified"
+  fi
+}
+
+# 1a. Code (nested CODE_ROOT detection) + DA3 source/deps on PYTHONPATH
 if [ -n "${CODE_ROOT:-}" ]; then
   [ -f "${CODE_ROOT}/spatial_v2/eval_7bench_qa.py" ] || fatal "CODE_ROOT lacks spatial_v2/eval_7bench_qa.py"
 else
   log "Staging code ${GCS_CODE_TAR}"
+  CODE_STAGE="${STAGE_ROOT}/code"
   gcloud storage cp "${GCS_CODE_TAR}" "${STAGE_ROOT}/code.tar.zst"
-  extract_archive "${STAGE_ROOT}/code.tar.zst" "${STAGE_ROOT}/code"
-  CODE_ROOT="${STAGE_ROOT}/code"
-  [ -f "${CODE_ROOT}/spatial_v2/eval_7bench_qa.py" ] || fatal "Code archive lacks spatial_v2/eval_7bench_qa.py"
+  extract_archive "${STAGE_ROOT}/code.tar.zst" "${CODE_STAGE}"
+  if [ -f "${CODE_STAGE}/spatial_v2/eval_7bench_qa.py" ]; then
+    CODE_ROOT="${CODE_STAGE}"
+  else
+    FOUND_EVAL=$(find "${CODE_STAGE}" -maxdepth 3 -path '*/spatial_v2/eval_7bench_qa.py' | head -n 1 || true)
+    [ -n "${FOUND_EVAL}" ] || fatal "Code archive ${GCS_CODE_TAR} lacks spatial_v2/eval_7bench_qa.py"
+    CODE_ROOT="$(dirname "$(dirname "${FOUND_EVAL}")")"
+  fi
 fi
+if has_bench dsi && [ ! -f "${CODE_ROOT}/spatial_v2/manifests/dsi_scene_to_relpath.json" ]; then
+  fatal "Code archive lacks spatial_v2/manifests/dsi_scene_to_relpath.json (needed to resolve DSI clips)"
+fi
+log "CODE_ROOT=${CODE_ROOT}"
 
-# 1b. Sealed bundle -> /tmp, SHA-256 verified before any GPU work
+if [ -z "${DA3_SRC_DIR:-}" ]; then
+  gcloud storage cp "${GCS_DA3_SRC_TAR}" "${STAGE_ROOT}/da3_src.tar.zst"
+  extract_archive "${STAGE_ROOT}/da3_src.tar.zst" "${STAGE_ROOT}/da3_src"
+  FOUND_DA3=$(find "${STAGE_ROOT}/da3_src" -maxdepth 4 -type d -name 'depth_anything_3' | head -n 1 || true)
+  [ -n "${FOUND_DA3}" ] || fatal "depth_anything_3 package not inside ${GCS_DA3_SRC_TAR}"
+  DA3_SRC_DIR="$(dirname "${FOUND_DA3}")"
+fi
+if [ -z "${DA3_DEPS_DIR:-}" ]; then
+  gcloud storage cp "${GCS_DA3_DEPS_TAR}" "${STAGE_ROOT}/da3_deps.tar.zst"
+  extract_archive "${STAGE_ROOT}/da3_deps.tar.zst" "${STAGE_ROOT}/da3_deps"
+  FOUND_ADDICT=$(find "${STAGE_ROOT}/da3_deps" -maxdepth 3 -type d -name 'addict' | head -n 1 || true)
+  [ -n "${FOUND_ADDICT}" ] || fatal "addict package not inside ${GCS_DA3_DEPS_TAR}"
+  DA3_DEPS_DIR="$(dirname "${FOUND_ADDICT}")"
+fi
+export PYTHONPATH="${CODE_ROOT}:${DA3_SRC_DIR}:${DA3_DEPS_DIR}:${PYTHONPATH:-}"
+
+# 1b. Import preflight BEFORE the bundle / media downloads
+"${PYTHON_BIN}" -c '
+import torch, transformers, addict, depth_anything_3
+import spatial_v2.eval_7bench_qa, spatial_v2.stage3_data
+from spatial_v2.stage2_model import SpatialV2Stage2Model
+assert hasattr(SpatialV2Stage2Model, "generate_zero_tool")
+dec = []
+for m in ("av", "cv2", "decord"):
+    try:
+        __import__(m); dec.append(m)
+    except ImportError:
+        pass
+assert dec, "no video decoder (PyAV / cv2 / decord) in the eval env"
+print(f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} decoders={dec}")
+'
+
+# 1c. Sealed bundle -> /tmp, SHA-256 verified before any GPU work
 BUNDLE_DIR="${STAGE_ROOT}/bundle"
 mkdir -p "${BUNDLE_DIR}"
 log "Staging sealed bundle ${GCS_BUNDLE_URI}"
@@ -115,21 +198,45 @@ gcloud storage cp -r "${GCS_BUNDLE_URI%/}/*" "${BUNDLE_DIR}/"
 ACTUAL_SHA=$(sha256sum "${BUNDLE_DIR}/model_consolidated.safetensors" | awk '{print $1}')
 [ "${ACTUAL_SHA}" = "${EXPECTED_BUNDLE_SHA256}" ] || fatal "Bundle SHA-256 ${ACTUAL_SHA} != expected ${EXPECTED_BUNDLE_SHA256}"
 log "Bundle SHA-256 verified: ${ACTUAL_SHA}"
+TOKENIZER_ARGS=()
+if [ -n "${TOKENIZER_PATH:-}" ]; then
+  TOKENIZER_ARGS=(--tokenizer-path "${TOKENIZER_PATH}")
+elif [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer.json" ] && [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer_config.json" ]; then
+  fatal "Bundle has no tokenizer/ and TOKENIZER_PATH is unset"
+fi
 
-# 1c. Normalized benchmark JSONL + media
+# 1d. Normalized benchmark JSONL (sha-verified) + media archives for the requested benchmarks only
 BENCH_DIR="${STAGE_ROOT}/bench7"
-mkdir -p "${BENCH_DIR}"
-log "Staging benchmarks ${GCS_BENCH_URI}"
-gcloud storage cp -r "${GCS_BENCH_URI%/}/*" "${BENCH_DIR}/"
-for arc in "${BENCH_DIR}"/media_*.tar "${BENCH_DIR}"/media_*.tar.zst; do
-  [ -e "${arc}" ] || continue
-  extract_archive "${arc}" "${BENCH_DIR}/media"
+MEDIA_DIR="${STAGE_ROOT}/media"
+ARC_DIR="${STAGE_ROOT}/media_arc"
+mkdir -p "${BENCH_DIR}" "${MEDIA_DIR}" "${ARC_DIR}"
+for b in ${BENCHMARKS//,/ }; do
+  stage_verified "${GCS_MANIFESTS_URI%/}/${b}.jsonl" "${BENCH_DIR}"
 done
+MEDIA_TARS=()
+if has_bench vsi5130 || has_bench vsti450; then MEDIA_TARS+=("vsibench_videos.tar"); fi
+if has_bench revsi999; then MEDIA_TARS+=("revsi_32frame.tar"); fi
+if has_bench resti_clean; then MEDIA_TARS+=("sti_bench_videos.tar"); fi
+if has_bench dsi; then
+  MEDIA_TARS+=("dsi_frames.tar")
+  gcloud storage ls "${GCS_DSI_VIDEOS_TAR}" >/dev/null 2>&1 || \
+    fatal "dsi needs ${GCS_DSI_VIDEOS_TAR} (DSI-Bench/videos/<aug>/..., 922 clips); dsi_frames.tar covers 8 clips. Upload it or drop dsi from BENCHMARKS"
+fi
+for t in ${MEDIA_TARS[@]+"${MEDIA_TARS[@]}"}; do
+  log "Staging media ${t}"
+  stage_verified "${GCS_MEDIA_URI%/}/${t}" "${ARC_DIR}"
+  extract_archive "${ARC_DIR}/${t}" "${MEDIA_DIR}"
+done
+if has_bench dsi; then
+  stage_verified "${GCS_DSI_VIDEOS_TAR}" "${ARC_DIR}"
+  extract_archive "${ARC_DIR}/$(basename "${GCS_DSI_VIDEOS_TAR}")" "${MEDIA_DIR}"
+fi
 LINEAGE_ARGS=()
 if [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ]; then
   gcloud storage cp "${GCS_LINEAGE_EXCLUSIONS_URI}" "${STAGE_ROOT}/lineage_exclusions.json"
   LINEAGE_ARGS=(--lineage-exclusions "${STAGE_ROOT}/lineage_exclusions.json")
 fi
+df -h /tmp
 
 # 2. Shards: one process per GPU
 cd "${CODE_ROOT}"
@@ -141,12 +248,14 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
     --expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}" \
     --benchmarks "${BENCHMARKS}" \
     --data-root "${BENCH_DIR}" \
-    --media-root "${BENCH_DIR}/media" \
+    --media-root "${MEDIA_DIR}" \
+    --num-views "${NUM_VIEWS}" \
     --out-dir "${OUT_DIR}" \
     --shard-idx "${i}" --num-shards "${NUM_SHARDS}" \
     --device cuda --dtype "${DTYPE}" --max-new-tokens "${MAX_NEW_TOKENS}" \
     --input-builder "${INPUT_BUILDER}" --log-every 100 \
     ${LINEAGE_ARGS[@]+"${LINEAGE_ARGS[@]}"} \
+    ${TOKENIZER_ARGS[@]+"${TOKENIZER_ARGS[@]}"} \
     >"${LOG_DIR}/shard${i}.log" 2>&1 &
   PIDS+=("$!")
 done

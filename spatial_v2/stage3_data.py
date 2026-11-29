@@ -202,13 +202,14 @@ def derive_aux_slot_targets(row: Optional[Dict[str, Any]]) -> Dict[str, torch.Te
 
 def adapt_aux_targets_to_twin(targets: Dict[str, torch.Tensor], mode: str) -> Dict[str, torch.Tensor]:
     """GaugeTwin target transport: metric distance/size/count are invariant under every twin mode;
-    bearing/yaw stay for `intrinsics`/`reference_change`, flip `sin` under `mirror`, and are
-    invalidated under `reversal` (view-order reversal re-labels the prompt's frame references)."""
+    bearing/yaw stay for `intrinsics`/`scale`, flip `sin` under `mirror`, and are invalidated under
+    `reversal` / `reference_change` (view reordering re-labels the prompt's frame references and the
+    reference camera)."""
     out = {k: v.clone() for k, v in targets.items()}
     if mode == "mirror":
         for t_key in ("aux_chiral_cossin", "aux_yaw_cossin"):
             out[t_key] = out[t_key] * torch.tensor([1.0, -1.0])
-    elif mode == "reversal":
+    elif mode in ("reversal", "reference_change"):
         for t_key, v_key in (("aux_chiral_cossin", "aux_chiral_valid"), ("aux_yaw_cossin", "aux_yaw_valid")):
             out[t_key] = torch.zeros_like(out[t_key])
             out[v_key] = torch.tensor(False)
@@ -227,10 +228,79 @@ def _attach(sample: Dict[str, Any], targets: Dict[str, torch.Tensor], stream: st
 # ---------------------------------------------------------------------------
 
 
-class Stage3ZeroToolQADataset(Stage2SpatialDataset):
-    """Row-indexed E05 v2 zero-tool QA on exact K1 capture joins (`len == #verified v2 rows`)."""
+def _strip_qid_prefix(x: str) -> str:
+    s = str(x).strip()
+    return s.split(":", 1)[1] if ":" in s else s
 
-    def __init__(self, *args: Any, expected_matched_rows: Optional[int] = None, **kwargs: Any) -> None:
+
+def load_scene_exclusions(path: Optional[str]) -> List[str]:
+    """Capture ids (`<dataset>/<scene>`) to exclude from Stage-3 training.
+
+    Accepts a text file (one id per line, `#` comments), a JSON list / `{"scenes": [...]}`, or a normalized
+    eval JSONL (`scene_id` or `media.canonical_scene` per row, e.g. `dev_twins.jsonl`).
+    """
+    if not path:
+        return []
+    import json as _json
+    from pathlib import Path as _P
+
+    p = _P(str(path))
+    text = p.read_text(encoding="utf-8")
+    out: List[str] = []
+    if p.suffix == ".json":
+        obj = _json.loads(text)
+        seq = obj.get("scenes", obj.get("scene_ids", [])) if isinstance(obj, dict) else obj
+        out = [str(s).strip() for s in seq]
+    elif p.suffix == ".jsonl":
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            row = _json.loads(line)
+            media = row.get("media") or {}
+            out.append(str(media.get("canonical_scene") or row.get("scene_id") or "").strip())
+    else:
+        out = [ln.split("#", 1)[0].strip() for ln in text.splitlines()]
+    return sorted({s for s in out if s})
+
+
+def load_row_id_exclusions(path: Optional[str]) -> List[str]:
+    """E05 v2 `row_id`s to exclude: text file (one id per line) or eval JSONL (`qid` = `<bench>:<row_id>`)."""
+    if not path:
+        return []
+    import json as _json
+    from pathlib import Path as _P
+
+    p = _P(str(path))
+    text = p.read_text(encoding="utf-8")
+    if p.suffix == ".jsonl":
+        ids = [_strip_qid_prefix(_json.loads(l)["qid"]) for l in text.splitlines() if l.strip()]
+    else:
+        ids = [_strip_qid_prefix(ln.split("#", 1)[0]) for ln in text.splitlines()]
+    return sorted({s for s in ids if s})
+
+
+# GaugeTwin modes whose QA answer is unchanged, so the twin must keep its LM target.
+LABEL_PRESERVING_TWIN_MODES = frozenset({"original", "intrinsics", "scale"})
+
+
+class Stage3ZeroToolQADataset(Stage2SpatialDataset):
+    """Row-indexed E05 v2 zero-tool QA on exact K1 capture joins (`len == #verified v2 rows`).
+
+    `exclude_scenes` drops held-out eval captures (and, with `exclude_same_room=True`, every other capture of
+    the same physical room) from `self.records` BEFORE the QA index is built, so neither the QA stream nor the
+    K1 geometry replay (`records_override=qa_ds.records`) ever sees them. `exclude_row_ids` drops individual
+    E05 v2 rows by `row_id`.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        expected_matched_rows: Optional[int] = None,
+        exclude_scenes: Optional[Sequence[str]] = None,
+        exclude_row_ids: Optional[Sequence[str]] = None,
+        exclude_same_room: bool = True,
+        **kwargs: Any,
+    ) -> None:
         kwargs.setdefault("split", "train")
         super().__init__(*args, **kwargs)
         if self.e05_by_scene:
@@ -238,6 +308,8 @@ class Stage3ZeroToolQADataset(Stage2SpatialDataset):
             raise ZeroToolViolation(
                 f"{n_legacy} non-v2 (multi-turn tool-trace) E05 rows joined; Stage-3 admits E05 v2 zero-tool rows only."
             )
+        self.exclusion_stats = self._apply_eval_exclusions(exclude_scenes, exclude_row_ids, exclude_same_room)
+        self.join_stats = {**self.join_stats, "stage3_exclusions": self.exclusion_stats}
         self.qa_index: List[Tuple[int, int]] = []
         for cap_idx, rec in enumerate(self.records):
             for j, (row, _cf0) in enumerate(self.verified_e05_v2_by_scene.get(rec.canonical, [])):
@@ -251,6 +323,63 @@ class Stage3ZeroToolQADataset(Stage2SpatialDataset):
                 )
         if not self.qa_index:
             raise RuntimeError(f"Stage-3 QA stream is empty (join_stats={self.join_stats}); failing closed.")
+
+    def _apply_eval_exclusions(
+        self,
+        exclude_scenes: Optional[Sequence[str]],
+        exclude_row_ids: Optional[Sequence[str]],
+        exclude_same_room: bool,
+    ) -> Dict[str, Any]:
+        excl = {str(s).strip() for s in (exclude_scenes or []) if str(s).strip()}
+        excl_rows = {str(s).strip() for s in (exclude_row_ids or []) if str(s).strip()}
+        stats: Dict[str, Any] = {
+            "n_exclude_scenes": len(excl),
+            "n_exclude_row_ids": len(excl_rows),
+            "exclude_same_room": bool(exclude_same_room),
+            "dropped_captures": [],
+            "dropped_qa_rows": 0,
+        }
+        if not excl and not excl_rows:
+            return stats
+        present = {r.canonical for r in self.records}
+        rooms = {r.room for r in self.records if r.canonical in excl} if exclude_same_room else set()
+        keep_recs = [r for r in self.records if r.canonical not in excl and r.room not in rooms]
+        dropped = sorted(r.canonical for r in self.records if r.canonical in excl or r.room in rooms)
+        keep_caps = {r.canonical for r in keep_recs}
+        n_before = sum(len(v) for v in self.verified_e05_v2_by_scene.values())
+        filtered: Dict[str, List[Tuple[Dict[str, object], Tuple[int, ...]]]] = {}
+        for scene, lst in self.verified_e05_v2_by_scene.items():
+            if scene not in keep_caps:
+                continue
+            kept = [(row, cf0) for row, cf0 in lst if str(row.get("row_id", "")) not in excl_rows]
+            if kept:
+                filtered[scene] = kept
+        n_after = sum(len(v) for v in filtered.values())
+        self.records = keep_recs
+        self._excluded_rooms = set(rooms)
+        self.verified_e05_v2_by_scene = filtered
+        if self.stage1b_masks_by_cap_frame:
+            self.stage1b_masks_by_cap_frame = {
+                k: v for k, v in self.stage1b_masks_by_cap_frame.items() if k[0] in keep_caps
+            }
+        # Fail closed: nothing excluded may survive in either stream.
+        for r in self.records:
+            if r.canonical in excl or r.room in rooms:
+                raise RuntimeError(f"Excluded capture {r.canonical!r} survived Stage-3 exclusion")
+        for lst in self.verified_e05_v2_by_scene.values():
+            for row, _ in lst:
+                if str(row.get("row_id", "")) in excl_rows:
+                    raise RuntimeError(f"Excluded E05 v2 row {row.get('row_id')!r} survived Stage-3 exclusion")
+        stats.update(
+            dropped_captures=dropped,
+            n_dropped_captures=len(dropped),
+            n_same_room_siblings=len([c for c in dropped if c not in excl]),
+            exclude_scenes_not_in_split=sorted(excl - present),
+            dropped_qa_rows=int(n_before - n_after),
+            qa_rows_before=int(n_before),
+            qa_rows_after=int(n_after),
+        )
+        return stats
 
     def __len__(self) -> int:
         return len(self.qa_index)
@@ -270,11 +399,16 @@ class Stage3ZeroToolQADataset(Stage2SpatialDataset):
         targets = derive_aux_slot_targets(row)
         members = [item["original"], item["twin"]] if item.get("__gauge_twin_pair__") is True else [item]
         for m in members:
-            if not bool(m["has_lm_target"]):
-                raise RuntimeError(
-                    f"E05 v2 row {row_id!r} fell back to geometry-only on capture {rec.canonical!r}; failing closed."
-                )
             mode = str(m.get("gauge_twin_mode", "original"))
+            # Label-preserving members must keep the QA target; mirror/reversal/reference_change twins change
+            # the answer, so `apply_gauge_twin` masks their labels and they train geometry + aux targets only.
+            if mode in LABEL_PRESERVING_TWIN_MODES and not bool(m["has_lm_target"]):
+                raise RuntimeError(
+                    f"E05 v2 row {row_id!r} fell back to geometry-only on capture {rec.canonical!r} "
+                    f"(gauge_twin_mode={mode!r}); failing closed."
+                )
+            if not bool(m["has_lm_target"]) and torch.is_tensor(m.get("labels")) and bool((m["labels"] != -100).any()):
+                raise RuntimeError(f"GaugeTwin {mode!r} of row {row_id!r} has has_lm_target=False but supervised labels")
             _attach(m, targets if mode == "original" else adapt_aux_targets_to_twin(targets, mode), "qa", row_id)
         assert_zero_tool_sample(item, self.tokenizer)
         return item
@@ -464,13 +598,61 @@ def render_zero_tool_user_prefix(prompt: str, tokenizer: Any) -> str:
     return f"<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n"
 
 
+# ---------------------------------------------------------------------------
+# Eval media resolution (normalized benchmark JSONL -> real frames / videos)
+# ---------------------------------------------------------------------------
+#
+# `media_root` may list several roots (`os.pathsep` or `,` separated); each staged archive extracts to:
+#   vsibench_videos.tar     -> vsibench_videos/{arkitscenes,scannet,scannetpp}/<scene_id>.mp4  (vsi5130, vsti450)
+#   revsi_32frame.tar       -> 32_frame/<scene_id>.mp4                                          (revsi999)
+#   dsi_frames.tar          -> frames/<scene_id>/<scene_id>_%06d.png                            (dsi, 8 clips)
+#   DSI-Bench videos        -> DSI-Bench/videos/<relative_path>  (scene_id = sha1(relative_path)[:16],
+#                              map in manifests/dsi_scene_to_relpath.json)                        (dsi)
+#   k1_stage2_bundle.tar    -> manifest_train_clean.json + frames/<h[:2]>/<h>.png (or k1_tree/...) (dev_twins)
+# DSI-Bench ships every augmentation (`std`/`reverse`/`hflip`/`reverse_hflip`) as its own pre-transformed clip
+# with its own scene_id, so DSI media is `pre_transformed` and the builder never re-applies the qid's aug.
+
+K1_NUM_ANCHORS = 32
+_VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm")
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".webp")
+_DSI_AUGS = ("std", "reverse", "hflip", "reverse_hflip")
+_DSI_DATASETS = frozenset({"dsibench", "dsi"})
+_REVSI_DATASETS = frozenset({"arkitscenes_revsi", "3rscan", "multiscan", "scannetppv2", "scannetv2"})
+_TRANSFORMS = frozenset({"reverse", "hflip"})
+_MANIFEST_DIR = __import__("pathlib").Path(__file__).resolve().parent / "manifests"
+
+
+class EvalMediaNotFound(FileNotFoundError):
+    """Raised when no staged frames/video exist for an eval item (fail closed, never text-only)."""
+
+
+def _media_roots(media_root: Optional[str]) -> List[str]:
+    import os
+    import re
+
+    raw: List[str] = []
+    for src in (media_root, os.environ.get("SPATIAL_V2_MEDIA_ROOTS")):
+        if src:
+            raw.extend(p for p in re.split(r"[,%s]" % re.escape(os.pathsep), str(src)) if p.strip())
+    seen: List[str] = []
+    for p in raw:
+        if p not in seen:
+            seen.append(p)
+    return seen
+
+
 def _resolve_media_path(p: str, media_root: Optional[str]) -> str:
     from pathlib import Path as _P
 
     pp = _P(str(p))
-    if not pp.is_absolute() and media_root:
-        pp = _P(media_root) / pp
-    return str(pp)
+    if pp.is_absolute():
+        return str(pp)
+    roots = _media_roots(media_root)
+    for r in roots:
+        cand = _P(r) / pp
+        if cand.exists():
+            return str(cand)
+    return str((_P(roots[0]) / pp) if roots else pp)
 
 
 def _uniform_indices(n_total: int, n_pick: int) -> List[int]:
@@ -479,39 +661,286 @@ def _uniform_indices(n_total: int, n_pick: int) -> List[int]:
     return [int(round(x)) for x in np.linspace(0, n_total - 1, n_pick).tolist()]
 
 
-def _frames_from_video(path: str, n_anchor: int) -> List[np.ndarray]:
-    """Decode `n_anchor` uniformly spaced RGB frames (uint8 HWC) with whichever decoder is installed."""
-    try:
-        import cv2  # type: ignore[import-not-found]
+def _natural_key(s: str) -> List[Any]:
+    import re
 
-        cap = cv2.VideoCapture(path)
-        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        frames: List[np.ndarray] = []
-        for fi in _uniform_indices(max(n, 1), n_anchor):
-            cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
-            ok, fr = cap.read()
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", s)]
+
+
+def _list_frame_dir(d: str) -> List[str]:
+    import os
+
+    names = [n for n in os.listdir(d) if n.lower().endswith(_IMG_EXTS)]
+    return [os.path.join(d, n) for n in sorted(names, key=_natural_key)]
+
+
+_DSI_MAP_CACHE: Dict[str, Dict[str, str]] = {}
+
+
+def _dsi_scene_map() -> Dict[str, str]:
+    import json as _json
+
+    key = str(_MANIFEST_DIR / "dsi_scene_to_relpath.json")
+    if key not in _DSI_MAP_CACHE:
+        p = _MANIFEST_DIR / "dsi_scene_to_relpath.json"
+        _DSI_MAP_CACHE[key] = dict(_json.loads(p.read_text())["scenes"]) if p.is_file() else {}
+    return _DSI_MAP_CACHE[key]
+
+
+_K1_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _k1_manifest(manifest_path: str) -> Dict[str, Any]:
+    import json as _json
+
+    if manifest_path not in _K1_CACHE:
+        m = _json.loads(open(manifest_path, "r", encoding="utf-8").read())
+        caps = m["captures"]
+        caps = caps if isinstance(caps, list) else list(caps.values())
+        _K1_CACHE[manifest_path] = {str(c["canonical"]): c for c in caps}
+    return _K1_CACHE[manifest_path]
+
+
+def _resolve_k1_capture(canonical: str, roots: Sequence[str]) -> Optional[Dict[str, Any]]:
+    """K1 32-anchor capture (same anchor paths + min-max timestamps as `data_k1_local.build_clean_k1_splits`)."""
+    import os
+
+    for r in roots:
+        for sub in ("", "k1_tree", "data", "k1"):
+            mp = os.path.join(r, sub, "manifest_train_clean.json")
+            if not os.path.isfile(mp):
+                continue
+            cap = _k1_manifest(mp).get(canonical)
+            if cap is None:
+                continue
+            frames_root = os.path.join(os.path.dirname(mp), "frames")
+            dense = cap.get("dense_frames", [])
+            slots = cap.get("anchor_slots", [])
+            if len(slots) != K1_NUM_ANCHORS or len(dense) < K1_NUM_ANCHORS:
+                raise EvalMediaNotFound(f"K1 capture {canonical!r} lacks a 32-anchor grid in {mp}")
+            paths = []
+            for s in slots:
+                h = str(dense[int(s)]["sha256"])
+                fp = os.path.join(frames_root, h[:2], f"{h}.png")
+                if not os.path.isfile(fp):
+                    raise EvalMediaNotFound(f"K1 anchor frame missing for {canonical!r}: {fp}")
+                paths.append(fp)
+            ts_raw = cap.get("model_row", {}).get("student_input", {}).get("timestamps") or []
+            ts = [float(t) for t in ts_raw] if len(ts_raw) == len(paths) else None
+            return {"kind": "frames", "paths": paths, "timestamps": ts, "timestamps_are_sec": False,
+                    "source": f"k1:{mp}", "anchor_grid": "k1_manifest"}
+    return None
+
+
+def resolve_eval_media(model_input: Dict[str, Any], media_root: Optional[str]) -> Dict[str, Any]:
+    """Gold-free `(benchmark, dataset, scene_id, canonical_scene, media)` -> real frames or video on disk.
+
+    Returns `{"kind": "frames"|"video", "paths" | "video", "timestamps", "pre_transformed", "source"}`.
+    Raises `EvalMediaNotFound` (listing every candidate tried) when nothing is staged.
+    """
+    import os
+
+    media = dict(model_input.get("media") or {})
+    for k in ("frame_paths", "media_paths", "video_path", "timestamps", "fps", "K", "K_ref_hw"):
+        if k in model_input and k not in media:
+            media[k] = model_input[k]
+    roots = _media_roots(media_root)
+    bench = str(model_input.get("benchmark") or "").lower()
+    dataset = str(media.get("dataset") or "").strip()
+    ds_l = dataset.lower()
+    scene = str(model_input.get("scene_id") or "").strip()
+    canonical = str(media.get("canonical_scene") or "").strip()
+    is_dsi = ds_l in _DSI_DATASETS or bench == "dsi"
+    pre = media.get("pre_transformed")
+    pre_transformed = bool(pre) if pre is not None else bool(is_dsi)
+    base = {"pre_transformed": pre_transformed, "timestamps": media.get("timestamps"), "fps": media.get("fps")}
+
+    # 1. Explicit paths in the item.
+    paths = media.get("frame_paths") or media.get("media_paths")
+    if isinstance(paths, str):
+        paths = [paths]
+    if paths:
+        allp = [_resolve_media_path(p, media_root) for p in paths]
+        imgs = [p for p in allp if not p.lower().endswith(_VIDEO_EXTS)]
+        if imgs:
+            return {**base, "kind": "frames", "paths": imgs, "source": "explicit:frame_paths"}
+        return {**base, "kind": "video", "video": allp[0], "source": "explicit:media_paths"}
+    if media.get("video_path"):
+        return {**base, "kind": "video", "video": _resolve_media_path(str(media["video_path"]), media_root),
+                "source": "explicit:video_path"}
+
+    tried: List[str] = []
+
+    def _first_video(rels: Sequence[str]) -> Optional[str]:
+        for r in roots:
+            for rel in rels:
+                p = os.path.join(r, rel)
+                tried.append(p)
+                if os.path.isfile(p):
+                    return p
+        return None
+
+    def _first_dir(rels: Sequence[str]) -> Optional[str]:
+        for r in roots:
+            for rel in rels:
+                p = os.path.join(r, rel)
+                tried.append(p + "/")
+                if os.path.isdir(p) and _list_frame_dir(p):
+                    return p
+        return None
+
+    # 2. K1 captures (dev_twins / R0-dev): exact 32-anchor grid from the K1 manifest.
+    if canonical:
+        k1 = _resolve_k1_capture(canonical, roots)
+        if k1 is not None:
+            return {**base, **k1, "pre_transformed": False}
+        tried.append(f"k1_manifest[{canonical}] under {roots}")
+
+    # 3. DSI-Bench: per-aug pre-transformed clip resolved by scene hash.
+    if is_dsi and scene:
+        d = _first_dir([f"frames/{scene}", f"dsi/frames/{scene}", f"dsi_frames/{scene}", scene])
+        if d:
+            return {**base, "kind": "frames", "paths": _list_frame_dir(d), "source": f"dsi_frames:{d}",
+                    "dsi_relpath": _dsi_scene_map().get(scene)}
+        rel = _dsi_scene_map().get(scene)
+        rels = [f"dsi_videos/{scene}.mp4", f"dsi/{scene}.mp4"]
+        if rel:
+            rels = [f"DSI-Bench/videos/{rel}", f"dsi/DSI-Bench/videos/{rel}", f"dsi_videos/{rel}"] + rels
+        v = _first_video(rels)
+        if v:
+            return {**base, "kind": "video", "video": v, "source": f"dsi_video:{v}", "dsi_relpath": rel}
+
+    # 4. VSIBench / VSTI videos and ReVSI 32-frame clips; generic fallbacks.
+    if scene:
+        rels: List[str] = []
+        if bench.startswith("revsi") or ds_l in _REVSI_DATASETS:
+            rels += [f"32_frame/{scene}.mp4", f"revsi/32_frame/{scene}.mp4"]
+        if ds_l:
+            rels += [f"vsibench_videos/{ds_l}/{scene}.mp4", f"{ds_l}/{scene}.mp4", f"{dataset}/{scene}.mp4"]
+        rels += [f"{bench}/{scene}.mp4", f"{scene}.mp4"]
+        v = _first_video(rels)
+        if v:
+            return {**base, "kind": "video", "video": v, "source": f"video:{v}"}
+        d = _first_dir([f"{bench}/{scene}", f"{ds_l}/{scene}", scene])
+        if d:
+            return {**base, "kind": "frames", "paths": _list_frame_dir(d), "source": f"frames:{d}"}
+    raise EvalMediaNotFound(
+        f"No staged media for qid={model_input.get('qid')!r} benchmark={bench!r} dataset={dataset!r} "
+        f"scene_id={scene!r} canonical_scene={canonical!r}; tried {tried[:12]}{' ...' if len(tried) > 12 else ''}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Video decoding on the 32-anchor grid (exact frame indices + real PTS seconds)
+# ---------------------------------------------------------------------------
+
+_VIDEO_CACHE: "Dict[Tuple[str, int], Tuple[List[np.ndarray], List[float], int]]" = {}
+_VIDEO_CACHE_ORDER: List[Tuple[str, int]] = []
+VIDEO_CACHE_MAX = 6
+
+
+def _decode_anchor_frames_av(path: str, n_anchor: int) -> Tuple[List[np.ndarray], List[float], int]:
+    import av  # type: ignore[import-not-found]
+
+    with av.open(path) as c:
+        s = c.streams.video[0]
+        s.thread_type = "AUTO"
+        n = int(s.frames or 0)
+        if n <= 0:
+            n = sum(1 for pkt in c.demux(s) if pkt.size)
+            c.seek(0)
+        want = _uniform_indices(max(n, 1), n_anchor)
+        want_set, last = set(want), max(want)
+        tb = float(s.time_base) if s.time_base is not None else None
+        rate = float(s.average_rate) if s.average_rate else None
+        got: Dict[int, Tuple[np.ndarray, float]] = {}
+        for i, fr in enumerate(c.decode(s)):
+            if i in want_set:
+                if fr.pts is not None and tb is not None:
+                    t = float(fr.pts) * tb
+                elif rate:
+                    t = i / rate
+                else:
+                    t = float(i)
+                got[i] = (fr.to_ndarray(format="rgb24"), t)
+            if i >= last:
+                break
+    idx = [i for i in want if i in got]
+    if not idx:
+        return [], [], n
+    t0 = got[idx[0]][1]
+    return [got[i][0] for i in idx], [got[i][1] - t0 for i in idx], n
+
+
+def _decode_anchor_frames_cv2(path: str, n_anchor: int) -> Tuple[List[np.ndarray], List[float], int]:
+    import cv2  # type: ignore[import-not-found]
+
+    cap = cv2.VideoCapture(path)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    want = _uniform_indices(max(n, 1), n_anchor)
+    want_set, last = set(want), max(want)
+    frames: List[np.ndarray] = []
+    ts: List[float] = []
+    i = 0
+    while i <= last:
+        if not cap.grab():
+            break
+        if i in want_set:
+            ok, fr = cap.retrieve()
             if ok:
+                msec = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
                 frames.append(cv2.cvtColor(fr, cv2.COLOR_BGR2RGB))
-        cap.release()
-        if frames:
-            return frames
-    except ImportError:
-        pass
-    try:
-        import decord  # type: ignore[import-not-found]
+                ts.append(msec / 1000.0 if msec > 0 or not fps else i / fps)
+        i += 1
+    cap.release()
+    return frames, [t - ts[0] for t in ts] if ts else [], n
 
-        vr = decord.VideoReader(path)
-        return [vr[i].asnumpy() for i in _uniform_indices(len(vr), n_anchor)]
-    except ImportError:
-        pass
-    from torchvision.io import read_video  # type: ignore[import-not-found]
 
-    vid, _, _ = read_video(path, pts_unit="sec", output_format="THWC")
-    return [vid[i].numpy() for i in _uniform_indices(int(vid.shape[0]), n_anchor)]
+def _decode_anchor_frames(path: str, n_anchor: int) -> Tuple[List[np.ndarray], List[float], int]:
+    """Decode the `n_anchor` uniform anchor frames (exact sequential decode) and their PTS (seconds, from 0)."""
+    key = (str(path), int(n_anchor))
+    if key in _VIDEO_CACHE:
+        return _VIDEO_CACHE[key]
+    import os
+
+    if not os.path.isfile(path):
+        raise EvalMediaNotFound(f"Video not found: {path}")
+    out: Optional[Tuple[List[np.ndarray], List[float], int]] = None
+    for fn in (_decode_anchor_frames_av, _decode_anchor_frames_cv2):
+        try:
+            out = fn(path, n_anchor)
+        except ImportError:
+            continue
+        if out[0]:
+            break
+    if out is None or not out[0]:
+        try:
+            import decord  # type: ignore[import-not-found]
+
+            vr = decord.VideoReader(path)
+            want = _uniform_indices(len(vr), n_anchor)
+            fps = float(vr.get_avg_fps() or 0.0)
+            out = ([vr[i].asnumpy() for i in want], [(i - want[0]) / fps if fps else float(i) for i in want], len(vr))
+        except ImportError:
+            pass
+    if out is None or not out[0]:
+        raise RuntimeError(f"No frames decoded from video {path!r} (need PyAV, cv2 or decord)")
+    _VIDEO_CACHE[key] = out
+    _VIDEO_CACHE_ORDER.append(key)
+    while len(_VIDEO_CACHE_ORDER) > VIDEO_CACHE_MAX:
+        _VIDEO_CACHE.pop(_VIDEO_CACHE_ORDER.pop(0), None)
+    return out
+
+
+def _frames_from_video(path: str, n_anchor: int) -> List[np.ndarray]:
+    """Back-compat: the `n_anchor` uniform anchor frames of a video (RGB uint8 HWC)."""
+    return list(_decode_anchor_frames(path, n_anchor)[0])
 
 
 def _rgb_arrays_to_tensor(
-    frames: Sequence[np.ndarray], height: int, width: int, mean: Tuple[float, float, float], std: Tuple[float, float, float]
+    frames: Sequence[np.ndarray], height: int, width: int, mean: Tuple[float, float, float], std: Tuple[float, float, float],
+    hflip: bool = False,
 ) -> torch.Tensor:
     """Same PIL `BILINEAR` (antialiased on downscale) resize + normalization as training `_load_rgb_tensor`."""
     from PIL import Image
@@ -520,10 +949,94 @@ def _rgb_arrays_to_tensor(
         np.asarray(Image.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB").resize((width, height), resample=Image.BILINEAR), dtype=np.float32) / 255.0
         for f in frames
     ]
-    t = torch.from_numpy(np.stack(imgs, axis=0)).permute(0, 3, 1, 2).contiguous()
+    arr = np.stack(imgs, axis=0)
+    if hflip:
+        arr = arr[:, :, ::-1, :]
+    t = torch.from_numpy(np.ascontiguousarray(arr)).permute(0, 3, 1, 2).contiguous()
     m = torch.tensor(mean, dtype=torch.float32).view(1, 3, 1, 1)
     s = torch.tensor(std, dtype=torch.float32).view(1, 3, 1, 1)
     return (t - m) / s
+
+
+def _load_paths_tensor(
+    paths: Sequence[str], height: int, width: int, mean: Tuple[float, float, float], std: Tuple[float, float, float],
+    hflip: bool = False,
+) -> torch.Tensor:
+    from .data_k1_local import _load_rgb_tensor
+
+    t = _load_rgb_tensor(list(paths), height, width, mean, std)
+    return torch.flip(t, dims=[-1]).contiguous() if hflip else t
+
+
+# ---------------------------------------------------------------------------
+# Counterfactual transforms + frame selection
+# ---------------------------------------------------------------------------
+
+
+def resolve_eval_transforms(model_input: Dict[str, Any]) -> List[str]:
+    """Requested counterfactual transforms: explicit `eval_transforms`, else the DSI qid aug prefix.
+
+    `dev_twins` twins (`chiral_180`, `rel_size_swap`, `motion_yaw_reversal`) are text counterfactuals over the
+    same forward frames, so their pixel transform is the identity.
+    """
+    import re
+
+    media = model_input.get("media") or {}
+    explicit = model_input.get("eval_transforms", media.get("eval_transforms"))
+    if explicit is not None:
+        seq = [explicit] if isinstance(explicit, str) else list(explicit)
+        out: List[str] = []
+        for t in seq:
+            for part in ([] if str(t) in ("", "std", "none") else str(t).split("_")):
+                if part not in _TRANSFORMS:
+                    raise ValueError(f"Unknown eval transform {t!r}; valid: reverse, hflip, reverse_hflip")
+                if part not in out:
+                    out.append(part)
+        return out
+    m = re.match(r"^(?:[^:]+:)?(std|reverse_hflip|reverse|hflip)__", str(model_input.get("qid", "")))
+    if m and (str(media.get("dataset", "")).lower() in _DSI_DATASETS or str(model_input.get("benchmark", "")) == "dsi"):
+        return [] if m.group(1) == "std" else m.group(1).split("_")
+    return []
+
+
+def _dsi_aug_of(model_input: Dict[str, Any]) -> Optional[str]:
+    import re
+
+    m = re.match(r"^(?:[^:]+:)?(std|reverse_hflip|reverse|hflip)__", str(model_input.get("qid", "")))
+    return m.group(1) if m else None
+
+
+def referenced_anchor_frames(question: str, n_anchor: int = K1_NUM_ANCHORS) -> List[int]:
+    """0-indexed anchors named by the prompt (`frame 8 of 32`, `frame 17`); refs with another `of N` are ignored."""
+    import re
+
+    out: List[int] = []
+    for m in re.finditer(r"\bframes?\s+(\d+)(?:\s+of\s+(\d+))?", str(question), re.IGNORECASE):
+        k = int(m.group(1))
+        tot = int(m.group(2)) if m.group(2) else None
+        if tot is not None and tot != int(n_anchor):
+            continue
+        if 1 <= k <= int(n_anchor) and (k - 1) not in out:
+            out.append(k - 1)
+    return out
+
+
+def select_anchor_views(n_anchor: int, num_views: int, required: Sequence[int] = ()) -> List[int]:
+    """`num_views` sorted anchor positions in `0..n_anchor-1`: every required anchor, then a uniform fill."""
+    req = sorted({int(r) for r in required if 0 <= int(r) < int(n_anchor)})
+    if not req:
+        return _uniform_indices(int(n_anchor), int(num_views))
+    if len(req) >= int(num_views):
+        return [req[i] for i in _uniform_indices(len(req), int(num_views))]
+    rest = [i for i in range(int(n_anchor)) if i not in set(req)]
+    fill = [rest[i] for i in _uniform_indices(len(rest), int(num_views) - len(req))]
+    return sorted(req + fill)
+
+
+def _norm_ts(ts: Sequence[float]) -> List[float]:
+    lo, hi = min(ts), max(ts)
+    den = max(hi - lo, 1e-6)
+    return [(float(t) - lo) / den for t in ts]
 
 
 def build_zero_tool_eval_inputs(
@@ -534,75 +1047,130 @@ def build_zero_tool_eval_inputs(
     media_root: Optional[str] = None,
     num_views: int = 16,
     grid_hw: Optional[Tuple[int, int]] = None,
-    num_anchor_frames: int = 32,
+    num_anchor_frames: int = K1_NUM_ANCHORS,
+    timestamp_mode: str = "anchor_norm",
+    return_meta: bool = False,
 ) -> Dict[str, Any]:
     """Gold-free `EvalItem.model_input` -> `model.generate_zero_tool(**kwargs)` inputs.
 
-    Reads only `question`/`prompt`, `options`, and media (`frame_paths` / `media_paths` / `video_path`,
-    top-level or under `media`, resolved against `media_root`). Samples `num_views` frames uniformly
-    (videos: over a `num_anchor_frames` anchor grid, matching K1's 32 anchors), loads them with the
-    training PIL bilinear resize + Qwen / ImageNet normalization, prefixes the training frame-index
-    mapping, and tokenizes with the exact training ChatML user prefix. Returns `rgb_da3`, `rgb_qwen`,
-    `input_ids`, `attention_mask`, `frame_indices`, `timestamps`, `view_mask`, `tokenizer`,
-    `eos_token_id`, `pad_token_id` (never `max_new_tokens` / `slot_intervention_mode`).
+    1. `resolve_eval_media` maps the item to staged frames or a video (fail closed, never text-only).
+    2. Media maps onto the 32-anchor grid (`0..31`, K1's `anchor_slots`): videos decode the 32 uniform anchor
+       frames with real PTS; dense frame dirs (`M > 32`) subsample to 32 anchors; `M <= 32` keeps every frame.
+    3. Counterfactual transforms (`resolve_eval_transforms`: explicit `eval_transforms` or DSI qid prefix) apply
+       to non-pre-transformed media only: `reverse` reverses the anchor sequence (`frames[::-1]`, PTS mirrored),
+       `hflip` flips the image width axis (and `cx -> W - cx` on supplied intrinsics). DSI-Bench media are the
+       benchmark's own per-aug clips, so their aug is recorded as `baked_transforms` and never applied twice.
+    4. `num_views` anchors are chosen to include `contact_frames_0idx` and prompt frame references (`frame 8 of
+       32`), uniform fill otherwise; `frame_indices` are anchor positions (always `< num_anchor_frames`).
+    5. Training PIL bilinear resize + Qwen / ImageNet normalization; the training frame-index prefix; the exact
+       training ChatML user prefix. `timestamps` are the anchors' PTS min-max normalized over the 32-anchor grid
+       (`timestamp_mode="anchor_norm"`, K1 training parity) or raw PTS seconds (`"seconds"`).
+    Returns `rgb_da3`, `rgb_qwen`, `input_ids`, `attention_mask`, `frame_indices`, `timestamps`, `view_mask`,
+    `tokenizer`, `eos_token_id`, `pad_token_id`, optional `K_supplied`/`K_ref_hw` (all `generate_zero_tool` kwargs),
+    plus gold-free `eval_media_meta` when `return_meta=True` (callers pop it before generation).
     """
-    from .data_k1_local import IMAGENET_MEAN, IMAGENET_STD, QWEN_MEAN, QWEN_STD, _load_rgb_tensor
+    from .data_k1_local import IMAGENET_MEAN, IMAGENET_STD, QWEN_MEAN, QWEN_STD
     from .stage2_data import format_frame_index_prompt
 
     if tokenizer is None:
         raise ValueError("build_zero_tool_eval_inputs requires the bundle tokenizer")
-    media = dict(model_input.get("media") or {})
-    for k in ("frame_paths", "media_paths", "video_path", "timestamps"):
-        if k in model_input and k not in media:
-            media[k] = model_input[k]
     if grid_hw is None:
         grid_hw = (8, 8) if bool(getattr(model, "tiny", False)) else (20, 20)
     gh, gw = int(grid_hw[0]), int(grid_hw[1])
+    n_anchor_max = int(num_anchor_frames)
 
-    paths = media.get("frame_paths") or media.get("media_paths")
-    if isinstance(paths, str):
-        paths = [paths]
-    video = media.get("video_path")
-    if paths:
-        all_paths = [_resolve_media_path(p, media_root) for p in paths]
-        img_paths = [p for p in all_paths if not p.lower().endswith((".mp4", ".mov", ".avi", ".mkv", ".webm"))]
-        if not img_paths and all_paths:
-            video, paths = all_paths[0], None
-    if paths:
-        sel = _uniform_indices(len(img_paths), int(num_views))
-        sel_paths = [img_paths[i] for i in sel]
-        rgb_q = _load_rgb_tensor(sel_paths, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD)
-        rgb_d = _load_rgb_tensor(sel_paths, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD)
-    elif video:
-        frames = _frames_from_video(_resolve_media_path(str(video), media_root), int(num_anchor_frames))
-        if not frames:
-            raise RuntimeError(f"No frames decoded from video {video!r}")
-        sel = _uniform_indices(len(frames), int(num_views))
-        picked = [frames[i] for i in sel]
-        rgb_q = _rgb_arrays_to_tensor(picked, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD)
-        rgb_d = _rgb_arrays_to_tensor(picked, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD)
+    res = resolve_eval_media(model_input, media_root)
+    requested = resolve_eval_transforms(model_input)
+    if res.get("pre_transformed"):
+        applied: List[str] = []
+        baked = list(requested)
+        aug = _dsi_aug_of(model_input)
+        rel = res.get("dsi_relpath")
+        if aug and rel and str(rel).split("/", 1)[0] != aug:
+            raise ValueError(f"DSI qid aug {aug!r} != resolved clip {rel!r} for {model_input.get('qid')!r}")
     else:
-        raise ValueError(f"model_input has no frame_paths/media_paths/video_path (keys={sorted(model_input.keys())})")
+        applied, baked = list(requested), []
+
+    # Anchor grid (paths or decoded frames) + per-anchor raw timestamps.
+    ts_sec: Optional[List[float]] = None
+    anchor_paths: Optional[List[str]] = None
+    anchor_frames: Optional[List[np.ndarray]] = None
+    if res["kind"] == "frames":
+        dense = list(res["paths"])
+        if not dense:
+            raise EvalMediaNotFound(f"Empty frame list for {model_input.get('qid')!r}")
+        a_idx = _uniform_indices(len(dense), n_anchor_max)
+        anchor_paths = [dense[i] for i in a_idx]
+        raw_ts = res.get("timestamps")
+        fps = res.get("fps")
+        if isinstance(raw_ts, (list, tuple)) and len(raw_ts) == len(dense):
+            ts_raw = [float(raw_ts[i]) for i in a_idx]
+            ts_sec = ts_raw if res.get("timestamps_are_sec", True) else None
+        elif isinstance(raw_ts, (list, tuple)) and len(raw_ts) == len(anchor_paths):
+            ts_raw = [float(t) for t in raw_ts]
+            ts_sec = ts_raw if res.get("timestamps_are_sec", True) else None
+        elif fps:
+            ts_raw = [float(i) / float(fps) for i in a_idx]
+            ts_sec = ts_raw
+        else:
+            ts_raw = [float(i) for i in a_idx]
+        n_dense = len(dense)
+    else:
+        frames, pts, n_dense = _decode_anchor_frames(str(res["video"]), n_anchor_max)
+        anchor_frames = list(frames)
+        ts_raw = list(pts)
+        ts_sec = list(pts)
+    n_anchor = len(anchor_paths) if anchor_paths is not None else len(anchor_frames)  # type: ignore[arg-type]
+
+    if "reverse" in applied:
+        if anchor_paths is not None:
+            anchor_paths = anchor_paths[::-1]
+        if anchor_frames is not None:
+            anchor_frames = anchor_frames[::-1]
+        hi = max(ts_raw)
+        ts_raw = [hi - t for t in ts_raw[::-1]]
+        ts_sec = [hi - t for t in ts_sec[::-1]] if ts_sec is not None else None
+    do_hflip = "hflip" in applied
 
     question = str(model_input.get("question") or model_input.get("prompt") or "").strip()
     if not question:
         raise ValueError("model_input has an empty question/prompt")
+    media = model_input.get("media") or {}
+    contact = [int(x) for x in (media.get("contact_frames_0idx") or []) if 0 <= int(x) < n_anchor]
+    refs = referenced_anchor_frames(question, n_anchor=K1_NUM_ANCHORS) if n_anchor == K1_NUM_ANCHORS else []
+    sel = select_anchor_views(n_anchor, int(num_views), required=contact + refs)
+    if sel and max(sel) >= n_anchor_max:
+        raise AssertionError(f"frame_indices {sel} exceed the {n_anchor_max}-anchor grid")
+
+    if anchor_paths is not None:
+        sel_paths = [anchor_paths[i] for i in sel]
+        rgb_q = _load_paths_tensor(sel_paths, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
+        rgb_d = _load_paths_tensor(sel_paths, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
+    else:
+        picked = [anchor_frames[i] for i in sel]  # type: ignore[index]
+        rgb_q = _rgb_arrays_to_tensor(picked, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
+        rgb_d = _rgb_arrays_to_tensor(picked, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
+
     opts = model_input.get("options")
     if opts:
         letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         question = question + "\n" + "\n".join(f"{letters[i]}. {_strip_option_prefix(o)}" for i, o in enumerate(opts))
     prompt = format_frame_index_prompt(question, sel)
-    for m in TOOL_MARKERS:
-        if m in prompt:
-            raise ZeroToolViolation(f"Tool marker {m!r} in eval prompt")
+    for mk in TOOL_MARKERS:
+        if mk in prompt:
+            raise ZeroToolViolation(f"Tool marker {mk!r} in eval prompt")
     prefix = render_zero_tool_user_prefix(prompt, tokenizer)
     ids = [int(x) for x in tokenizer.encode(prefix, add_special_tokens=False)]
 
-    ts_raw = media.get("timestamps")
-    if isinstance(ts_raw, (list, tuple)) and len(ts_raw) >= (max(sel) + 1 if paths else 0) and paths:
-        ts = torch.tensor([float(ts_raw[i]) for i in sel], dtype=torch.float32)
+    if timestamp_mode == "seconds":
+        if ts_sec is None:
+            raise ValueError("timestamp_mode='seconds' needs video PTS, media fps, or media timestamps")
+        ts_all = ts_sec
+    elif timestamp_mode == "anchor_norm":
+        ts_all = _norm_ts(ts_raw)
     else:
-        ts = torch.tensor([float(i) for i in sel], dtype=torch.float32)
+        raise ValueError(f"Unknown timestamp_mode {timestamp_mode!r}")
+    ts = torch.tensor([float(ts_all[i]) for i in sel], dtype=torch.float32)
 
     dev = torch.device(device) if not isinstance(device, torch.device) else device
     p_dtype = torch.float32
@@ -611,7 +1179,7 @@ def build_zero_tool_eval_inputs(
     n = len(sel)
     eos = getattr(tokenizer, "eos_token_id", None)
     pad = getattr(tokenizer, "pad_token_id", None)
-    return {
+    out: Dict[str, Any] = {
         "rgb_da3": rgb_d.unsqueeze(0).to(device=dev, dtype=p_dtype),
         "rgb_qwen": rgb_q.unsqueeze(0).to(device=dev, dtype=p_dtype),
         "input_ids": torch.tensor([ids], dtype=torch.long, device=dev),
@@ -623,3 +1191,34 @@ def build_zero_tool_eval_inputs(
         "eos_token_id": int(eos) if eos is not None else None,
         "pad_token_id": int(pad) if pad is not None else None,
     }
+    K = media.get("K", model_input.get("K"))
+    if K is not None:
+        k_t = torch.as_tensor(np.asarray(K, dtype=np.float32))
+        k_t = k_t.unsqueeze(0).expand(n_anchor, 3, 3).clone() if k_t.ndim == 2 else k_t.clone()
+        if "reverse" in applied and k_t.shape[0] == n_anchor:
+            k_t = torch.flip(k_t, dims=[0])
+        ref_hw = media.get("K_ref_hw", model_input.get("K_ref_hw"))
+        if ref_hw is None:
+            raise ValueError("Intrinsics `K` need `K_ref_hw` (the pixel grid K refers to)")
+        k_t = k_t[sel] if k_t.shape[0] == n_anchor else k_t
+        if do_hflip:
+            k_t[:, 0, 2] = float(ref_hw[1]) - k_t[:, 0, 2]
+        out["K_supplied"] = k_t.unsqueeze(0).to(device=dev, dtype=torch.float32)
+        out["K_ref_hw"] = (int(ref_hw[0]), int(ref_hw[1]))
+    if not return_meta:
+        return out
+    out["eval_media_meta"] = {
+        "source": str(res.get("source")),
+        "kind": res["kind"],
+        "n_dense_frames": int(n_dense),
+        "n_anchor": int(n_anchor),
+        "applied_transforms": applied,
+        "baked_transforms": baked,
+        "pre_transformed": bool(res.get("pre_transformed")),
+        "required_anchors": sorted(set(contact + refs)),
+        "timestamp_mode": timestamp_mode,
+        "timestamps_sec": [round(float(ts_sec[i]), 6) for i in sel] if ts_sec is not None else None,
+        "twin_type": model_input.get("twin_type"),
+        "twin_pixel_transform": "identity" if model_input.get("twin_type") else None,
+    }
+    return out

@@ -452,3 +452,241 @@ def test_orchard_eval_launcher_bash_n():
     assert res.returncode == 0, res.stderr
     txt = sh.read_text()
     assert "set -euo pipefail" in txt and "CUDA_VISIBLE_DEVICES=\"${i}\"" in txt and "EXPECTED_BUNDLE_SHA256" in txt
+
+
+# ---------------------------------------------------------------------------------------------------
+# Real-schema media resolution + counterfactual transforms (audit P0-2 / P0-3 / P1-1 / P1-4)
+# ---------------------------------------------------------------------------------------------------
+
+_DATA2 = Path("/data2/jjyeung/agent_project_data")
+REAL_MEDIA_ROOTS = [
+    _DATA2,                                                  # vsibench_videos/<dataset>/<scene>.mp4
+    _DATA2 / "external_benchmarks/revsi",                    # 32_frame/<scene>.mp4
+    _DATA2 / "dsi_mmsi_gt_subsets_20260924/dsi",             # frames/<scene>/
+    _DATA2 / "req161_xbench_datasets_20260824",              # DSI-Bench/videos/<aug>/...
+    Path("/scratch/jjyeung/stage2_gcs_pack/k1_tree"),        # manifest_train_clean.json + frames/
+]
+MEDIA_ROOT_STR = ",".join(str(p) for p in REAL_MEDIA_ROOTS)
+
+# Verbatim rows (gold dropped) from the staged stage3_eval_v1/manifests/*.jsonl files.
+REAL_ROWS = {
+    "vsi5130": {"answer_type": "numeric", "benchmark": "vsi5130", "category": "object_counting", "gold": "2",
+                "label_set": None, "media": {"dataset": "scannet"}, "options": None, "qid": "vsi5130:t1",
+                "question": "How many chair(s) are in this room?", "scene_id": "scene0025_01"},
+    "revsi999": {"answer_type": "numeric", "benchmark": "revsi999", "category": "object_counting_single", "gold": "2",
+                 "label_set": None, "media": {"dataset": "ARKitScenes", "num_frames": "32"}, "options": None,
+                 "qid": "revsi999:1", "question": "How many trash bin(s) are in the scene?", "scene_id": "41069021"},
+    "vsti450": {"answer_type": "mcq", "benchmark": "vsti450", "category": "camera_obj_rel_dist_v1", "gold": "A",
+                "label_set": None, "media": {"dataset": "scannet"}, "options": ["A. desk", "B. telephone", "C. table", "D. keyboard"],
+                "qid": "vsti450:4489", "question": "Measuring from the closest point of each object, which of these objects "
+                "(desk, telephone, table, keyboard) is the closest to the camera in frame 5 of 32?", "scene_id": "scene0025_01"},
+    "dev_twins": {"answer_type": "numeric", "benchmark": "dev_twins", "category": "small_object_size_lt30cm", "gold": "3.6",
+                  "is_ordinary_non_twin": True, "label_set": None,
+                  "media": {"canonical_scene": "scannetpp/07ff1c45bb", "contact_frames_0idx": [0, 5, 10, 15, 20, 25],
+                            "dataset": "scannetpp"}, "options": None, "qid": "dev_twins:e05_v2_00019_scannetpp_07ff1c45bb",
+                  "question": "In inches, how long is the principal 3D axis of the mug?", "scene_id": "scannetpp/07ff1c45bb"},
+}
+# DSI clip 103 (SynFMC dynamic) in all four DSI-Bench augmentations; scene_id = sha1(relative_path)[:16].
+DSI_103 = {"std": "39df52aefc98ea13", "hflip": "0f2cbf9802c81a00", "reverse": "7af4940440814eaa",
+           "reverse_hflip": "444084b5561c1175"}
+DSI_Q = ("In this video clip, how is the camera moving relative to its starting orientation?\n"
+         "Options: A: Moving forward; B: Moving backward; C: Moving left; D: Moving right")
+
+
+def _dsi_row(aug: str, scene: Optional[str] = None) -> Dict[str, Any]:
+    return {"answer_type": "mcq", "benchmark": "dsi", "category": "Obj:moving cam", "gold": "A", "label_set": None,
+            "media": {"dataset": "dsibench"}, "options": None, "qid": f"dsi:{aug}__row_t103", "question": DSI_Q,
+            "scene_id": scene or DSI_103[aug]}
+
+
+def _model_input(row: Dict[str, Any], tmp_path: Path) -> Dict[str, Any]:
+    p = write_jsonl(tmp_path / f"{row['benchmark']}_{abs(hash(row['qid']))}.jsonl", [row])
+    it = E.load_items(p)[0]
+    assert "gold" not in it.model_input and it.model_input["qid"] == row["qid"]
+    return it.model_input
+
+
+def _need(*paths: Path) -> None:
+    for p in paths:
+        if not p.exists():
+            pytest.skip(f"real media not on this node: {p}")
+
+
+def _tok():
+    from spatial_v2.stage2_data import DeterministicTraceTokenizer
+
+    return DeterministicTraceTokenizer(vocab_size=1024)
+
+
+@pytest.mark.parametrize("bench", ["vsi5130", "revsi999", "vsti450", "dev_twins"])
+def test_real_schema_media_resolution(bench, tmp_path):
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs, resolve_eval_media
+
+    _need(*{"vsi5130": [_DATA2 / "vsibench_videos/scannet/scene0025_01.mp4"],
+            "vsti450": [_DATA2 / "vsibench_videos/scannet/scene0025_01.mp4"],
+            "revsi999": [_DATA2 / "external_benchmarks/revsi/32_frame/41069021.mp4"],
+            "dev_twins": [REAL_MEDIA_ROOTS[4] / "manifest_train_clean.json"]}[bench])
+    pytest.importorskip("av") if bench != "dev_twins" else None
+    mi = _model_input(REAL_ROWS[bench], tmp_path)
+    res = resolve_eval_media(mi, MEDIA_ROOT_STR)
+    assert res["kind"] == ("frames" if bench == "dev_twins" else "video")
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=_tok(), media_root=MEDIA_ROOT_STR, num_views=16, grid_hw=(4, 4), return_meta=True)
+    fi = kw["frame_indices"][0].tolist()
+    meta = kw["eval_media_meta"]
+    assert kw["rgb_qwen"].shape == (1, 16, 3, 64, 64) and kw["rgb_da3"].shape == (1, 16, 3, 56, 56)
+    assert len(fi) == 16 and fi == sorted(fi) and max(fi) <= 31 and meta["n_anchor"] == 32
+    assert meta["applied_transforms"] == [] and not torch.isnan(kw["rgb_qwen"]).any()
+    ts = kw["timestamps"][0]
+    assert bool((ts[1:] > ts[:-1]).all())
+    if bench != "dev_twins":
+        sec = meta["timestamps_sec"]
+        assert sec is not None and all(b > a for a, b in zip(sec, sec[1:])) and sec[-1] > 1.0  # real PTS seconds
+    if bench == "vsti450":
+        assert 4 in fi  # "frame 5 of 32"
+    if bench == "dev_twins":
+        assert set(REAL_ROWS["dev_twins"]["media"]["contact_frames_0idx"]) <= set(fi)
+        assert res["source"].startswith("k1:") and meta["twin_pixel_transform"] is None
+
+
+def test_real_dsi_counterfactual_clips_are_pretransformed_not_double_applied(tmp_path):
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    _need(*[REAL_MEDIA_ROOTS[2] / "frames" / s for s in DSI_103.values()])
+    tok = _tok()
+    out = {}
+    for aug in DSI_103:
+        mi = _model_input(_dsi_row(aug), tmp_path)
+        kw = build_zero_tool_eval_inputs(mi, tokenizer=tok, media_root=MEDIA_ROOT_STR, num_views=32, grid_hw=(4, 4), return_meta=True)
+        meta = kw["eval_media_meta"]
+        assert meta["pre_transformed"] and meta["applied_transforms"] == []
+        assert meta["baked_transforms"] == ([] if aug == "std" else aug.split("_"))
+        assert kw["frame_indices"][0].tolist() == list(range(32))
+        out[aug] = kw["rgb_qwen"][0]
+    std = out["std"]
+    for aug in ("hflip", "reverse", "reverse_hflip"):
+        assert not torch.equal(out[aug], std), aug  # strictly non-identical counterfactual inputs
+    d = lambda a, b: float((a - b).abs().mean())
+    # hflip clip == mirrored std clip (codec noise only): the builder did not flip it a second time
+    assert d(out["hflip"], torch.flip(std, dims=[-1])) < 0.5 * d(out["hflip"], std)
+    # reverse clip runs backwards: its first frame matches std's last frame better than std's first
+    assert d(out["reverse"][0], std[-1]) < d(out["reverse"][0], std[0])
+    assert d(out["reverse_hflip"][0], torch.flip(std[-1], dims=[-1])) < d(out["reverse_hflip"][0], std[-1])
+
+
+def test_dsi_base_clip_with_explicit_transforms_and_provenance_check(tmp_path):
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    _need(REAL_MEDIA_ROOTS[2] / "frames" / DSI_103["std"])
+    tok = _tok()
+    base = _model_input(_dsi_row("std"), tmp_path)
+    std = build_zero_tool_eval_inputs(base, tokenizer=tok, media_root=MEDIA_ROOT_STR, num_views=32, grid_hw=(4, 4), return_meta=True)["rgb_qwen"][0]
+    # Base (non-pre-transformed) media + explicit transforms: exact frames[::-1] and width-axis flip
+    mi = {**base, "eval_transforms": ["reverse", "hflip"], "media": {**base["media"], "pre_transformed": False}}
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=tok, media_root=MEDIA_ROOT_STR, num_views=32, grid_hw=(4, 4), return_meta=True)
+    assert kw["eval_media_meta"]["applied_transforms"] == ["reverse", "hflip"]
+    assert torch.equal(kw["rgb_qwen"][0], torch.flip(std, dims=[0, -1]))
+    # A qid aug that disagrees with the resolved clip's aug fails closed
+    with pytest.raises(ValueError, match="aug"):
+        build_zero_tool_eval_inputs(_model_input(_dsi_row("hflip", scene=DSI_103["std"]), tmp_path), tokenizer=tok,
+                                    media_root=MEDIA_ROOT_STR, num_views=4, grid_hw=(4, 4), return_meta=True)
+
+
+def test_real_dsi_scene_map_covers_staged_dsi_and_resolves_bench_videos(tmp_path):
+    from spatial_v2.stage3_data import _dsi_scene_map, resolve_eval_media
+
+    m = _dsi_scene_map()
+    assert len(m) >= 919 and all(v.split("/", 1)[0] in ("std", "reverse", "hflip", "reverse_hflip") for v in m.values())
+    vids = REAL_MEDIA_ROOTS[3] / "DSI-Bench" / "videos"
+    _need(vids)
+    row = _dsi_row("reverse", scene="cbb290a195c4a748")  # dsi:reverse__row_000490 scene, not in dsi_frames.tar
+    res = resolve_eval_media(_model_input(row, tmp_path), MEDIA_ROOT_STR)
+    assert res["kind"] == "video" and res["dsi_relpath"].startswith("reverse/") and res["pre_transformed"]
+
+
+def test_media_preflight_and_adapter_forward_real_builder(tmp_path):
+    from spatial_v2.stage3_data import EvalMediaNotFound, resolve_eval_media
+
+    frames = tmp_path / "media" / "frames" / "abcdef0123456789"
+    frames.mkdir(parents=True)
+    from PIL import Image
+
+    for i in range(40):
+        Image.fromarray(np.full((16, 20, 3), i * 6, dtype=np.uint8)).save(frames / f"abcdef0123456789_{i:06d}.png")
+    ok = _dsi_row("std", scene="abcdef0123456789")
+    missing = _dsi_row("hflip", scene="ffffffffffffffff")
+    items = E.load_items(write_jsonl(tmp_path / "dsi.jsonl", [ok, missing]))
+    with pytest.raises(FileNotFoundError, match="lack staged media"):
+        E.preflight_media(items, str(tmp_path / "media"))
+    with pytest.raises(EvalMediaNotFound):
+        resolve_eval_media(items[1].model_input, str(tmp_path / "media"))
+    assert E.preflight_media(items[:1], str(tmp_path / "media"))["kinds"] == {"dsi:frames": 1}
+
+    seen: Dict[str, Any] = {}
+
+    class _M:
+        is_mock, training, tiny = True, False, True
+
+        def generate_zero_tool(self, rgb_da3, rgb_qwen, input_ids, attention_mask=None, *, max_new_tokens=32,
+                               temperature=0.0, slot_intervention_mode="none", frame_indices=None, timestamps=None,
+                               view_mask=None, tokenizer=None, eos_token_id=None, pad_token_id=None, slot_shuffle_seed=None):
+            seen.update(n=int(rgb_qwen.shape[1]), fi=frame_indices[0].tolist())
+            return {"texts": ["A"], "prefill_ms": 1.0, "decode_ms": 1.0}
+
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    ad = E.ZeroToolAdapter(_M(), tokenizer=_tok(), input_builder=build_zero_tool_eval_inputs,
+                           media_root=str(tmp_path / "media"), builder_kwargs={"num_views": 8})
+    rows = E.evaluate_items(ad, items[:1])
+    assert seen["n"] == 8 and max(seen["fi"]) <= 31 and rows[0]["score"] == 1.0
+    assert rows[0]["media_kind"] == "frames" and rows[0]["applied_transforms"] == []
+
+
+def test_load_eval_tokenizer_fails_closed(tmp_path):
+    with pytest.raises(E.BundleVerificationError, match="tokenizer"):
+        E.load_eval_tokenizer(tmp_path / "bundle_without_tokenizer")
+
+
+def test_g3_geometry_flags_forwarded_and_lineage(tmp_path):
+    ns = G.build_parser().parse_args(["gate", "--bundle-dir", str(tmp_path), "--r0-dev-jsonl", "a", "--dev-twins-jsonl", "b",
+                                      "--out-dir", str(tmp_path), "--k1-manifest", str(tmp_path), "--hab-npz", str(tmp_path)])
+    assert G.geometry_path_args(ns) == ["--manifest", str(tmp_path), "--habitat-npz", str(tmp_path)]
+    ns2 = G.build_parser().parse_args(["gate", "--bundle-dir", str(tmp_path), "--r0-dev-jsonl", "a", "--dev-twins-jsonl", "b",
+                                       "--out-dir", str(tmp_path)])
+    assert G.gate_geometry(ns2, tmp_path, G.DEFAULT_THRESHOLDS)["verdict"] == "FAIL"  # no silent Trinity defaults
+    (tmp_path / "manifest.json").write_text(json.dumps({"stage": "stage3_qa_sft", "stage3_eval_exclusions": {
+        "exclude_scenes": ["scannetpp/07ff1c45bb"], "dropped_captures": ["scannetpp/07ff1c45bb"], "dropped_qa_rows": 1}}))
+    it = E.load_items(write_jsonl(tmp_path / "tw.jsonl", [REAL_ROWS["dev_twins"]]))
+    lin = G.dev_twins_lineage(ns2, it)
+    assert lin["stage3_excluded_dev_twins_from_qa_and_k1_replay"] is True
+    assert lin["parent_stage2_trained_geometry_on_dev_twins_rooms"] is True and lin["heldout_scope"].startswith("qa_only")
+
+
+def test_orchard_launchers_bash_n_and_audit_defaults():
+    for name in ("orchard_stage3_launch.sh", "orchard_eval_qa_launch.sh"):
+        res = subprocess.run(["bash", "-n", str(SPATIAL_V2_DIR / name)], capture_output=True, text=True)
+        assert res.returncode == 0, (name, res.stderr)
+    s3 = (SPATIAL_V2_DIR / "orchard_stage3_launch.sh").read_text()
+    assert "#SBATCH --mem=512G" in s3 and 'SEQ_LEN="${SEQ_LEN:-192}"' in s3 and 'EXPECT_E05_ROWS="${EXPECT_E05_ROWS:-4641}"' in s3
+    assert "spatial_v2/${RUN_ID}" in s3 and "ALLOW_UNPINNED_PARENT" in s3 and "--exclude-scenes-file" in s3
+    assert "MALLOC_ARENA_MAX" in s3 and "PYTHONUNBUFFERED=1" in s3
+    ev = (SPATIAL_V2_DIR / "orchard_eval_qa_launch.sh").read_text()
+    assert "#SBATCH --mem=512G" in ev and 'MIN_FREE_TMP_GIB="${MIN_FREE_TMP_GIB:-300}"' in ev
+    assert 'BENCHMARKS="${BENCHMARKS:-vsi5130,revsi999,vsti450,dsi}"' in ev and "spatial_v2_code_s3_v11.tar.zst" in ev
+    assert "stage3_eval_v1/manifests" in ev and "stage3_eval_v1/media" in ev and "da3_deps.tar.zst" in ev
+    for t in ("dsi_frames.tar", "revsi_32frame.tar", "sti_bench_videos.tar", "vsibench_videos.tar"):
+        assert t in ev
+    assert "import torch, transformers, addict, depth_anything_3" in ev and "MALLOC_ARENA_MAX" in ev
+    assert (SPATIAL_V2_DIR / "manifests" / "dsi_scene_to_relpath.json").is_file()
+
+
+def test_g3_zero_intervention_report_and_lineage_in_receipt(tmp_path):
+    d = _g3_data(tmp_path / "probe")
+    ans = _answers_for(d["r0_rows"], d["tw_rows"], r0_wrong=0, tw_pairs_wrong=0, ord_wrong=0)
+    ans["zero"] = {q: "9.0" for q in ans["none"]}
+    rc, rec, _, out = _run_g3(tmp_path, ans, dict(ans["none"]), extra=["--report-zero-drop"])
+    z = rec["reports"]["slot_zero_drop"]
+    assert "verdict" not in z and z["n"] == 50 and z["drop_pp"] > 10.0
+    assert (out / "preds_zero.jsonl").is_file() and set(rec["gates"]) == {"r0_dev_delta", "dev_twins", "slot_shuffle_drop", "geometry"}
+    lin = rec["dev_twins_lineage"]
+    assert lin["parent_stage2_trained_geometry_on_dev_twins_rooms"] is True
+    assert lin["stage3_excluded_dev_twins_from_qa_and_k1_replay"] is False  # mock bundle has no Stage-3 manifest

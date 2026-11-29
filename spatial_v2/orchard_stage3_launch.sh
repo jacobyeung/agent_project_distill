@@ -6,7 +6,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=32
-#SBATCH --mem=256G
+#SBATCH --mem=512G
 #SBATCH --time=18:00:00
 #SBATCH --output=/tmp/a15_s3_v11_%j.out
 #SBATCH --error=/tmp/a15_s3_v11_%j.err
@@ -19,18 +19,21 @@
 #   - Frozen base Qwen ViT + merger (bit-identical SHA-256 step 0 -> end); trains
 #     vision tail LoRA, Arm C, QMG, SE(3) + relational slots, AuxSlotReadout,
 #     and the LLM at low LR (2e-6 / 3e-6 / 5e-5, slot_gate x3).
-#   - E05 v2 zero-tool QA (EXPECT_E05_ROWS=5476, zero <tool_obs>) + 25% geometry
-#     replay (K1 + Hab-MultiFOV + Dyn4D + stage1b_mask_targets); WholeVisMask 0.25
-#     train-only.
+#   - E05 v2 zero-tool QA + 25% geometry replay (K1 + Hab-MultiFOV + Dyn4D +
+#     stage1b_mask_targets); WholeVisMask 0.25 train-only; zero <tool_obs>.
+#   - G3 held-out guard: the 30 dev_twins captures (+ same-room siblings) are dropped
+#     from BOTH the QA stream and K1 replay via spatial_v2/manifests/dev_twins_30_scenes.txt
+#     (EXPECT_E05_ROWS=4641 = 5476 - 835). EXCLUDE_DEV_TWINS=0 restores 5476 (not for G3).
+#   - Requires EXPECTED_S2_BUNDLE_SHA256 (64-hex) unless ALLOW_UNPINNED_PARENT=1.
 #   - Code archive: spatial_v2_code_s3_v11.tar.zst (NEVER the Stage-2 v11 archive).
 #   - Isolated offline cold-reload verification (fresh process, GPU 0, FP32,
 #     KV-cache parity + live-state digest) then fail-closed GCS upload to
-#     GCS_OUT_URI (default gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final).
+#     GCS_OUT_URI (default gs://cmu-gpucloud-jjyeung/spatial_v2/${RUN_ID}).
 #
 # Usage:
-#   STEPS=20 RUN_ID=s3_v11_smoke20 GCS_OUT_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_smoke20 \
+#   STEPS=20 RUN_ID=s3_v11_smoke20 EXPECTED_S2_BUNDLE_SHA256=<sha> \
 #     sbatch -J a15_s3_smk20 spatial_v2/orchard_stage3_launch.sh
-#   RUN_ID=s3_v11_final sbatch -J a15_s3_v11 spatial_v2/orchard_stage3_launch.sh
+#   RUN_ID=s3_v11_final EXPECTED_S2_BUNDLE_SHA256=<sha> sbatch -J a15_s3_v11 spatial_v2/orchard_stage3_launch.sh
 # ==============================================================================
 
 set -euo pipefail
@@ -44,7 +47,7 @@ SEED="${SEED:-17}"
 NUM_VIEWS="${NUM_VIEWS:-16}"
 GRID_H="${GRID_H:-20}"
 GRID_W="${GRID_W:-20}"
-SEQ_LEN="${SEQ_LEN:-512}"
+SEQ_LEN="${SEQ_LEN:-192}"
 LM_LR="${LM_LR:-2e-6}"
 FRONTEND_LR="${FRONTEND_LR:-3e-6}"
 HEAD_LR="${HEAD_LR:-5e-5}"
@@ -60,7 +63,14 @@ REPLAY_FRAC="${REPLAY_FRAC:-0.25}"
 USE_GAUGE_TWINS="${USE_GAUGE_TWINS:-0}"
 HAB_MIX_PROB="${HAB_MIX_PROB:-0.20}"
 DYN4D_MIX_PROB="${DYN4D_MIX_PROB:-0.15}"
-EXPECT_E05_ROWS="${EXPECT_E05_ROWS:-5476}"
+EXCLUDE_DEV_TWINS="${EXCLUDE_DEV_TWINS:-1}"
+if [ "${EXCLUDE_DEV_TWINS}" = "1" ]; then
+  EXPECT_E05_ROWS="${EXPECT_E05_ROWS:-4641}"
+else
+  EXPECT_E05_ROWS="${EXPECT_E05_ROWS:-5476}"
+fi
+EXCLUDE_SCENES_FILE="${EXCLUDE_SCENES_FILE:-}"
+EXPECT_EXCLUDED_SCENES="${EXPECT_EXCLUDED_SCENES:-30}"
 NUM_WORKERS="${NUM_WORKERS:-4}"
 
 E_SV="${E_SV:-/project/community/jjyeung/45e92888780e/envs/e_sv}"
@@ -89,7 +99,7 @@ STAGE_ROOT="${WORK_ROOT}/stage"
 DATA_ROOT="${STAGE_ROOT}/data"
 OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
 BUNDLE_DIR="${OUT_DIR}/consolidated_bundle"
-GCS_BUCKET_PREFIX="${GCS_BUCKET_PREFIX:-${GCS_OUT_URI:-gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final}}"
+GCS_BUCKET_PREFIX="${GCS_BUCKET_PREFIX:-${GCS_OUT_URI:-gs://cmu-gpucloud-jjyeung/spatial_v2/${RUN_ID}}}"
 STAGE1B_MASK_DIR="${STAGE1B_MASK_DIR:-}"
 HAB_MULTIFOV_DIR="${HAB_MULTIFOV_DIR:-}"
 DYN4D_DIR="${DYN4D_DIR:-}"
@@ -116,6 +126,9 @@ case "${GCS_BUCKET_PREFIX}" in
   *stage2_data_v1*|*s2_v11_final*)
     echo "FATAL: GCS_BUCKET_PREFIX=${GCS_BUCKET_PREFIX} points at Stage-2 artifacts; refusing." >&2; exit 1 ;;
 esac
+if [ "${ALLOW_UNPINNED_PARENT:-0}" != "1" ] && [[ ! "${EXPECTED_S2_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "FATAL: EXPECTED_S2_BUNDLE_SHA256 must be the 64-hex Stage-2 parent weights SHA-256 (or ALLOW_UNPINNED_PARENT=1)." >&2; exit 1
+fi
 case "${GCS_CODE_TAR}" in
   */spatial_v2_code_v11.tar.zst)
     echo "FATAL: GCS_CODE_TAR is the Stage-2 archive; Stage-3 requires spatial_v2_code_s3_v11.tar.zst" >&2; exit 1 ;;
@@ -131,6 +144,9 @@ export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
 export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/project/community/jjyeung/gcloud}"
 export TOKENIZERS_PARALLELISM=false
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export PYTHONUNBUFFERED=1
+export PYTHONFAULTHANDLER=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export NCCL_DEBUG=WARN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
@@ -176,6 +192,14 @@ else
   fi
 fi
 echo "[$(date -u +%FT%TZ)] CODE_ROOT=${CODE_ROOT}"
+if [ "${EXCLUDE_DEV_TWINS}" = "1" ]; then
+  EXCLUDE_SCENES_FILE="${EXCLUDE_SCENES_FILE:-${CODE_ROOT}/spatial_v2/manifests/dev_twins_30_scenes.txt}"
+  [ -f "${EXCLUDE_SCENES_FILE}" ] || { echo "FATAL: dev_twins exclusion list missing: ${EXCLUDE_SCENES_FILE}" >&2; exit 1; }
+  N_EXCL=$(grep -cv '^[[:space:]]*\(#\|$\)' "${EXCLUDE_SCENES_FILE}" || true)
+  [ "${N_EXCL}" = "${EXPECT_EXCLUDED_SCENES}" ] || {
+    echo "FATAL: ${EXCLUDE_SCENES_FILE} lists ${N_EXCL} scenes != EXPECT_EXCLUDED_SCENES=${EXPECT_EXCLUDED_SCENES}" >&2; exit 1; }
+  echo "[$(date -u +%FT%TZ)] dev_twins exclusion: ${N_EXCL} captures from ${EXCLUDE_SCENES_FILE} (EXPECT_E05_ROWS=${EXPECT_E05_ROWS})"
+fi
 
 DA3_SRC_STAGE="${STAGE_ROOT}/da3_src"
 DA3_DEPS_STAGE="${STAGE_ROOT}/da3_deps"
@@ -217,7 +241,9 @@ for f in model_consolidated.safetensors model_config.json dtype_manifest.json; d
   [ -f "${S2_BUNDLE}/${f}" ] || { echo "FATAL: Stage-2 bundle missing ${f} at ${S2_BUNDLE}" >&2; exit 1; }
 done
 PARENT_SHA=$("${PYTHON_BIN}" -c 'import json,sys; print(json.load(open(sys.argv[1]))["weights_sha256"])' "${S2_BUNDLE}/dtype_manifest.json")
-if [ -n "${EXPECTED_S2_BUNDLE_SHA256}" ] && [ "${PARENT_SHA}" != "${EXPECTED_S2_BUNDLE_SHA256}" ]; then
+if [ -z "${EXPECTED_S2_BUNDLE_SHA256}" ]; then
+  echo "WARNING: ALLOW_UNPINNED_PARENT=1; Stage-2 parent SHA ${PARENT_SHA} is not pinned" >&2
+elif [ "${PARENT_SHA}" != "${EXPECTED_S2_BUNDLE_SHA256}" ]; then
   echo "FATAL: Stage-2 parent SHA ${PARENT_SHA} != EXPECTED_S2_BUNDLE_SHA256 ${EXPECTED_S2_BUNDLE_SHA256}" >&2; exit 1
 fi
 if [ -f "${S2_BUNDLE}/model_consolidated.safetensors.sha256" ]; then
@@ -328,6 +354,12 @@ else
     --expect-e05-rows "${EXPECT_E05_ROWS}"
     --random-subsample
   )
+  if [ -n "${EXCLUDE_SCENES_FILE}" ]; then
+    EXTRA_ARGS+=(--exclude-scenes-file "${EXCLUDE_SCENES_FILE}")
+  fi
+  if [ -n "${EXCLUDE_E05_QIDS_FILE:-}" ]; then
+    EXTRA_ARGS+=(--exclude-e05-qids-file "${EXCLUDE_E05_QIDS_FILE}")
+  fi
   if [ -n "${STAGE1B_MASK_DIR}" ]; then
     [ -f "${STAGE1B_MASK_DIR}/manifest_train.jsonl" ] && [ -d "${STAGE1B_MASK_DIR}/masks" ] || {
       echo "FATAL: Incomplete STAGE1B_MASK_DIR=${STAGE1B_MASK_DIR}" >&2; exit 1;
