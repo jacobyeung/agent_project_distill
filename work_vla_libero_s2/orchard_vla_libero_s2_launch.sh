@@ -200,7 +200,7 @@ if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] || [ -n "${GCS_SEALED_BUNDLE:-}" ]; then
 fi
 export PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}${DA3_SRC_DIR:+:${DA3_SRC_DIR}}${DA3_DEPS_DIR:+:${DA3_DEPS_DIR}}:${PYTHONPATH:-}"
 if [ "${SKIP_IMPORT_PREFLIGHT:-0}" != "1" ]; then
-  PREFLIGHT_MODS="torch, transformers, spatial_v2.stage2_model, work_vla_libero_s2.geo_to_base"
+  PREFLIGHT_MODS="av, torch, transformers, spatial_v2.stage2_model, work_vla_libero_s2.geo_to_base"
   if [ -n "${DA3_SRC_DIR:-}" ]; then PREFLIGHT_MODS="addict, depth_anything_3, ${PREFLIGHT_MODS}"; fi
   "${PYTHON_BIN}" -B -c "
 import importlib
@@ -260,6 +260,20 @@ miss = sorted({int(e) for e in eps} - have)
 assert not miss, f'{len(miss)} subset episodes missing under {root}: {miss[:8]}'
 print(f'[preflight] subset {sj.name}: {len(eps)} episodes present in {root}')
 " "${SUBSET_JSON}" "${LIBERO_DATA_DIR}" || fatal "LIBERO subset preflight failed"
+fi
+# Fast video-decode preflight (AV1 LeRobot videos) on the first subset episode, before any 43 GB pull.
+if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ "${SKIP_IMPORT_PREFLIGHT:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/videos" ]; then
+  "${PYTHON_BIN}" -B -c "
+import json, sys
+from pathlib import Path
+from work_vla_libero_s2.libero_contact_dataset import _read_mp4_frames
+sj, root = Path(sys.argv[1]), Path(sys.argv[2])
+ep = int(json.loads(sj.read_text())['episodes'][0])
+vids = sorted(root.glob(f'videos/chunk-*/observation.images.image/episode_{ep:06d}.mp4'))
+assert vids, f'no video for episode {ep} under {root}/videos'
+fr = _read_mp4_frames(vids[0])
+print(f'[preflight] video decode OK {vids[0].name}: {fr.shape}')
+" "${SUBSET_JSON}" "${LIBERO_DATA_DIR}" || fatal "LIBERO video decode preflight failed"
 fi
 
 # 4b. LIBERO config on node-local /tmp, one per installation (`libero` reads LIBERO_CONFIG_PATH/config.yaml and

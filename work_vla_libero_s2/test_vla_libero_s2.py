@@ -1008,3 +1008,38 @@ def test_verify_fsdp2_fp32_policy_accepts_none_reduce_dtype_rejects_low_precisio
                        (torch.bfloat16, torch.float32), (torch.bfloat16, None)]:
         with pytest.raises(RuntimeError, match="FP32 protection violated"):
             run(p_dt, r_dt)
+
+
+def test_read_mp4_frames_pyav_first_cv2_fallback_and_fail_closed(monkeypatch, tmp_path: Path):
+    vid = tmp_path / "x.mp4"
+    rgb = [np.full((4, 5, 3), i, dtype=np.uint8) for i in range(3)]
+    # PyAV path wins and cv2 is not consulted.
+    monkeypatch.setattr(data_mod, "_read_mp4_frames_pyav", lambda p: list(rgb))
+    monkeypatch.setattr(data_mod, "_read_mp4_frames_cv2", lambda p: pytest.fail("cv2 used"))
+    assert data_mod._read_mp4_frames(vid).shape == (3, 4, 5, 3)
+    # PyAV raises (e.g. av missing) -> OpenCV fallback.
+    def boom(p):
+        raise ImportError("no av")
+    monkeypatch.setattr(data_mod, "_read_mp4_frames_pyav", boom)
+    monkeypatch.setattr(data_mod, "_read_mp4_frames_cv2", lambda p: list(rgb[:2]))
+    assert data_mod._read_mp4_frames(vid).shape[0] == 2
+    # Both yield 0 frames -> fail closed.
+    monkeypatch.setattr(data_mod, "_read_mp4_frames_cv2", lambda p: [])
+    with pytest.raises(RuntimeError, match="Decoded 0 video frames"):
+        data_mod._read_mp4_frames(vid)
+
+
+def test_read_mp4_frames_real_pyav_roundtrip(tmp_path: Path):
+    av = pytest.importorskip("av")
+    vid = tmp_path / "r.mp4"
+    with av.open(str(vid), "w") as c:
+        st = c.add_stream("mpeg4", rate=10)
+        st.width, st.height, st.pix_fmt = 32, 32, "yuv420p"
+        for i in range(5):
+            f = av.VideoFrame.from_ndarray(np.full((32, 32, 3), 40 * i, dtype=np.uint8), format="rgb24")
+            for pk in st.encode(f):
+                c.mux(pk)
+        for pk in st.encode():
+            c.mux(pk)
+    out = data_mod._read_mp4_frames(vid)
+    assert out.shape == (5, 32, 32, 3) and out.dtype == np.uint8

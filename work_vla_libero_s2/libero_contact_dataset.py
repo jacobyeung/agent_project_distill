@@ -734,7 +734,17 @@ def _load_from_libero_hdf5(
     return episodes
 
 
-def _read_mp4_frames(video_path: Path) -> np.ndarray:
+def _read_mp4_frames_pyav(video_path: Path) -> List[np.ndarray]:
+    import av
+
+    frames: List[np.ndarray] = []
+    with av.open(str(video_path)) as container:
+        for frame in container.decode(video=0):
+            frames.append(frame.to_ndarray(format="rgb24"))
+    return frames
+
+
+def _read_mp4_frames_cv2(video_path: Path) -> List[np.ndarray]:
     import cv2
 
     cap = cv2.VideoCapture(str(video_path))
@@ -747,6 +757,18 @@ def _read_mp4_frames(video_path: Path) -> np.ndarray:
             frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     finally:
         cap.release()
+    return frames
+
+
+def _read_mp4_frames(video_path: Path) -> np.ndarray:
+    """Decode with PyAV first (handles AV1 via libdav1d); fall back to OpenCV; fail closed on 0 frames."""
+    frames: List[np.ndarray] = []
+    try:
+        frames = _read_mp4_frames_pyav(video_path)
+    except Exception:  # av missing or decode error -> OpenCV fallback
+        frames = []
+    if not frames:
+        frames = _read_mp4_frames_cv2(video_path)
     if not frames:
         raise RuntimeError(f"Decoded 0 video frames from {video_path}")
     return np.stack(frames, axis=0)
