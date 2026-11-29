@@ -14,14 +14,19 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import faulthandler
+import gc
 import json
 import math
+import multiprocessing
 import os
 import random
+import signal
 import subprocess
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Tuple, TypeVar
 
 import numpy as np
 import torch
@@ -88,6 +93,251 @@ def init_distributed() -> Tuple[bool, int, int, int]:
             torch.cuda.set_device(local_rank)
         return True, rank, world_size, local_rank
     return False, 0, 1, 0
+
+
+_T = TypeVar("_T")
+_GIB = float(1024**3)
+
+
+def _malloc_trim() -> bool:
+    """Return freed glibc heap pages to the OS (`malloc_trim(0)`); never raises."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        return bool(libc.malloc_trim(0))
+    except Exception:
+        return False
+
+
+def _read_vmrss_kib(pid: Optional[int] = None) -> int:
+    """`VmRSS` (kB) of `pid` (default: this process) from `/proc/<pid>/status`; 0 when unreadable."""
+    try:
+        status = Path(f"/proc/{'self' if pid is None else int(pid)}/status").read_text()
+    except Exception:
+        return 0
+    for line in status.splitlines():
+        if line.startswith("VmRSS:"):
+            try:
+                return int(line.split()[1])
+            except Exception:
+                return 0
+    return 0
+
+
+def _descendant_pids(pid: int) -> List[int]:
+    """All descendant PIDs of `pid` (recursive: forkserver DataLoader workers are grandchildren)."""
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return [int(c.pid) for c in psutil.Process(int(pid)).children(recursive=True)]
+    except Exception:
+        pass
+    out: List[int] = []
+    seen = {int(pid)}
+    frontier = [int(pid)]
+    while frontier:
+        cur = frontier.pop()
+        try:
+            tids = [t.name for t in Path(f"/proc/{cur}/task").iterdir()]
+        except Exception:
+            continue
+        for tid in tids:
+            try:
+                kids = Path(f"/proc/{cur}/task/{tid}/children").read_text().split()
+            except Exception:
+                continue
+            for k in kids:
+                try:
+                    kp = int(k)
+                except ValueError:
+                    continue
+                if kp not in seen:
+                    seen.add(kp)
+                    out.append(kp)
+                    frontier.append(kp)
+    return out
+
+
+def read_host_rss_gib() -> float:
+    """This process's resident set size in GiB (`/proc/self/status` VmRSS)."""
+    return float(_read_vmrss_kib()) * 1024.0 / _GIB
+
+
+def read_child_rss_gib() -> float:
+    """Summed VmRSS (GiB) of every descendant process (DataLoader workers, forkserver, resource tracker)."""
+    return float(sum(_read_vmrss_kib(p) for p in _descendant_pids(os.getpid()))) * 1024.0 / _GIB
+
+
+def read_cgroup_mem_gib() -> float:
+    """Memory charged to this process's cgroup in GiB (cgroup v2 `memory.current`, v1 fallback); -1.0 if unreadable."""
+    candidates: List[Path] = []
+    try:
+        for line in Path("/proc/self/cgroup").read_text().splitlines():
+            parts = line.strip().split(":", 2)
+            if len(parts) != 3:
+                continue
+            hid, controllers, cg_path = parts
+            rel = cg_path.lstrip("/")
+            if hid == "0" and controllers == "":
+                candidates.append(Path("/sys/fs/cgroup") / rel / "memory.current")
+            elif "memory" in controllers.split(","):
+                candidates.append(Path("/sys/fs/cgroup/memory") / rel / "memory.usage_in_bytes")
+    except Exception:
+        pass
+    candidates += [Path("/sys/fs/cgroup/memory.current"), Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")]
+    for c in candidates:
+        try:
+            return float(int(c.read_text().strip())) / _GIB
+        except Exception:
+            continue
+    return -1.0
+
+
+def host_mem_stats() -> Dict[str, float]:
+    """Host-RAM snapshot for crash forensics: own RSS, descendant RSS, and cgroup-charged memory (GiB)."""
+    stats = {"host_rss_gib": -1.0, "child_rss_gib": -1.0, "cgroup_mem_gib": -1.0}
+    for key, fn in (
+        ("host_rss_gib", read_host_rss_gib),
+        ("child_rss_gib", read_child_rss_gib),
+        ("cgroup_mem_gib", read_cgroup_mem_gib),
+    ):
+        try:
+            stats[key] = round(float(fn()), 3)
+        except Exception:
+            pass
+    return stats
+
+
+def staggered_rank_build(
+    build_fn: Callable[[], _T],
+    *,
+    is_dist: bool,
+    rank: int,
+    world_size: int,
+    label: str = "build",
+) -> _T:
+    """Run `build_fn` one rank at a time, returning freed host heap to the OS before the next rank starts.
+
+    Every rank calls `dist.barrier()` exactly `world_size` times regardless of its own turn, so the
+    collective sequence stays symmetric. `build_fn` must not issue collectives (FSDP2 `fully_shard`
+    runs after this function returns on all ranks).
+    """
+    result: Optional[_T] = None
+    built = False
+    for r in range(world_size if is_dist else 1):
+        if (not is_dist) or rank == r:
+            result = build_fn()
+            built = True
+            gc.collect()
+            _malloc_trim()
+            print(f"[Stage-2 Host-RAM] rank={rank} {label} loaded {json.dumps(host_mem_stats())}", flush=True)
+        if is_dist:
+            dist.barrier()
+    if not built:
+        raise RuntimeError(f"staggered_rank_build({label!r}): rank {rank} never built its object")
+    return result  # type: ignore[return-value]
+
+
+def _dataloader_mp_context() -> str:
+    """`forkserver` workers fork from a small clean zygote instead of the trainer's multi-GB heap."""
+    methods = multiprocessing.get_all_start_methods()
+    return "forkserver" if "forkserver" in methods else "spawn"
+
+
+def build_stage2_train_loader(
+    train_ds: Any,
+    *,
+    batch_size: int,
+    sampler: Optional[Any],
+    num_workers: int,
+    pin_memory: bool,
+    collate_fn: Callable[..., Any],
+    generator: Optional[torch.Generator],
+) -> DataLoader:
+    """Stage-2 DataLoader; non-persistent `forkserver` workers so `set_epoch()` stream mixes apply each epoch."""
+    mp_kwargs: Dict[str, Any] = {}
+    if int(num_workers) > 0:
+        mp_kwargs = {"multiprocessing_context": _dataloader_mp_context(), "persistent_workers": False}
+    return DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=int(num_workers),
+        pin_memory=pin_memory,
+        drop_last=True,
+        collate_fn=collate_fn,
+        generator=generator,
+        **mp_kwargs,
+    )
+
+
+def _release_loader_iter(it: Optional[Iterator[Any]]) -> None:
+    """Join a DataLoader iterator's worker processes now instead of waiting for garbage collection."""
+    shutdown = getattr(it, "_shutdown_workers", None)
+    if callable(shutdown):
+        try:
+            shutdown()
+        except Exception:
+            pass
+
+
+class EpochRolloverIterator:
+    """Endless batch stream over `loader` that fully retires each epoch's workers before spawning the next.
+
+    At `StopIteration` it joins the old workers, drops the only reference to the old iterator,
+    runs `gc.collect()` + `malloc_trim(0)`, advances dataset/sampler epochs, and only then calls
+    `iter(loader)`, so two epochs' worker sets never coexist.
+    """
+
+    def __init__(self, loader: DataLoader, sampler: Optional[Any] = None) -> None:
+        self.loader = loader
+        self.sampler = sampler
+        self.epoch = 0
+        self.rollovers = 0
+        self._it: Optional[Iterator[Any]] = None
+
+    def start(self) -> None:
+        gc.collect()
+        _malloc_trim()
+        self._it = iter(self.loader)
+
+    def close(self) -> None:
+        old = self._it
+        self._it = None
+        _release_loader_iter(old)
+        del old
+        gc.collect()
+
+    def next(self) -> Any:
+        if self._it is None:
+            self.start()
+        try:
+            return next(self._it)  # type: ignore[arg-type]
+        except StopIteration:
+            pass
+        self.epoch += 1
+        self.rollovers += 1
+        self.close()
+        _malloc_trim()
+        if hasattr(self.loader.dataset, "set_epoch"):
+            self.loader.dataset.set_epoch(self.epoch)  # type: ignore[union-attr]
+        if self.sampler is not None and hasattr(self.sampler, "set_epoch"):
+            self.sampler.set_epoch(self.epoch)
+        self._it = iter(self.loader)
+        return next(self._it)
+
+
+def enable_crash_tracebacks() -> None:
+    """Dump all-thread Python tracebacks on fatal signals, and on demand via `kill -USR1 <pid>`."""
+    try:
+        faulthandler.enable(all_threads=True)
+    except Exception:
+        pass
+    if hasattr(faulthandler, "register") and hasattr(signal, "SIGUSR1"):
+        try:
+            faulthandler.register(signal.SIGUSR1, all_threads=True)
+        except Exception:
+            pass
 
 
 def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_ratio: float = 0.05) -> float:
@@ -936,6 +1186,7 @@ def save_reload_parity_reference(
 
 
 def main() -> None:
+    enable_crash_tracebacks()
     args = apply_stage2_cli_preset(parse_args())
     is_dist, rank, world_size, local_rank = init_distributed()
     is_main = rank == 0
@@ -966,82 +1217,88 @@ def main() -> None:
     use_real_da3 = not args.tiny
     da3_ckpt_resolved: Optional[str] = str(resolve_da3_weights_path(args.da3_ckpt)) if use_real_da3 else None
     eff_qmg_grounder_only = bool(args.freeze_qwen_vision) if args.qmg_grounder_only is None else bool(args.qmg_grounder_only)
-    model = SpatialV2Stage2Model(
-        frontend=args.frontend,
-        init_ckpt=None if use_synth_lm else args.init_ckpt,
-        qwen_visual_ckpt=None if use_synth_lm else args.qwen_visual_ckpt,
-        da3_ckpt=da3_ckpt_resolved,
-        stage1a_ckpt=args.stage1a_ckpt,
-        arm_c_ckpt=args.arm_c_ckpt,
-        teacher_dim=64 if args.tiny else args.teacher_dim,
-        tap_layers=(16, 24),
-        freeze_scale_donor=(not args.no_freeze_scale_donor),
-        freeze_qwen_vision=args.freeze_qwen_vision,
-        lora_rank=args.lora_rank,
-        lora_alpha=args.lora_alpha,
-        unfreeze_last_k=args.unfreeze_last_k,
-        arm_c_trunk_mode=args.arm_c_trunk_mode,
-        rope_max_coord=args.rope_max_coord,
-        use_geo_slots=(not args.no_geo_slots),
-        depth_fov_norm=(not args.no_depth_fov_norm),
-        use_scale_anchor=(not args.no_scale_anchor),
-        use_4d_flow=(not args.no_4d_flow),
-        use_vla_aux=args.use_vla_aux,
-        vla_head_mode=args.vla_head_mode,
-        vla_chunk_size=args.vla_chunk_size,
-        vla_action_dim=args.vla_action_dim,
-        vla_proprio_dim=args.vla_proprio_dim,
-        detach_vla_backbone=args.detach_vla_backbone,
-        allow_compact_fallback=args.allow_compact_fallback,
-        gradient_checkpointing=(not args.no_grad_ckpt),
-        tiny=args.tiny,
-        param_dtype=model_param_dtype,
-        micro_grounder_cfg=MicroGrounderConfig(
-            enabled=bool(args.enable_micro_grounder),
-            d_model=64 if args.tiny else 256,
-            d_fpn=32 if args.tiny else 128,
-            num_heads=4 if args.tiny else 8,
-            num_vl_layers=1 if args.tiny else 2,
-            mid_vision_block=2 if args.tiny else 17,
-        )
-        if args.enable_micro_grounder
-        else None,
-        vision_lora_cfg=VisionLoRAConfig(
-            enabled=bool(args.enable_vision_lora),
-            rank=int(args.vision_lora_rank),
-            alpha=float(args.vision_lora_rank) * 2.0,
-            start_block=2 if args.tiny else 25,
-            end_block=4 if args.tiny else 27,
-        )
-        if args.enable_vision_lora
-        else None,
-        slots_implementation=args.slots_implementation,
-        arm_c_v1_cfg=ArmCV1Config(attention_mode=args.arm_c_attention_mode)
-        if args.arm_c_attention_mode != "legacy"
-        else None,
-        fast_deltanet_cfg=FastDeltaNetConfig(backend=args.fast_deltanet_backend)
-        if args.fast_deltanet_backend != "reference"
-        else None,
-        nav_v1_cfg=NavV1Config(
-            factorized_stop=bool(args.nav_factorized_stop),
-            native_spatial_conditioning=bool(args.nav_spatial_cond),
-        )
-        if (args.nav_factorized_stop or args.nav_spatial_cond)
-        else None,
-        serving_cfg=ServingConfig(action_exit_layer=args.action_exit_layer)
-        if args.action_exit_layer is not None
-        else None,
-        canonical_contact_conditioning=bool(args.canonical_contact),
-        enable_relational_slots=bool(args.enable_se3_relational_slots),
-        relational_topk_slots=int(args.relational_topk_slots),
-        relational_tau_max=float(args.relational_tau_max),
-        slot_gate_init=float(args.slot_gate_init),
-        whole_vis_mask_prob=float(args.whole_vis_mask_prob),
-        qmg_loss_weight=float(args.qmg_loss_weight),
-        zhi_loss_weight=float(args.zhi_loss_weight),
-        qmg_ckpt=args.qmg_ckpt,
-        qmg_grounder_only=eff_qmg_grounder_only,
-    ).to(device=device, dtype=model_param_dtype)
+    # Ranks build + move the FP32 student one at a time (bounds host RAM to one CPU copy), then
+    # gc + malloc_trim(0) return the freed heap before the next rank starts; FSDP2 shards afterwards.
+    def _build_student() -> SpatialV2Stage2Model:
+        seed_everything(args.seed)
+        return SpatialV2Stage2Model(
+            frontend=args.frontend,
+            init_ckpt=None if use_synth_lm else args.init_ckpt,
+            qwen_visual_ckpt=None if use_synth_lm else args.qwen_visual_ckpt,
+            da3_ckpt=da3_ckpt_resolved,
+            stage1a_ckpt=args.stage1a_ckpt,
+            arm_c_ckpt=args.arm_c_ckpt,
+            teacher_dim=64 if args.tiny else args.teacher_dim,
+            tap_layers=(16, 24),
+            freeze_scale_donor=(not args.no_freeze_scale_donor),
+            freeze_qwen_vision=args.freeze_qwen_vision,
+            lora_rank=args.lora_rank,
+            lora_alpha=args.lora_alpha,
+            unfreeze_last_k=args.unfreeze_last_k,
+            arm_c_trunk_mode=args.arm_c_trunk_mode,
+            rope_max_coord=args.rope_max_coord,
+            use_geo_slots=(not args.no_geo_slots),
+            depth_fov_norm=(not args.no_depth_fov_norm),
+            use_scale_anchor=(not args.no_scale_anchor),
+            use_4d_flow=(not args.no_4d_flow),
+            use_vla_aux=args.use_vla_aux,
+            vla_head_mode=args.vla_head_mode,
+            vla_chunk_size=args.vla_chunk_size,
+            vla_action_dim=args.vla_action_dim,
+            vla_proprio_dim=args.vla_proprio_dim,
+            detach_vla_backbone=args.detach_vla_backbone,
+            allow_compact_fallback=args.allow_compact_fallback,
+            gradient_checkpointing=(not args.no_grad_ckpt),
+            tiny=args.tiny,
+            param_dtype=model_param_dtype,
+            micro_grounder_cfg=MicroGrounderConfig(
+                enabled=bool(args.enable_micro_grounder),
+                d_model=64 if args.tiny else 256,
+                d_fpn=32 if args.tiny else 128,
+                num_heads=4 if args.tiny else 8,
+                num_vl_layers=1 if args.tiny else 2,
+                mid_vision_block=2 if args.tiny else 17,
+            )
+            if args.enable_micro_grounder
+            else None,
+            vision_lora_cfg=VisionLoRAConfig(
+                enabled=bool(args.enable_vision_lora),
+                rank=int(args.vision_lora_rank),
+                alpha=float(args.vision_lora_rank) * 2.0,
+                start_block=2 if args.tiny else 25,
+                end_block=4 if args.tiny else 27,
+            )
+            if args.enable_vision_lora
+            else None,
+            slots_implementation=args.slots_implementation,
+            arm_c_v1_cfg=ArmCV1Config(attention_mode=args.arm_c_attention_mode)
+            if args.arm_c_attention_mode != "legacy"
+            else None,
+            fast_deltanet_cfg=FastDeltaNetConfig(backend=args.fast_deltanet_backend)
+            if args.fast_deltanet_backend != "reference"
+            else None,
+            nav_v1_cfg=NavV1Config(
+                factorized_stop=bool(args.nav_factorized_stop),
+                native_spatial_conditioning=bool(args.nav_spatial_cond),
+            )
+            if (args.nav_factorized_stop or args.nav_spatial_cond)
+            else None,
+            serving_cfg=ServingConfig(action_exit_layer=args.action_exit_layer)
+            if args.action_exit_layer is not None
+            else None,
+            canonical_contact_conditioning=bool(args.canonical_contact),
+            enable_relational_slots=bool(args.enable_se3_relational_slots),
+            relational_topk_slots=int(args.relational_topk_slots),
+            relational_tau_max=float(args.relational_tau_max),
+            slot_gate_init=float(args.slot_gate_init),
+            whole_vis_mask_prob=float(args.whole_vis_mask_prob),
+            qmg_loss_weight=float(args.qmg_loss_weight),
+            zhi_loss_weight=float(args.zhi_loss_weight),
+            qmg_ckpt=args.qmg_ckpt,
+            qmg_grounder_only=eff_qmg_grounder_only,
+        ).to(device=device, dtype=model_param_dtype)
+
+    model = staggered_rank_build(_build_student, is_dist=is_dist, rank=rank, world_size=world_size, label="student")
     model.verify_fp32_deltanet(expected_count=72)
 
     # Step-0 vision freeze, vision_lora B=0, and base ViT+merger SHA-256 verification (before FSDP2 sharding!)
@@ -1267,22 +1524,24 @@ def main() -> None:
         )
         # Dedicated seeded DataLoader generator (fixes Codex Stage-1A item #2)
         dl_gen = torch.Generator().manual_seed(args.seed)
-        train_loader = DataLoader(
-            train_ds,  # type: ignore[arg-type]
+        train_loader = build_stage2_train_loader(
+            train_ds,
             batch_size=args.batch_size,
-            shuffle=(train_sampler is None),
             sampler=train_sampler,
             num_workers=args.num_workers,
             pin_memory=(device.type == "cuda"),
-            drop_last=True,
             collate_fn=collate_stage2_batch,
             generator=dl_gen,
         )
-        teacher = DA3GiantTeacher(
-            ckpt_path=None if args.tiny else da3_ckpt_resolved,
-            tiny=args.tiny,
-            tiny_dim=64 if args.tiny else args.teacher_dim,
-        ).to(device=device, dtype=amp_dtype).eval()
+
+        def _build_teacher() -> DA3GiantTeacher:
+            return DA3GiantTeacher(
+                ckpt_path=None if args.tiny else da3_ckpt_resolved,
+                tiny=args.tiny,
+                tiny_dim=64 if args.tiny else args.teacher_dim,
+            ).to(device=device, dtype=amp_dtype).eval()
+
+        teacher = staggered_rank_build(_build_teacher, is_dist=is_dist, rank=rank, world_size=world_size, label="da3_teacher")
 
     hm, wm = args.grid_h // 2, args.grid_w // 2
     tokens_per_sample = args.num_views * hm * wm + args.seq_len
@@ -1334,8 +1593,13 @@ def main() -> None:
         (out_dir / "config_summary.json").write_text(json.dumps(header, indent=2) + "\n")
 
     log_f = (out_dir / "train_log.jsonl").open("a") if is_main else None
-    data_iter = iter(train_loader) if train_loader is not None else None
-    epoch = 0
+    # gc + malloc_trim(0) right before the first workers start, so they never see a bloated parent heap.
+    batch_stream: Optional[EpochRolloverIterator] = None
+    if train_loader is not None:
+        batch_stream = EpochRolloverIterator(train_loader, sampler=train_sampler)
+        batch_stream.start()
+    if is_main:
+        print(f"[Stage-2 Host-RAM] rank={rank} pre_train {json.dumps(host_mem_stats())}", flush=True)
     step_times: List[float] = []
     loss_curve: List[Dict[str, object]] = []
     max_activation_vram_gib = 0.0
@@ -1373,17 +1637,9 @@ def main() -> None:
                     seed=args.seed + step * 100 + micro + rank * 10000,
                 )
             else:
-                assert data_iter is not None and train_loader is not None and teacher is not None
-                try:
-                    raw_batch = next(data_iter)
-                except StopIteration:
-                    epoch += 1
-                    if hasattr(train_loader.dataset, "set_epoch"):
-                        train_loader.dataset.set_epoch(epoch)  # type: ignore[union-attr]
-                    if train_sampler is not None:
-                        train_sampler.set_epoch(epoch)
-                    data_iter = iter(train_loader)
-                    raw_batch = next(data_iter)
+                assert batch_stream is not None and teacher is not None
+                # Epoch rollover joins the old workers + gc + malloc_trim BEFORE iter(train_loader).
+                raw_batch = batch_stream.next()
                 gpu_batch = {
                     k: v.to(device, non_blocking=True) for k, v in raw_batch.items() if torch.is_tensor(v)
                 }
@@ -1488,16 +1744,26 @@ def main() -> None:
             "peak_vram_gib": round(peak_vram_gib, 3),
             "peak_reserved_gib": round(peak_reserved_gib, 3),
         }
+        mem_sampled = step == 1 or step % 10 == 0
+        if mem_sampled:
+            rec.update(host_mem_stats())
+            rec["data_epoch"] = int(batch_stream.epoch) if batch_stream is not None else 0
         loss_curve.append(rec)
 
-        if is_main and (step % args.log_every == 0 or step == 1 or step == args.steps):
+        if is_main and (step % args.log_every == 0 or step == 1 or step == args.steps or mem_sampled):
+            mem_str = (
+                f" host_rss={rec['host_rss_gib']:.2f} child_rss={rec['child_rss_gib']:.2f} "
+                f"cgroup={rec['cgroup_mem_gib']:.2f} GiB epoch={rec['data_epoch']}"
+                if mem_sampled
+                else ""
+            )
             print(
                 f"[step {step:04d}/{args.steps}] front={args.frontend} "
                 f"loss={rec['loss']:.4f} (lm={rec['l_lm']:.3f} geo={rec['l_geo']:.3f} sf2={rec['l_sf2']:.3f} "
                 f"qmg={rec['l_qmg']:.3f} zhi={rec['l_zhi']:.3f}) "
                 f"gate={rec['fusion_gate']:+.5f} gnorm={rec['grad_norm']:.2f} "
                 f"{rec['steps_per_sec']:.3f} step/s ({rec['tokens_per_sec']:.1f} tok/s) "
-                f"act={rec['activation_vram_gib']:.2f} GiB peak={rec['peak_vram_gib']:.2f} GiB",
+                f"act={rec['activation_vram_gib']:.2f} GiB peak={rec['peak_vram_gib']:.2f} GiB" + mem_str,
                 flush=True,
             )
             assert log_f is not None
@@ -1532,6 +1798,11 @@ def main() -> None:
             sharding=args.sharding,
             rank=rank,
         )
+
+    # Retire DataLoader workers and return their heap before the consolidated export gathers weights.
+    if batch_stream is not None:
+        batch_stream.close()
+        _malloc_trim()
 
     # End-of-training frozen base Qwen ViT+merger SHA-256 bit-identical re-verification (all ranks synchronized)
     vision_end_check = inspect_base_vision_state(model, is_dist=is_dist, sharding=args.sharding)

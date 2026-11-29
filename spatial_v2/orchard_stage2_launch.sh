@@ -6,7 +6,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --gpus-per-node=4
 #SBATCH --cpus-per-task=32
-#SBATCH --mem=256G
+#SBATCH --mem=512G
 #SBATCH --time=18:00:00
 #SBATCH --output=/tmp/a15_cot_aps2v2_%j.out
 #SBATCH --error=/tmp/a15_cot_aps2v2_%j.err
@@ -125,14 +125,14 @@ HAB_MULTIFOV_DIR="${HAB_MULTIFOV_DIR:-}"
 DYN4D_DIR="${DYN4D_DIR:-}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-RUN_ID="${RUN_ID:-s2_${FRONTEND}_${JOB_TAG}}"
+RUN_ID="${RUN_ID:-${RUN_TAG:-s2_${FRONTEND}_${JOB_TAG}}}"
 WORK_ROOT="${WORK_ROOT:-/tmp/a15_s2_${JOB_TAG}}"
 CACHE_ROOT="${WORK_ROOT}/cache"
 STAGE_ROOT="${WORK_ROOT}/stage"
 DATA_ROOT="${STAGE_ROOT}/data"
 OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
 BUNDLE_DIR="${OUT_DIR}/consolidated_bundle"
-GCS_BUCKET_PREFIX="${GCS_BUCKET_PREFIX:-gs://cmu-gpucloud-jjyeung/spatial_v2/${RUN_ID}}"
+GCS_BUCKET_PREFIX="${GCS_BUCKET_PREFIX:-${GCS_OUT_URI:-gs://cmu-gpucloud-jjyeung/spatial_v2/${RUN_ID}}}"
 
 mkdir -p "${CACHE_ROOT}" "${STAGE_ROOT}" "${DATA_ROOT}" "${OUT_DIR}"
 
@@ -184,6 +184,9 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 export NCCL_DEBUG=WARN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export PYTHONDONTWRITEBYTECODE=1
+# Cap glibc arenas (bounds per-thread retained heap) and flush stdout per line for crash forensics.
+export MALLOC_ARENA_MAX=2
+export PYTHONUNBUFFERED=1
 mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
 
 echo "[$(date -u +%FT%TZ)] Starting Spatial-V2 Stage-2 on $(hostname -s) (Job=${JOB_TAG}, Run=${RUN_ID}, Frontend=${FRONTEND}, Sharding=${SHARDING}, Steps=${STEPS})"
@@ -273,7 +276,9 @@ export PYTHONPATH="${CODE_ROOT}:${DA3_SRC_DIR}:${DA3_DEPS_DIR}:${PYTHONPATH:-}"
 echo "[$(date -u +%FT%TZ)] Running upfront Python import preflight in ${PYTHON_BIN}..."
 "${PYTHON_BIN}" -c '
 import torch, transformers, addict, depth_anything_3, spatial_v2.train_stage2
-from torch.distributed._composable.fsdp import fully_shard
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from spatial_v2.stage2_model import _register_fsdp2_pytree_dataclasses
+_register_fsdp2_pytree_dataclasses()
 print(
     f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} "
     f"addict={addict.__file__} da3={depth_anything_3.__file__} s2={spatial_v2.train_stage2.__file__}"
@@ -686,7 +691,7 @@ if ref_path.is_file():
 receipt = {
     "status": "PASS",
     "bundle_dir": str(bundle_dir),
-    "weights_sha256": manifest.get("weights_sha256"),
+    "weights_sha256": manifest.get("dtype_manifest", {}).get("weights_sha256") or manifest.get("weights_sha256"),
     "gated_deltanet_fp32_count": fp32_count,
     "tokenizer_loaded_offline": tok_loaded,
     "frozen_base_vision_sha256": vis_reload_sha,
@@ -700,7 +705,13 @@ PYEOF
 if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
   command -v gcloud >/dev/null 2>&1 || { echo "FATAL: gcloud CLI not found for mandatory GCS upload!" >&2; exit 1; }
   echo "[$(date -u +%FT%TZ)] Uploading run receipts & consolidated bundle to ${GCS_BUCKET_PREFIX}/..."
-  sha256sum "${BUNDLE_DIR}/model.safetensors" > "${BUNDLE_DIR}/model.safetensors.sha256"
+  BUNDLE_WEIGHTS_FILE="${BUNDLE_DIR}/model_consolidated.safetensors"
+  if [ ! -f "${BUNDLE_WEIGHTS_FILE}" ] && [ -f "${BUNDLE_DIR}/model.safetensors" ]; then
+    BUNDLE_WEIGHTS_FILE="${BUNDLE_DIR}/model.safetensors"
+  fi
+  [ -f "${BUNDLE_WEIGHTS_FILE}" ] || { echo "FATAL: Missing consolidated weights file in ${BUNDLE_DIR}" >&2; exit 1; }
+  BUNDLE_WEIGHTS_BASENAME="$(basename "${BUNDLE_WEIGHTS_FILE}")"
+  sha256sum "${BUNDLE_WEIGHTS_FILE}" > "${BUNDLE_WEIGHTS_FILE}.sha256"
   gcloud storage cp \
     "${OUT_DIR}/run_summary.json" \
     "${OUT_DIR}/train_log.jsonl" \
@@ -712,15 +723,15 @@ if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
   # Verify remote artifacts exist and consolidated bundle weight sizes match
   gcloud storage ls "${GCS_BUCKET_PREFIX}/run_summary.json" >/dev/null
   gcloud storage ls "${GCS_BUCKET_PREFIX}/cold_reload_receipt.json" >/dev/null
-  gcloud storage ls "${GCS_BUCKET_PREFIX}/consolidated_bundle/model.safetensors" >/dev/null
-  gcloud storage ls "${GCS_BUCKET_PREFIX}/consolidated_bundle/model.safetensors.sha256" >/dev/null
-  LOCAL_BYTES=$(stat -c%s "${BUNDLE_DIR}/model.safetensors")
-  REMOTE_BYTES=$(gcloud storage du "${GCS_BUCKET_PREFIX}/consolidated_bundle/model.safetensors" | awk '{print $1}')
+  gcloud storage ls "${GCS_BUCKET_PREFIX}/consolidated_bundle/${BUNDLE_WEIGHTS_BASENAME}" >/dev/null
+  gcloud storage ls "${GCS_BUCKET_PREFIX}/consolidated_bundle/${BUNDLE_WEIGHTS_BASENAME}.sha256" >/dev/null
+  LOCAL_BYTES=$(stat -c%s "${BUNDLE_WEIGHTS_FILE}")
+  REMOTE_BYTES=$(gcloud storage du "${GCS_BUCKET_PREFIX}/consolidated_bundle/${BUNDLE_WEIGHTS_BASENAME}" | awk '{print $1}')
   if [ "${LOCAL_BYTES}" != "${REMOTE_BYTES}" ]; then
-    echo "FATAL: Remote model.safetensors size mismatch: local=${LOCAL_BYTES} != remote=${REMOTE_BYTES}" >&2
+    echo "FATAL: Remote ${BUNDLE_WEIGHTS_BASENAME} size mismatch: local=${LOCAL_BYTES} != remote=${REMOTE_BYTES}" >&2
     exit 1
   fi
-  echo "[$(date -u +%FT%TZ)] Verified GCS upload (${REMOTE_BYTES} bytes) at ${GCS_BUCKET_PREFIX}/consolidated_bundle/model.safetensors"
+  echo "[$(date -u +%FT%TZ)] Verified GCS upload (${REMOTE_BYTES} bytes) at ${GCS_BUCKET_PREFIX}/consolidated_bundle/${BUNDLE_WEIGHTS_BASENAME}"
 fi
 
 echo "[$(date -u +%FT%TZ)] Spatial-V2 Stage-2 complete. Verified bundle & receipts synced to ${GCS_BUCKET_PREFIX}"

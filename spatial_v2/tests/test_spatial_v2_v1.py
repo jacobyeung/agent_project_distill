@@ -2209,3 +2209,354 @@ def test_transformers_53_and_512_mask_compat() -> None:
 
 
 
+
+
+# ---------------------------------------------------------------------------------------------
+# Stage-2 host-RAM fix: staggered rank loading, malloc_trim, forkserver workers, epoch rollover,
+# host/child/cgroup RSS observability, and the Orchard launcher memory settings.
+# ---------------------------------------------------------------------------------------------
+
+
+class _EpochTaggedDataset(torch.utils.data.Dataset):
+    """Picklable dataset that reports its epoch and the worker's pid/ppid for every sample."""
+
+    def __init__(self, n: int) -> None:
+        self.n = int(n)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, i: int) -> Dict[str, torch.Tensor]:
+        return {
+            "idx": torch.tensor(int(i)),
+            "epoch": torch.tensor(self.epoch),
+            "pid": torch.tensor(os.getpid()),
+            "ppid": torch.tensor(os.getppid()),
+        }
+
+
+def _collate_epoch_tagged(items):  # module-level so forkserver workers can unpickle it
+    return {k: torch.stack([it[k] for it in items]) for k in items[0]}
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{int(pid)}/status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    for line in status.splitlines():
+        if line.startswith("State:"):
+            return "Z" not in line.split()[1]
+    return True
+
+
+def _wait_all_dead(pids, timeout_s: float = 10.0) -> bool:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout_s
+    while _time.monotonic() < deadline:
+        if not any(_pid_alive(p) for p in pids):
+            return True
+        _time.sleep(0.05)
+    return not any(_pid_alive(p) for p in pids)
+
+
+def test_s2_hostram_malloc_trim_and_rss_readers() -> None:
+    """`_malloc_trim`, VmRSS, descendant-RSS, and cgroup readers run cleanly and return sane values."""
+    import faulthandler
+    import subprocess
+    import sys
+    import time
+
+    from spatial_v2.train_stage2 import (
+        _descendant_pids,
+        _malloc_trim,
+        enable_crash_tracebacks,
+        host_mem_stats,
+        read_cgroup_mem_gib,
+        read_child_rss_gib,
+        read_host_rss_gib,
+    )
+
+    assert isinstance(_malloc_trim(), bool)
+    blob = b"x" * (64 << 20)
+    del blob
+    assert isinstance(_malloc_trim(), bool)
+
+    rss = read_host_rss_gib()
+    assert 0.0 < rss < 4096.0
+
+    child = subprocess.Popen([sys.executable, "-c", "import time; b = b'x' * (48 << 20); time.sleep(60)"])
+    try:
+        deadline = time.monotonic() + 20.0
+        child_rss = 0.0
+        while time.monotonic() < deadline:
+            child_rss = read_child_rss_gib()
+            if child.pid in _descendant_pids(os.getpid()) and child_rss >= 0.04:
+                break
+            time.sleep(0.1)
+        assert child.pid in _descendant_pids(os.getpid())
+        assert child_rss >= 0.04, f"child RSS {child_rss:.3f} GiB never reached the 48 MiB blob"
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+    cg = read_cgroup_mem_gib()
+    assert cg == -1.0 or cg > 0.0
+
+    stats = host_mem_stats()
+    assert set(stats) == {"host_rss_gib", "child_rss_gib", "cgroup_mem_gib"}
+    assert all(isinstance(v, float) for v in stats.values())
+    assert stats["host_rss_gib"] > 0.0 and stats["child_rss_gib"] >= 0.0
+
+    enable_crash_tracebacks()
+    assert faulthandler.is_enabled()
+
+
+def _s2_hostram_staggered_worker(rank: int, world_size: int, port: int, log_dir: str, out_file: str) -> None:
+    import multiprocessing as pymp
+    import time
+
+    from torch.utils.data.distributed import DistributedSampler
+
+    from spatial_v2.stage1a_model import DA3GiantTeacher
+    from spatial_v2.train_stage2 import (
+        EpochRolloverIterator,
+        apply_fsdp2_sharding,
+        build_stage2_train_loader,
+        host_mem_stats,
+        staggered_rank_build,
+    )
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        logp = Path(log_dir)
+
+        # 1. Staggered student build: one rank at a time, identical init on every rank.
+        def _build_student() -> SpatialV2Stage2Model:
+            t0 = time.time()
+            m = _make_v1_tiny_model(seed=4242, gradient_checkpointing=True)
+            time.sleep(0.5)
+            (logp / f"student_r{rank}.txt").write_text(f"{t0} {time.time()}\n")
+            return m
+
+        model = staggered_rank_build(_build_student, is_dist=True, rank=rank, world_size=world_size, label="student")
+        checksum = torch.tensor(
+            [float(sum(p.detach().double().sum() for p in model.parameters()))], dtype=torch.float64
+        )
+        gathered = [torch.zeros_like(checksum) for _ in range(world_size)]
+        dist.all_gather(gathered, checksum)
+        assert all(torch.equal(g, gathered[0]) for g in gathered), f"non-identical init: {gathered}"
+
+        # 2. FSDP2 sharding after the stagger loop, then a real forward/backward/step.
+        _open_v1_gates(model, slot_gate=0.3, fusion_gate=0.15)
+        model.train()
+        counts = apply_fsdp2_sharding(model)
+        assert counts["bf16_groups"] > 0 and counts["fp32_groups"] > 0
+        opt = torch.optim.AdamW(model.build_param_groups(lm_lr=1e-5, frontend_lr=5e-5, head_lr=2e-4))
+        batch, _ = build_synthetic_stage2_batch(
+            batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=40 + rank
+        )
+        batch["proprio"] = torch.randn(1, 8)
+        batch["actions_gt"] = torch.randn(1, 8, 7)
+        _, loss, _ = model(
+            batch["rgb_qwen"],
+            batch["rgb_da3"],
+            batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            view_mask=batch["view_mask"],
+            batch=batch,
+            return_logits=False,
+        )
+        assert torch.isfinite(loss)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        assert torch.isfinite(torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0))
+        opt.step()
+
+        # 3. Staggered tiny DA3 teacher build.
+        def _build_teacher() -> DA3GiantTeacher:
+            t0 = time.time()
+            t = DA3GiantTeacher(ckpt_path=None, tiny=True, tiny_dim=64).eval()
+            time.sleep(0.3)
+            (logp / f"teacher_r{rank}.txt").write_text(f"{t0} {time.time()}\n")
+            return t
+
+        teacher = staggered_rank_build(_build_teacher, is_dist=True, rank=rank, world_size=world_size, label="teacher")
+        assert not teacher.training
+
+        # 4. forkserver DataLoader + epoch rollover that retires old workers before spawning new ones.
+        ds = _EpochTaggedDataset(8)
+        sampler = DistributedSampler(ds, num_replicas=world_size, rank=rank, shuffle=True, seed=0)
+        loader = build_stage2_train_loader(
+            ds,
+            batch_size=2,
+            sampler=sampler,
+            num_workers=2,
+            pin_memory=False,
+            collate_fn=_collate_epoch_tagged,
+            generator=torch.Generator().manual_seed(0),
+        )
+        ctx = loader.multiprocessing_context
+        assert ctx is not None and (ctx.get_start_method() == ("forkserver" if "forkserver" in pymp.get_all_start_methods() else "spawn"))
+        assert loader.persistent_workers is False
+
+        stream = EpochRolloverIterator(loader, sampler=sampler)
+        stream.start()
+        pids_by_epoch: Dict[int, set] = {}
+        my_pid = os.getpid()
+        for _ in range(7):  # 2 batches/epoch/rank -> epochs 0,0,1,1,2,2,3 -> 3 rollovers
+            b = stream.next()
+            assert bool((b["epoch"] == stream.epoch).all()), f"stale epoch {b['epoch'].tolist()} vs {stream.epoch}"
+            assert bool((b["ppid"] != my_pid).all()), "DataLoader workers were forked from the trainer process"
+            pids = {int(p) for p in b["pid"].tolist()}
+            assert my_pid not in pids
+            pids_by_epoch.setdefault(stream.epoch, set()).update(pids)
+            for old_epoch, old_pids in pids_by_epoch.items():
+                if old_epoch < stream.epoch:
+                    assert _wait_all_dead(old_pids), f"epoch-{old_epoch} workers {old_pids} outlived rollover"
+        assert stream.epoch == 3 and stream.rollovers == 3
+        epochs = sorted(pids_by_epoch)
+        for e0, e1 in zip(epochs, epochs[1:]):
+            assert pids_by_epoch[e0].isdisjoint(pids_by_epoch[e1])
+        stream.close()
+        assert _wait_all_dead(set().union(*pids_by_epoch.values()))
+
+        mem = host_mem_stats()
+        assert mem["host_rss_gib"] > 0.0
+
+        # 5. Collectives still line up after the stagger loops and loader churn (no deadlock).
+        tok = torch.tensor([float(rank + 1)])
+        dist.all_reduce(tok)
+        assert float(tok.item()) == float(sum(range(1, world_size + 1)))
+        dist.barrier()
+
+        if rank == 0:
+            for kind in ("student", "teacher"):
+                spans = [tuple(map(float, (logp / f"{kind}_r{r}.txt").read_text().split())) for r in range(world_size)]
+                for r in range(world_size - 1):
+                    assert spans[r][1] <= spans[r + 1][0], f"{kind} loads overlapped: {spans}"
+            Path(out_file).write_text(f"OK epochs={epochs} mem={mem}\n")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_s2_hostram_2rank_fsdp2_staggered_load_forkserver_and_rollover() -> None:
+    """2-rank gloo: staggered student/teacher load, FSDP2 step, forkserver workers retired at each rollover."""
+    port = _find_free_port()
+    with tempfile.TemporaryDirectory() as td:
+        out_f = str(Path(td) / "status.txt")
+        mp.spawn(_s2_hostram_staggered_worker, args=(2, port, td, out_f), nprocs=2, join=True)
+        txt = Path(out_f).read_text().strip()
+        assert txt.startswith("OK "), f"Unexpected worker output: {txt}"
+
+
+def test_s2_hostram_train_main_wiring() -> None:
+    """main() staggers student+teacher before FSDP2, uses the forkserver loader, and the rollover iterator."""
+    import inspect
+
+    from spatial_v2 import train_stage2 as ts2
+
+    src = inspect.getsource(ts2.main)
+    assert "enable_crash_tracebacks()" in src.split("args = ", 1)[0]
+    i_student = src.index("staggered_rank_build(_build_student")
+    i_fsdp = src.index("apply_fsdp2_sharding(model)")
+    assert i_student < i_fsdp
+    assert "staggered_rank_build(_build_teacher" in src
+    assert "build_stage2_train_loader(" in src and "DataLoader(" not in src
+    assert "= iter(train_loader)" not in src and "next(data_iter)" not in src
+    assert "EpochRolloverIterator(train_loader" in src
+    assert "host_mem_stats()" in src and "step % 10 == 0" in src
+    loader_src = inspect.getsource(ts2.build_stage2_train_loader)
+    assert '"persistent_workers": False' in loader_src and "multiprocessing_context" in loader_src
+
+
+def test_s2_hostram_orchard_launcher_mem_and_malloc_env() -> None:
+    """Orchard Stage-2 launcher requests 512G and exports MALLOC_ARENA_MAX=2 + PYTHONUNBUFFERED=1 before launch."""
+    import re
+    import subprocess
+
+    launcher = Path(__file__).resolve().parents[1] / "orchard_stage2_launch.sh"
+    txt = launcher.read_text(encoding="utf-8")
+    assert re.search(r"^#SBATCH --mem=512G$", txt, re.M)
+    assert "#SBATCH --mem=256G" not in txt
+    launch_at = txt.index("-m torch.distributed.run")
+    for line in ("export MALLOC_ARENA_MAX=2", "export PYTHONUNBUFFERED=1"):
+        m = re.search(rf"^{re.escape(line)}$", txt, re.M)
+        assert m is not None and m.start() < launch_at, f"{line!r} missing or after the torchrun launch"
+    chk = subprocess.run(["bash", "-n", str(launcher)], capture_output=True, text=True, check=False)
+    assert chk.returncode == 0, f"orchard_stage2_launch.sh syntax error: {chk.stderr}"
+
+
+def test_s2_hostram_real_multistream_dataset_survives_forkserver_pickling() -> None:
+    """forkserver pickles the dataset per epoch: real K1 + Habitat multi-stream datasets must round-trip and load."""
+    import pickle
+
+    from spatial_v2.stage2_data import (
+        DEFAULT_HAB_MULTIFOV_DIR,
+        HabMultiFovStage2Dataset,
+        MultiStreamStage2Dataset,
+        Stage2SpatialDataset,
+        collate_stage2_batch,
+    )
+    from spatial_v2.train_stage2 import EpochRolloverIterator, build_stage2_train_loader
+
+    hab_dir = Path(DEFAULT_HAB_MULTIFOV_DIR)
+    if not hab_dir.is_dir():
+        pytest.skip(f"Habitat multi-FOV dir {hab_dir} not present on this node")
+    try:
+        k1_ds = Stage2SpatialDataset(
+            split="train",
+            num_views=4,
+            grid_h=8,
+            grid_w=8,
+            max_seq_len=32,
+            vocab_size=1024,
+            e05_jsonl=None,
+            max_captures=4,
+            allow_surrogate_tokenizer=True,
+        )
+    except FileNotFoundError as exc:
+        pytest.skip(f"K1 data not present on this node: {exc}")
+    hab_ds = HabMultiFovStage2Dataset(
+        root_dir=hab_dir,
+        num_views=4,
+        grid_h=8,
+        grid_w=8,
+        max_seq_len=32,
+        vocab_size=1024,
+        tokenizer=k1_ds.tokenizer,
+        max_clips=4,
+    )
+    mix_ds = MultiStreamStage2Dataset(k1_ds=k1_ds, hab_ds=hab_ds, dyn4d_ds=None, hab_mix_prob=0.5, dyn4d_mix_prob=0.0, seed=7)
+    clone = pickle.loads(pickle.dumps(mix_ds))
+    assert len(clone) == len(mix_ds)
+
+    loader = build_stage2_train_loader(
+        mix_ds,
+        batch_size=2,
+        sampler=None,
+        num_workers=2,
+        pin_memory=False,
+        collate_fn=collate_stage2_batch,
+        generator=torch.Generator().manual_seed(0),
+    )
+    stream = EpochRolloverIterator(loader)
+    stream.start()
+    try:
+        n_per_epoch = len(mix_ds) // 2
+        for _ in range(n_per_epoch + 1):  # crosses one rollover
+            b = stream.next()
+            assert tuple(b["rgb_qwen"].shape[:2]) == (2, 4)
+        assert stream.rollovers == 1
+    finally:
+        stream.close()
