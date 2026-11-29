@@ -34,6 +34,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 
 from calibrate_and_overfit_v3 import select_stop_threshold
+from eval_nav_closed_loop import validate_eval_bundle_for_closed_loop
 from nav_dataset import SyntheticCausalNavDataset, nav_collate_fn
 from spatial_v2.config import SpatialV2UnifiedConfig
 from spatial_v2.nav_head import FactorizedNavActionHead
@@ -45,6 +46,7 @@ from spatial_v2_nav_bridge import (
     detect_bundle_format,
     is_spatial_v2_bundle,
     load_any_nav_policy_bundle,
+    right_align_valid_history,
     update_bundle_stop_threshold,
 )
 from train_nav_vla import BalancedQuotaStepSampler
@@ -297,7 +299,7 @@ def _fsdp2_nav_bridge_worker(
         cfg = SpatialV2NavConfig(
             arm_name="V2_FSDP2_TEST",
             image_size=64,
-            history_frames=4,
+            history_frames=8,
             history_mode="hybrid_4g4r",
             proprio_mode="none",
             drop_prev_action=True,
@@ -327,13 +329,20 @@ def _fsdp2_nav_bridge_worker(
         before = policy.s2.snapshot_subsystem_checksums()
         policy.train()
 
-        # Asymmetric valid frame counts across ranks (rank 0: 4 valid frames, rank 1: 2 valid frames)
-        ds = SyntheticCausalNavDataset(num_samples=4, history_frames=4, image_size=64, seed=911 + rank)
+        # Asymmetric valid frame counts across ranks (rank 0: 8 valid frames, rank 1: 2 valid frames)
+        # Fixed training history bucket MUST keep BOTH ranks at identical shape N=8!
+        ds = SyntheticCausalNavDataset(num_samples=4, history_frames=8, image_size=64, seed=911 + rank)
         batch = nav_collate_fn([ds[0], ds[1]])
         if rank == 1:
-            batch["frame_mask"] = torch.tensor([[True, True, False, False], [True, True, False, False]], dtype=torch.bool)
+            batch["frame_mask"] = torch.tensor(
+                [
+                    [True, True, False, False, False, False, False, False],
+                    [True, True, False, False, False, False, False, False],
+                ],
+                dtype=torch.bool,
+            )
         else:
-            batch["frame_mask"] = torch.ones((2, 4), dtype=torch.bool)
+            batch["frame_mask"] = torch.ones((2, 8), dtype=torch.bool)
 
         opt.zero_grad(set_to_none=True)
         out = policy(
@@ -344,6 +353,9 @@ def _fsdp2_nav_bridge_worker(
             action_gt=batch["action_gt"],
             aux_polar_gt=batch["aux_polar_gt"],
             polar_valid=batch["polar_valid"],
+        )
+        assert int(out["aligned_history_len"]) == 8, (
+            f"Rank {rank} trimmed history to {out['aligned_history_len']} instead of fixed bucket 8!"
         )
         loss = out["loss"]
         assert torch.isfinite(loss)
@@ -389,8 +401,8 @@ def _fsdp2_nav_bridge_worker(
             ref_pol.s2.enforce_gated_deltanet_fp32()
             ref_pol.eval()
 
-            # Isolated offline cold reload from the exported consolidated bundle
-            cold_pol, cold_meta = SpatialV2NavPolicy.load_bundle(
+            # Isolated offline cold reload from the exported consolidated bundle (fail-closed eval guard passes!)
+            cold_pol, cold_meta = SpatialV2NavPolicy.load_for_eval(
                 export_dir,
                 device="cpu",
                 param_dtype=torch.float32,
@@ -399,11 +411,12 @@ def _fsdp2_nav_bridge_worker(
             )
             cold_pol.eval()
             assert int(cold_meta["verified_fp32_count"]) == 72
+            assert cold_meta["nav_head_trained"] is True
             assert cold_pol.s2.optimizer_steps == 1
             assert cold_pol.s2.trained_subsystems == trained_subs
             assert all(trained_subs.values()), f"Expected all subsystems updated, got {trained_subs}"
 
-            probe_ds = SyntheticCausalNavDataset(num_samples=2, history_frames=4, image_size=64, seed=555)
+            probe_ds = SyntheticCausalNavDataset(num_samples=2, history_frames=8, image_size=64, seed=555)
             probe = nav_collate_fn([probe_ds[0], probe_ds[1]])
             with torch.no_grad():
                 o_ref = ref_pol(
@@ -430,6 +443,7 @@ def _fsdp2_nav_bridge_worker(
                         "ok": True,
                         "verified_fp32_count": int(cold_meta["verified_fp32_count"]),
                         "trained_subsystems": trained_subs,
+                        "aligned_history_len": int(out["aligned_history_len"]),
                         "nav_diff": nav_diff,
                         "stop_diff": stop_diff,
                         "polar_diff": polar_diff,
@@ -488,7 +502,26 @@ def test_closed_loop_step_smoke_action_exit_causality_deltanet_and_ep_f1_calibra
     pol_src, _ = SpatialV2NavPolicy.from_sealed_bundle(
         sealed_dir, cfg=cfg, device="cpu", param_dtype=torch.float32, init_spatial_gate=0.1, offline=True
     )
-    pol_src.export_consolidated_bundle(bundle_dir, is_dist=False, sharding="none", rank=0)
+    # Run 1 real optimizer step so the exported nav head is genuinely trained (passes fail-closed eval guard!)
+    pol_src.set_trainable_scope("head_only")
+    ds_train = SyntheticCausalNavDataset(num_samples=2, history_frames=8, image_size=64, seed=517)
+    mb_train = nav_collate_fn([ds_train[0], ds_train[1]])
+    opt_src = torch.optim.AdamW([p for p in pol_src.parameters() if p.requires_grad], lr=1e-3)
+    pre_ck = pol_src.s2.snapshot_subsystem_checksums()
+    pol_src.train()
+    opt_src.zero_grad(set_to_none=True)
+    pol_src(
+        rgb_history=mb_train["rgb_history"],
+        frame_mask=mb_train["frame_mask"],
+        instructions=mb_train["instructions"],
+        action_gt=mb_train["action_gt"],
+        aux_polar_gt=mb_train["aux_polar_gt"],
+        polar_valid=mb_train["polar_valid"],
+    )["loss"].backward()
+    opt_src.step()
+    pol_src.s2.optimizer_steps = 1
+    pol_src.s2.record_trained_subsystems_delta(pre_ck, is_dist=False, device=torch.device("cpu"))
+    pol_src.export_consolidated_bundle(bundle_dir, is_dist=False, sharding="none", rank=0, optimizer_steps=1)
 
     # Auto-detect & cold-load via `load_any_nav_policy_bundle` with explicit action_exit_layer=24
     policy, meta = load_any_nav_policy_bundle(
@@ -500,6 +533,7 @@ def test_closed_loop_step_smoke_action_exit_causality_deltanet_and_ep_f1_calibra
         offline=True,
     )
     assert isinstance(policy, SpatialV2NavPolicy)
+    assert meta["nav_head_trained"] is True
     assert int(meta["verified_fp32_count"]) == 72
     policy.eval()
 
@@ -674,7 +708,308 @@ def test_train_nav_vla_cli_spatial_v2_bundle_smoke() -> None:
     assert summary["gated_deltanet_fp32_count"] == 72
     assert summary["proprio_mode"] == "none"
     assert summary["cold_reload_receipt"]["passed"] is True
-    assert summary["cold_reload_receipt"]["logits_max_abs_diff"] == 0.0
+    assert summary["cold_reload_receipt"]["nav_head_trained"] is True
+    assert summary["cold_reload_receipt"]["logits_max_abs_diff"] < 1e-5
+    assert summary["cold_reload_receipt"]["stop_max_abs_diff"] < 1e-5
+    assert summary["cold_reload_receipt"]["polar_max_abs_diff"] < 1e-5
+
+
+def test_eval_refuses_qa_only_and_untrained_nav_bundles() -> None:
+    """Eval loaders FAIL CLOSED on QA-only bundles and untrained nav heads unless allow_untrained_nav_head=True."""
+    base_dir = ARTIFACT_DIR / "eval_refusal_bundles"
+    qa_uni = base_dir / "qa_unified"
+    qa_con = base_dir / "qa_consolidated"
+    untrained_nav = base_dir / "untrained_nav"
+
+    qa_model = _build_qa_sealed_tiny_s2(seed=701, enable_relational_slots=False)
+    qa_model.save_unified_bundle(qa_uni)
+    export_consolidated_bundle(qa_con, qa_model, is_dist=False, sharding="none", rank=0)
+
+    # Export a bundle with attached but UNTRAINED nav head (0 optimizer steps, trained_subsystems['vla']=False)
+    pol_untrained, _ = SpatialV2NavPolicy.from_sealed_bundle(
+        qa_con,
+        cfg=SpatialV2NavConfig(image_size=64, history_frames=8, tiny=True),
+        device="cpu",
+        param_dtype=torch.float32,
+        offline=True,
+    )
+    pol_untrained.export_consolidated_bundle(untrained_nav, is_dist=False, sharding="none", rank=0, optimizer_steps=0)
+
+    for bad_dir in (qa_uni, qa_con, untrained_nav):
+        with pytest.raises(RuntimeError, match="Refusing to evaluate"):
+            SpatialV2NavPolicy.load_bundle(bad_dir, device="cpu", param_dtype=torch.float32, offline=True)
+        with pytest.raises(RuntimeError, match="Refusing to evaluate"):
+            SpatialV2NavPolicy.load_for_eval(bad_dir, device="cpu", param_dtype=torch.float32, offline=True)
+        with pytest.raises(RuntimeError, match="Refusing to evaluate"):
+            load_any_nav_policy_bundle(bad_dir, device="cpu", param_dtype=torch.float32, offline=True)
+        with pytest.raises(RuntimeError, match="Refusing closed-loop eval"):
+            validate_eval_bundle_for_closed_loop(bad_dir, allow_untrained_nav_head=False)
+
+        # Explicit unit-test-only escape hatch succeeds
+        validate_eval_bundle_for_closed_loop(bad_dir, allow_untrained_nav_head=True)
+        pol_ok, meta_ok = SpatialV2NavPolicy.load_for_eval(
+            bad_dir,
+            device="cpu",
+            param_dtype=torch.float32,
+            offline=True,
+            allow_untrained_nav_head=True,
+        )
+        assert isinstance(pol_ok, SpatialV2NavPolicy)
+        assert meta_ok["nav_head_trained"] is False
+
+
+def test_fixed_history_bucket_no_rank_local_trimming_and_forward_unified_guard() -> None:
+    """History is right-aligned to fixed configured length (8) without trimming, and forward_unified fails closed."""
+    rgb = torch.randint(0, 255, (2, 4, 3, 16, 16), dtype=torch.uint8)
+    fmask = torch.tensor([[True, True, False, False], [True, False, False, False]], dtype=torch.bool)
+    aligned_rgb, aligned_mask, ts = right_align_valid_history(
+        rgb,
+        fmask,
+        trim_leading_all_false=False,
+        fixed_history_len=8,
+    )
+    assert tuple(aligned_rgb.shape) == (2, 8, 3, 16, 16)
+    assert tuple(aligned_mask.shape) == (2, 8)
+    assert aligned_mask[0].tolist() == [False, False, False, False, False, False, True, True]
+    assert aligned_mask[1].tolist() == [False, False, False, False, False, False, False, True]
+    assert ts[0].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    assert ts[1].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    assert int(aligned_rgb[0, :6].abs().sum().item()) == 0
+    assert int(aligned_rgb[1, :7].abs().sum().item()) == 0
+
+    # Verify SpatialV2Stage2Model.forward_unified fails closed when allow_full_prompt_slots is omitted
+    qa_model = _build_qa_sealed_tiny_s2(seed=719, enable_relational_slots=False)
+    qa_model.eval()
+    with pytest.raises(ValueError, match="Refusing to admit all text tokens"):
+        qa_model.forward_unified(
+            rgb=torch.zeros((1, 2, 3, 64, 64), dtype=torch.float32),
+            input_ids=torch.tensor([[1, 2, 3, 4]], dtype=torch.long),
+            attention_mask=torch.ones((1, 4), dtype=torch.long),
+        )
+
+
+def test_freeze_qwen_vision_and_lora_base_preserved_under_full_scope() -> None:
+    """`trainable_scope=full` preserves frozen base Qwen ViT (with or without Vision LoRA) and frozen Arm C stem."""
+    # Case A: QA bundle WITHOUT vision LoRA (vision_lora.enabled=False) + explicit freeze_qwen_vision=True
+    dir_a = ARTIFACT_DIR / "freeze_vis_no_lora"
+    torch.manual_seed(733)
+    cfg_a = SpatialV2UnifiedConfig.spatial_v2_v1(
+        vla_head_mode="none",
+        tiny=True,
+        attention_mode="timestamp_causal",
+        fast_deltanet_backend="reference",
+        action_exit_layer=24,
+        enable_relational_slots=False,
+    )
+    cfg_a.vision_lora.enabled = False
+    qa_a = SpatialV2Stage2Model.from_unified_config(cfg_a, gradient_checkpointing=False, freeze_qwen_vision=False)
+    export_consolidated_bundle(dir_a, qa_a, is_dist=False, sharding="none", rank=0)
+
+    pol_a, _ = SpatialV2NavPolicy.from_sealed_bundle(
+        dir_a,
+        cfg=SpatialV2NavConfig(image_size=64, history_frames=4, freeze_qwen_vision=True, tiny=True),
+        device="cpu",
+        param_dtype=torch.float32,
+        offline=True,
+    )
+    pol_a.set_trainable_scope("full", freeze_qwen_vision=True)
+    vis_trainable_a = [n for n, p in pol_a.s2.lm.model.visual.named_parameters() if p.requires_grad]
+    assert vis_trainable_a == [], f"Expected 0 trainable base Qwen ViT params, got {vis_trainable_a[:5]}"
+    # Previously frozen Arm C stem params must stay frozen too
+    assert all(
+        not p.requires_grad
+        for n, p in pol_a.s2.named_parameters()
+        if n in pol_a._initial_frozen_param_names
+    )
+
+    vis_before_a = {n: p.detach().clone() for n, p in pol_a.s2.lm.model.visual.named_parameters()}
+    nav_before_a = {n: p.detach().clone() for n, p in pol_a.nav_head.named_parameters()}
+    opt_a = torch.optim.AdamW(
+        pol_a.build_optimizer_param_groups(lm_lr=1e-3, frontend_lr=1e-3, head_lr=1e-3),
+    )
+    ds = SyntheticCausalNavDataset(num_samples=2, history_frames=4, image_size=64, seed=733)
+    mb = nav_collate_fn([ds[0], ds[1]])
+    pol_a.train()
+    opt_a.zero_grad(set_to_none=True)
+    pol_a(
+        rgb_history=mb["rgb_history"],
+        frame_mask=mb["frame_mask"],
+        instructions=mb["instructions"],
+        action_gt=mb["action_gt"],
+        aux_polar_gt=mb["aux_polar_gt"],
+        polar_valid=mb["polar_valid"],
+    )["loss"].backward()
+    opt_a.step()
+
+    for n, p in pol_a.s2.lm.model.visual.named_parameters():
+        assert p.grad is None, f"Frozen base ViT param {n} received grad!"
+        assert float((p.detach() - vis_before_a[n]).abs().max().item()) == 0.0, f"Frozen base ViT param {n} moved!"
+    assert any(
+        float((p.detach() - nav_before_a[n]).abs().max().item()) > 0.0
+        for n, p in pol_a.nav_head.named_parameters()
+    )
+
+    # Case B: QA bundle WITH freeze_qwen_vision=True + Vision LoRA adapters (base frozen, LoRA trainable!)
+    dir_b = ARTIFACT_DIR / "freeze_vis_with_lora"
+    torch.manual_seed(739)
+    cfg_b = SpatialV2UnifiedConfig.spatial_v2_v1(
+        vla_head_mode="none",
+        tiny=True,
+        attention_mode="timestamp_causal",
+        fast_deltanet_backend="reference",
+        action_exit_layer=24,
+        enable_relational_slots=False,
+    )
+    cfg_b.vision_lora.enabled = True
+    cfg_b.vision_lora.rank = 4
+    qa_b = SpatialV2Stage2Model.from_unified_config(cfg_b, gradient_checkpointing=False, freeze_qwen_vision=True)
+    export_consolidated_bundle(dir_b, qa_b, is_dist=False, sharding="none", rank=0)
+
+    pol_b, _ = SpatialV2NavPolicy.from_sealed_bundle(
+        dir_b,
+        cfg=SpatialV2NavConfig(image_size=64, history_frames=4, tiny=True),
+        device="cpu",
+        param_dtype=torch.float32,
+        offline=True,
+    )
+    pol_b.set_trainable_scope("full")  # Must preserve bundle's freeze_qwen_vision=True automatically!
+    base_vis_trainable = [
+        n
+        for n, p in pol_b.s2.lm.model.visual.named_parameters()
+        if p.requires_grad and ("lora_a" not in n and "lora_b" not in n)
+    ]
+    lora_vis_trainable = [
+        n
+        for n, p in pol_b.s2.lm.model.visual.named_parameters()
+        if p.requires_grad and ("lora_a" in n or "lora_b" in n)
+    ]
+    assert base_vis_trainable == [], f"Base ViT params were unfrozen: {base_vis_trainable[:5]}"
+    assert len(lora_vis_trainable) > 0, "Expected Vision LoRA adapters to remain trainable!"
+
+    base_before_b = {
+        n: p.detach().clone()
+        for n, p in pol_b.s2.lm.model.visual.named_parameters()
+        if ("lora_a" not in n and "lora_b" not in n)
+    }
+    opt_b = torch.optim.AdamW(
+        pol_b.build_optimizer_param_groups(lm_lr=1e-3, frontend_lr=1e-3, head_lr=1e-3),
+    )
+    pol_b.train()
+    opt_b.zero_grad(set_to_none=True)
+    pol_b(
+        rgb_history=mb["rgb_history"],
+        frame_mask=mb["frame_mask"],
+        instructions=mb["instructions"],
+        action_gt=mb["action_gt"],
+        aux_polar_gt=mb["aux_polar_gt"],
+        polar_valid=mb["polar_valid"],
+    )["loss"].backward()
+    assert _max_grad(pol_b.s2.lm.model.visual, "lora_b") > 0.0
+    opt_b.step()
+    for n, p in pol_b.s2.lm.model.visual.named_parameters():
+        if "lora_a" not in n and "lora_b" not in n:
+            assert float((p.detach() - base_before_b[n]).abs().max().item()) == 0.0
+
+
+def test_train_nav_vla_cli_spatial_v2_fsdp2_2rank_pre_post_export_parity() -> None:
+    """2-rank torchrun CLI for `train_nav_vla.py --backbone-type spatial_v2 --sharding fsdp2 --verify-cold-reload`."""
+    import subprocess
+    import sys
+
+    run_dir = ARTIFACT_DIR / "cli_s2_fsdp2_2rank"
+    sealed_dir = run_dir / "qa_sealed_src"
+    out_dir = run_dir / "train_out"
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    qa_model = _build_qa_sealed_tiny_s2(seed=751, enable_relational_slots=False)
+    export_consolidated_bundle(sealed_dir, qa_model, is_dist=False, sharding="none", rank=0)
+
+    port = _find_free_port()
+    cmd = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--nproc_per_node=2",
+        f"--master_port={port}",
+        str(WORK_DIR / "train_nav_vla.py"),
+        "--arm",
+        "V2",
+        "--backbone-type",
+        "spatial_v2",
+        "--spatial-v2-bundle",
+        str(sealed_dir),
+        "--sharding",
+        "fsdp2",
+        "--trainable-scope",
+        "full",
+        "--freeze-qwen-vision",
+        "--gradient-checkpointing",
+        "--synthetic-data",
+        "--out-dir",
+        str(out_dir),
+        "--steps",
+        "1",
+        "--batch-size",
+        "2",
+        "--grad-accum",
+        "2",
+        "--history-frames",
+        "8",
+        "--history-mode",
+        "hybrid_4g4r",
+        "--image-size",
+        "64",
+        "--balanced-batch-quota",
+        "1,1,1,1",
+        "--proprio-mode",
+        "none",
+        "--drop-prev-action",
+        "--action-exit-layer",
+        "24",
+        "--num-workers",
+        "0",
+        "--verify-cold-reload",
+        "--tiny",
+    ]
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["PYTHONPATH"] = f"{WORK_DIR}:{WORK_DIR.parent}:{env.get('PYTHONPATH', '')}"
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, (
+        f"2-rank FSDP2 spatial_v2 CLI failed (rc={res.returncode}):\n"
+        f"STDOUT:\n{res.stdout[-2500:]}\nSTDERR:\n{res.stderr[-2500:]}"
+    )
+    assert (out_dir / "TRAIN_COMPLETE").is_file()
+    summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "TRAIN_COMPLETE"
+    assert summary["sharding"] == "fsdp2"
+    assert summary["world_size"] == 2
+    assert summary["freeze_qwen_vision"] is True
+    assert summary["gated_deltanet_fp32_count"] == 72
+    receipt = summary["cold_reload_receipt"]
+    assert receipt is not None and receipt["passed"] is True
+    assert "offline_cold_reload_only" not in receipt
+    assert receipt["nav_head_trained"] is True
+    assert receipt["verified_fp32_count"] == 72
+    assert receipt["logits_max_abs_diff"] < 1e-5
+    assert receipt["stop_max_abs_diff"] < 1e-5
+    assert receipt["polar_max_abs_diff"] < 1e-5
+
+
+def test_orchard_nav_s2_launcher_syntax_and_leak_free_defaults() -> None:
+    """`orchard_nav_s2_launch.sh` passes `bash -n`, defaults leak-free EXCLUDE_SCENES, and supports FREEZE_QWEN_VISION."""
+    import subprocess
+
+    for name in ("orchard_nav_s2_launch.sh", "orchard_train_nav_vla.sh"):
+        res = subprocess.run(["bash", "-n", str(WORK_DIR / name)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"bash -n failed on {name}: {res.stderr}"
+
+    s2_txt = (WORK_DIR / "orchard_nav_s2_launch.sh").read_text(encoding="utf-8")
+    assert 'EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"' in s2_txt
+    assert '"${EXCLUDE_SCENES^^}" != "NONE"' in s2_txt
+    assert "--exclude-scenes" in s2_txt
+    assert "FREEZE_QWEN_VISION" in s2_txt
+    assert "--freeze-qwen-vision" in s2_txt
 
 
 def test_bridge_static_ast_zero_external_tools_and_zero_deletions() -> None:

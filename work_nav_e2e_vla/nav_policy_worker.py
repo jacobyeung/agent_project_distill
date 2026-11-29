@@ -54,6 +54,11 @@ def main() -> None:
         help="Optional Spatial-V2 inference action early-exit layer override (e.g. 24)",
     )
     ap.add_argument("--tiny", action="store_true", help="Use tiny random policy (unit tests only)")
+    ap.add_argument(
+        "--allow-untrained-nav-head",
+        action="store_true",
+        help="Unit tests only: allow evaluating an untrained Spatial-V2 nav head or QA-only bundle",
+    )
     ap.add_argument("--shm-path", type=Path, required=True, help="Path to shared uint8 RGB memmap [H,W,3]")
     ap.add_argument("--image-size", type=int, default=256)
     ap.add_argument("--device", type=str, default="cuda")
@@ -82,6 +87,7 @@ def main() -> None:
                 param_dtype=param_dtype,
                 fast_deltanet_backend=(args.fast_deltanet_backend or None),  # type: ignore[arg-type]
                 action_exit_layer=args.action_exit_layer,
+                allow_untrained_nav_head=bool(args.allow_untrained_nav_head),
             )
         else:
             policy, meta = load_nav_policy_bundle(effective_bundle, device=device, param_dtype=param_dtype)

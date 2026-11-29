@@ -30,6 +30,8 @@ STEPS="${1:-2500}"
 SEED="${2:-17}"
 
 NGPUS="${NGPUS:-4}"
+EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
+FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-0}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"      # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
 HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
@@ -78,7 +80,7 @@ export NCCL_DEBUG=WARN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
 
-echo "[$(date -u +%FT%TZ)] Starting Spatial-V2 Stage-4b Nav VLA on $(hostname -s) job=${JOB_TAG} steps=${STEPS} seed=${SEED}"
+echo "[$(date -u +%FT%TZ)] Starting Spatial-V2 Stage-4b Nav VLA on $(hostname -s) job=${JOB_TAG} steps=${STEPS} seed=${SEED} exclude_scenes=${EXCLUDE_SCENES} freeze_qwen_vision=${FREEZE_QWEN_VISION}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv
 df -h /tmp
 
@@ -151,17 +153,36 @@ fi
 CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 REPO_ROOT="$(dirname "${CODE_DIR}")"
 export PYTHONPATH="${CODE_DIR}:${REPO_ROOT}:${PYTHONPATH:-}"
-TORCHRUN_BIN="${TORCHRUN_BIN:-$(command -v torchrun)}"
+
+ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
+if [ -d "${ENV_BIN}" ]; then
+  export PATH="${ENV_BIN}:${PATH}"
+fi
+PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
+if [ ! -x "${PYTHON_BIN}" ]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+TORCHRUN_BIN="${TORCHRUN_BIN:-${ENV_BIN}/torchrun}"
+if [ -x "${TORCHRUN_BIN}" ]; then
+  LAUNCH_CMD=("${TORCHRUN_BIN}" --standalone --nproc_per_node="${NGPUS}" --master_port=29531)
+elif command -v torchrun >/dev/null 2>&1; then
+  LAUNCH_CMD=("$(command -v torchrun)" --standalone --nproc_per_node="${NGPUS}" --master_port=29531)
+else
+  LAUNCH_CMD=("${PYTHON_BIN}" -m torch.distributed.run --standalone --nproc_per_node="${NGPUS}" --master_port=29531)
+fi
 
 EXTRA_FLAGS=()
 if [ -n "${RECOVERY_DIR:-}" ] && [ -f "${RECOVERY_DIR}/DONE.json" ]; then
   EXTRA_FLAGS+=(--recovery-shard-dir "${RECOVERY_DIR}" --recovery-mix-frac "${RECOVERY_MIX_FRAC}")
 fi
-if [ -n "${EXCLUDE_SCENES:-}" ]; then
+if [ -n "${EXCLUDE_SCENES:-}" ] && [ "${EXCLUDE_SCENES^^}" != "NONE" ]; then
   EXTRA_FLAGS+=(--exclude-scenes "${EXCLUDE_SCENES}")
 fi
+if [ "${FREEZE_QWEN_VISION}" = "1" ]; then
+  EXTRA_FLAGS+=(--freeze-qwen-vision)
+fi
 
-"${TORCHRUN_BIN}" --standalone --nproc_per_node="${NGPUS}" --master_port=29531 \
+"${LAUNCH_CMD[@]}" \
   "${CODE_DIR}/train_nav_vla.py" \
   --arm V2 \
   --backbone-type spatial_v2 \

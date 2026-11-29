@@ -102,6 +102,52 @@ def scene_clustered_bootstrap_ci(
     return out
 
 
+def validate_eval_bundle_for_closed_loop(
+    bundle_dir: str | Path,
+    allow_untrained_nav_head: bool = False,
+) -> None:
+    """Fail-closed pre-flight check refusing QA-only or untrained Spatial-V2 bundles at eval time.
+
+    Pure-Python (zero PyTorch imports) so it runs inside `nav_habitat024` (Python 3.9) BEFORE
+    spawning Habitat or the policy worker; `nav_policy_worker.py` enforces the same check again
+    against the actual safetensors `nav_action_head.*` weights via `SpatialV2NavPolicy.load_bundle`.
+    """
+    if allow_untrained_nav_head or not bundle_dir:
+        return
+    bdir = Path(bundle_dir)
+    if not bdir.is_dir():
+        return
+    is_consolidated = (bdir / "model_config.json").is_file() and (bdir / "dtype_manifest.json").is_file()
+    is_unified = (bdir / "bundle_config.json").is_file() and (bdir / "model.safetensors").is_file()
+    if not (is_consolidated or is_unified):
+        return
+
+    cfg_path = bdir / ("model_config.json" if is_consolidated else "bundle_config.json")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if str(cfg.get("vla_head_mode", "none")) != "nav_head":
+        raise RuntimeError(
+            f"Refusing closed-loop eval on QA-only Spatial-V2 bundle {bdir}: "
+            f"vla_head_mode={cfg.get('vla_head_mode')!r} (expected 'nav_head'). "
+            "Train a navigation checkpoint via train_nav_vla.py first, or pass unit-test-only "
+            "--allow-untrained-nav-head."
+        )
+    subsys = cfg.get("trained_subsystems")
+    if isinstance(subsys, dict) and not bool(subsys.get("vla", False)):
+        raise RuntimeError(
+            f"Refusing closed-loop eval on Spatial-V2 bundle {bdir}: "
+            f"trained_subsystems['vla']={subsys.get('vla')!r} (nav head is untrained). "
+            "Train via train_nav_vla.py first, or pass unit-test-only --allow-untrained-nav-head."
+        )
+    bcfg_path = bdir / "nav_bridge_config.json"
+    if bcfg_path.is_file():
+        bcfg = json.loads(bcfg_path.read_text(encoding="utf-8"))
+        if bcfg.get("nav_head_trained") is False:
+            raise RuntimeError(
+                f"Refusing closed-loop eval on Spatial-V2 bundle {bdir}: "
+                "nav_bridge_config.json reports nav_head_trained=False."
+            )
+
+
 class PolicyIPCClient:
     """Drives `nav_policy_worker.py` over `/dev/shm` memmap + stdin/stdout `IPC_JSON:` lines."""
 
@@ -118,7 +164,13 @@ class PolicyIPCClient:
         spatial_v2_bundle: str = "",
         fast_deltanet_backend: str = "",
         action_exit_layer: Optional[int] = None,
+        allow_untrained_nav_head: bool = False,
     ) -> None:
+        if not tiny:
+            validate_eval_bundle_for_closed_loop(
+                spatial_v2_bundle or bundle_dir,
+                allow_untrained_nav_head=allow_untrained_nav_head,
+            )
         self.shm_path = shm_path
         self.image_size = int(image_size)
         self.shm_path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +204,8 @@ class PolicyIPCClient:
             cmd.extend(["--fast-deltanet-backend", str(fast_deltanet_backend)])
         if action_exit_layer is not None:
             cmd.extend(["--action-exit-layer", str(int(action_exit_layer))])
+        if allow_untrained_nav_head:
+            cmd.append("--allow-untrained-nav-head")
 
         env = os.environ.copy()
         env["PYTHONPATH"] = worker_pythonpath
@@ -258,7 +312,13 @@ def evaluate_closed_loop(
     spatial_v2_bundle: str = "",
     fast_deltanet_backend: str = "",
     action_exit_layer: Optional[int] = None,
+    allow_untrained_nav_head: bool = False,
 ) -> dict:
+    if not tiny:
+        validate_eval_bundle_for_closed_loop(
+            spatial_v2_bundle or bundle_dir,
+            allow_untrained_nav_head=allow_untrained_nav_head,
+        )
     from navrun.config import Config
     from navrun.metrics import aggregate, metrics as vln_metrics
     from navrun.sim import Environment
@@ -283,6 +343,7 @@ def evaluate_closed_loop(
         spatial_v2_bundle=spatial_v2_bundle,
         fast_deltanet_backend=fast_deltanet_backend,
         action_exit_layer=action_exit_layer,
+        allow_untrained_nav_head=allow_untrained_nav_head,
     )
 
     cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
@@ -507,6 +568,11 @@ def main() -> None:
     ap.add_argument("--min-stop-steps", type=int, default=0)
     ap.add_argument("--worker-python", type=str, default=DEFAULT_WORKER_PYTHON)
     ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument(
+        "--allow-untrained-nav-head",
+        action="store_true",
+        help="Unit tests only: allow evaluating an untrained Spatial-V2 nav head or QA-only bundle",
+    )
     args = ap.parse_args()
 
     evaluate_closed_loop(
@@ -526,6 +592,7 @@ def main() -> None:
         spatial_v2_bundle=args.spatial_v2_bundle,
         fast_deltanet_backend=args.fast_deltanet_backend,
         action_exit_layer=args.action_exit_layer,
+        allow_untrained_nav_head=args.allow_untrained_nav_head,
     )
 
 

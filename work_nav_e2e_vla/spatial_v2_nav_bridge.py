@@ -18,6 +18,7 @@ directly into the verified `work_nav_e2e_vla/` N1_v3 navigation recipe:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file as safetensors_load_file
 from transformers import AutoTokenizer
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
@@ -91,6 +93,8 @@ class SpatialV2NavConfig:
     action_exit_layer: Optional[int] = 24
     fast_deltanet_backend: str = "reference"
     detach_backbone: bool = False
+    freeze_qwen_vision: bool = False
+    nav_head_trained: bool = False
     tiny: bool = False
     requires_teacher_files: bool = False
 
@@ -174,40 +178,51 @@ def s2_to_nav_dataset_polar(s2_polar: torch.Tensor) -> torch.Tensor:
 def right_align_valid_history(
     rgb_history: torch.Tensor,
     frame_mask: torch.Tensor,
-    trim_leading_all_false: bool = True,
+    trim_leading_all_false: bool = False,
+    fixed_history_len: Optional[int] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Right-align chronological valid frames per sample so slot `-1` is ALWAYS the current observation `step_t`.
 
     Args:
         rgb_history: `[B, K, 3, H, W]` uint8 or float frames (masked slots ignored & zeroed).
         frame_mask: `[B, K]` bool mask (`True` for valid causal frames `<= step_t`).
-        trim_leading_all_false: drop leading columns that are `False` for every sample in the batch
-            (accelerates batch-1 early rollout steps `t < K-1` and guarantees exact 0.0 parity
-            between `forward()` and `act_step_cached()`).
+        trim_leading_all_false: optional trimming of leading all-False columns (disabled by default;
+            NEVER applied when `fixed_history_len` is set so FSDP2 ranks execute identical shapes).
+        fixed_history_len: when set (e.g. `8` for `4g+4r`), pad/bucket every batch to exact length
+            `fixed_history_len` with an explicit right-aligned valid mask so all ranks execute
+            identical collective shapes and train/eval share the same history tensor layout.
     Returns:
         `(aligned_rgb [B, N, 3, H, W], aligned_mask [B, N] bool, timestamps [B, N] float32)`
     """
     if rgb_history.ndim != 5:
         raise ValueError(f"Expected rgb_history [B, K, 3, H, W], got {tuple(rgb_history.shape)}")
-    bsz, k_frames = frame_mask.shape
+    bsz, k_frames, c_ch, h_px, w_px = rgb_history.shape
+    if tuple(frame_mask.shape) != (bsz, k_frames):
+        raise ValueError(f"frame_mask shape {tuple(frame_mask.shape)} != {(bsz, k_frames)}")
     device = rgb_history.device
     fmask_b = frame_mask.to(device=device, dtype=torch.bool)
 
-    aligned_rgb = torch.zeros_like(rgb_history)
-    aligned_mask = torch.zeros((bsz, k_frames), device=device, dtype=torch.bool)
-    timestamps = torch.zeros((bsz, k_frames), device=device, dtype=torch.float32)
+    out_k = int(fixed_history_len) if fixed_history_len is not None else k_frames
+    if out_k < 1:
+        raise ValueError(f"fixed_history_len must be >= 1, got {out_k}")
+
+    aligned_rgb = torch.zeros((bsz, out_k, c_ch, h_px, w_px), device=device, dtype=rgb_history.dtype)
+    aligned_mask = torch.zeros((bsz, out_k), device=device, dtype=torch.bool)
+    timestamps = torch.zeros((bsz, out_k), device=device, dtype=torch.float32)
 
     for b in range(bsz):
         valid_pos = torch.nonzero(fmask_b[b], as_tuple=False).squeeze(-1)
         n_val = int(valid_pos.numel())
         if n_val == 0:
             raise ValueError(f"Sample {b} has 0 valid frames in frame_mask.")
-        start = k_frames - n_val
+        if n_val > out_k:
+            raise ValueError(f"Sample {b} has {n_val} valid frames > target history_len={out_k}.")
+        start = out_k - n_val
         aligned_rgb[b, start:] = rgb_history[b].index_select(0, valid_pos)
         aligned_mask[b, start:] = True
         timestamps[b, start:] = torch.arange(n_val, device=device, dtype=torch.float32)
 
-    if trim_leading_all_false and k_frames > 1:
+    if fixed_history_len is None and trim_leading_all_false and out_k > 1:
         col_any = aligned_mask.any(dim=0)
         first_valid_col = int(torch.nonzero(col_any, as_tuple=False)[0].item())
         if first_valid_col > 0:
@@ -441,6 +456,9 @@ def cold_load_spatial_v2_model(
             forbidden = [k for k in sd.keys() if "da3_metric" in k]
             if forbidden:
                 raise RuntimeError(f"Consolidated bundle contains forbidden da3_metric weights: {forbidden[:5]}")
+            has_nav_head_weights = any(k.startswith("nav_action_head.") for k in sd.keys()) and isinstance(
+                model.nav_action_head, FactorizedNavActionHead
+            )
             model.load_state_dict(sd, strict=True)
             model.optimizer_steps = int(model_cfg.get("optimizer_steps", 0))
             if isinstance(model_cfg.get("trained_subsystems"), dict):
@@ -463,11 +481,14 @@ def cold_load_spatial_v2_model(
                 "model_config": model_cfg,
                 "dtype_manifest": manifest,
                 "verified_fp32_count": actual_cnt,
+                "has_nav_head_weights": bool(has_nav_head_weights),
             }
             return model, meta
 
         # Unified bundle (`bundle_config.json` + `model.safetensors`)
         bundle_cfg = json.loads((bdir / "bundle_config.json").read_text(encoding="utf-8"))
+        with safe_open(str(bdir / "model.safetensors"), framework="pt", device="cpu") as sf:
+            unified_has_nav_keys = any(k.startswith("nav_action_head.") for k in sf.keys())
         model = SpatialV2Stage2Model.load_unified_bundle(
             bdir,
             device=device,
@@ -475,6 +496,7 @@ def cold_load_spatial_v2_model(
             gradient_checkpointing=gradient_checkpointing,
             strict=True,
         )
+        has_nav_head_weights = unified_has_nav_keys and isinstance(model.nav_action_head, FactorizedNavActionHead)
         lm_layers = model.lm.model.language_model.layers
         exp_cnt = 3 * sum(1 for lyr in lm_layers if getattr(lyr, "linear_attn", None) is not None)
         actual_cnt, _ = verify_gated_deltanet_fp32(model, expected_count=exp_cnt)
@@ -488,6 +510,7 @@ def cold_load_spatial_v2_model(
             "model_config": bundle_cfg,
             "fp32_manifest": fp32_manifest,
             "verified_fp32_count": actual_cnt,
+            "has_nav_head_weights": bool(has_nav_head_weights),
         }
     finally:
         if offline:
@@ -590,6 +613,33 @@ def attach_factorized_nav_head(
     return True
 
 
+def _apply_freeze_qwen_vision_preserve_lora(s2_model: SpatialV2Stage2Model) -> None:
+    """Freeze all base Qwen3.5 vision encoder/merger weights while preserving trainable Vision LoRA adapters."""
+    s2_model.freeze_qwen_vision = True
+    visual = s2_model.lm.model.visual
+    visual.requires_grad_(False)
+    for mod in visual.modules():
+        if hasattr(mod, "lora_a") and hasattr(mod, "lora_b"):
+            mod.lora_a.requires_grad_(True)
+            mod.lora_b.requires_grad_(True)
+            if hasattr(mod, "base"):
+                mod.base.requires_grad_(False)
+
+
+def gather_s2_fsdp2_state_dict(policy: "SpatialV2NavPolicy") -> Dict[str, torch.Tensor]:
+    """Gather full unsharded CPU state dict of `policy.s2` across ALL FSDP2 ranks without deadlock."""
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+
+    raw_sd = get_model_state_dict(
+        policy.s2,
+        options=StateDictOptions(full_state_dict=True, cpu_offload=True),
+    )
+    return {
+        k: (v.full_tensor() if hasattr(v, "full_tensor") else v).detach().cpu().contiguous()
+        for k, v in raw_sd.items()
+    }
+
+
 class SpatialV2NavPolicy(nn.Module):
     """Drop-in single-checkpoint Spatial-V2 Navigation VLA wrapper matching `work_nav_e2e_vla/`'s train & eval API."""
 
@@ -610,6 +660,10 @@ class SpatialV2NavPolicy(nn.Module):
         self.s2 = s2_model
         self.tokenizer = tokenizer
         self.s2.enforce_gated_deltanet_fp32()
+        # Preserve parameters already frozen by Spatial-V2 (e.g. frozen base Qwen ViT, Arm C stem, LoRA bases)
+        self._initial_frozen_param_names: frozenset[str] = frozenset(
+            name for name, p in self.s2.named_parameters() if not p.requires_grad
+        )
 
     @property
     def lm(self) -> nn.Module:
@@ -650,12 +704,19 @@ class SpatialV2NavPolicy(nn.Module):
         eff_cfg.factorized_stop_head = True
         eff_cfg.subgoal_cond_move = True
 
+        if eff_cfg.freeze_qwen_vision or bool(s2_model.freeze_qwen_vision):
+            eff_cfg.freeze_qwen_vision = True
+            _apply_freeze_qwen_vision_preserve_lora(s2_model)
+
         attached_new = attach_factorized_nav_head(
             s2_model,
             stop_threshold=eff_cfg.stop_threshold,
             native_spatial_conditioning=eff_cfg.native_spatial_conditioning,
             init_spatial_gate=init_spatial_gate,
             detach_backbone=eff_cfg.detach_backbone,
+        )
+        eff_cfg.nav_head_trained = bool(getattr(s2_model, "trained_subsystems", {}).get("vla", False)) and (
+            not attached_new
         )
 
         # Configure serving early-exit layer & fast DeltaNet backend
@@ -686,6 +747,50 @@ class SpatialV2NavPolicy(nn.Module):
         return policy, load_meta
 
     @classmethod
+    def from_state_dict(
+        cls,
+        s2_cfg_dict: Dict[str, Any],
+        nav_cfg: SpatialV2NavConfig,
+        tokenizer: object,
+        state_dict: Dict[str, torch.Tensor],
+        device: str | torch.device = "cpu",
+        param_dtype: Optional[torch.dtype] = None,
+    ) -> "SpatialV2NavPolicy":
+        """Build an in-memory reference `SpatialV2NavPolicy` directly from a gathered state dict (zero disk reads)."""
+        s2_model = _build_s2_from_config_dict(
+            s2_cfg_dict,
+            param_dtype=param_dtype,
+            gradient_checkpointing=False,
+        )
+        s2_model.enforce_gated_deltanet_fp32()
+        s2_model.load_state_dict(state_dict, strict=True)
+        s2_model.optimizer_steps = int(s2_cfg_dict.get("optimizer_steps", 0))
+        if isinstance(s2_cfg_dict.get("trained_subsystems"), dict):
+            s2_model.trained_subsystems = {k: bool(v) for k, v in s2_cfg_dict["trained_subsystems"].items()}
+        if param_dtype is not None:
+            s2_model = s2_model.to(device=device, dtype=param_dtype)
+        else:
+            s2_model = s2_model.to(device=device)
+        if s2_model.scale_donor.log_gamma_donor is not None:
+            s2_model.scale_donor.log_gamma_donor.data = s2_model.scale_donor.log_gamma_donor.data.float()
+        s2_model.enforce_gated_deltanet_fp32()
+        lm_layers = s2_model.lm.model.language_model.layers
+        exp_cnt = 3 * sum(1 for lyr in lm_layers if getattr(lyr, "linear_attn", None) is not None)
+        verify_gated_deltanet_fp32(s2_model, expected_count=exp_cnt)
+
+        cfg = copy.deepcopy(nav_cfg)
+        s2_model.nav_v1_cfg.stop_threshold = float(cfg.stop_threshold)
+        assert isinstance(s2_model.nav_action_head, FactorizedNavActionHead)
+        s2_model.nav_action_head.nav_cfg.stop_threshold = float(cfg.stop_threshold)
+
+        policy = cls(cfg=cfg, s2_model=s2_model, tokenizer=tokenizer)
+        if cfg.action_exit_layer is not None:
+            policy.set_action_exit_layer(int(cfg.action_exit_layer))
+        if cfg.fast_deltanet_backend != "reference":
+            policy.set_fast_deltanet_backend(cfg.fast_deltanet_backend)  # type: ignore[arg-type]
+        return policy
+
+    @classmethod
     def load_bundle(
         cls,
         bundle_dir: str | Path,
@@ -695,8 +800,9 @@ class SpatialV2NavPolicy(nn.Module):
         action_exit_layer: Optional[int] = None,
         offline: bool = True,
         verify_sha256: bool = True,
+        allow_untrained_nav_head: bool = False,
     ) -> Tuple["SpatialV2NavPolicy", Dict[str, Any]]:
-        """Cold-load a trained Spatial-V2 Nav-VLA consolidated/unified bundle offline with inference overrides."""
+        """Cold-load a trained Spatial-V2 Nav-VLA consolidated/unified bundle offline with fail-closed eval guard."""
         bdir = Path(bundle_dir)
         s2_model, load_meta = cold_load_spatial_v2_model(
             bdir,
@@ -707,6 +813,7 @@ class SpatialV2NavPolicy(nn.Module):
             verify_sha256=verify_sha256,
         )
 
+        raw_bcfg: Dict[str, Any] = {}
         bridge_cfg_path = bdir / "nav_bridge_config.json"
         if bridge_cfg_path.is_file():
             raw_bcfg = json.loads(bridge_cfg_path.read_text(encoding="utf-8"))
@@ -721,11 +828,33 @@ class SpatialV2NavPolicy(nn.Module):
                 native_spatial_conditioning=bool(getattr(s2_model.nav_v1_cfg, "native_spatial_conditioning", True)),
                 action_exit_layer=getattr(s2_model.serving_cfg, "action_exit_layer", 24),
                 fast_deltanet_backend=str(getattr(s2_model.fast_deltanet_cfg, "backend", "reference")),
+                freeze_qwen_vision=bool(s2_model.freeze_qwen_vision),
                 tiny=bool(s2_model.tiny),
             )
 
-        # If loading a QA-sealed bundle directly for smoke eval, attach FactorizedNavActionHead cleanly
-        if not isinstance(s2_model.nav_action_head, FactorizedNavActionHead):
+        has_nav_head_weights = bool(load_meta.get("has_nav_head_weights", False)) and isinstance(
+            s2_model.nav_action_head, FactorizedNavActionHead
+        )
+        model_cfg = load_meta.get("model_config", {})
+        has_subsys_field = isinstance(model_cfg, dict) and isinstance(model_cfg.get("trained_subsystems"), dict)
+        vla_trained = bool(getattr(s2_model, "trained_subsystems", {}).get("vla", False))
+        bridge_nav_flag = raw_bcfg.get("nav_head_trained", None) if bridge_cfg_path.is_file() else None
+        if has_subsys_field:
+            nav_head_trained = has_nav_head_weights and vla_trained and (bridge_nav_flag is not False)
+        else:
+            nav_head_trained = has_nav_head_weights and (
+                (bridge_nav_flag is True) or (int(model_cfg.get("optimizer_steps", 0)) > 0)
+            )
+
+        # Fail closed on QA-only bundles (missing nav_action_head.*) or untrained nav heads unless explicitly allowed for unit tests
+        if not has_nav_head_weights:
+            if not allow_untrained_nav_head:
+                raise RuntimeError(
+                    f"Refusing to evaluate Spatial-V2 bundle at {bdir}: bundle has no trained "
+                    f"FactorizedNavActionHead (vla_head_mode={getattr(s2_model, 'vla_head_mode', None)!r}, "
+                    "missing nav_action_head.* weights). Train a navigation checkpoint via train_nav_vla.py "
+                    "first, or pass unit-test-only allow_untrained_nav_head=True."
+                )
             attach_factorized_nav_head(
                 s2_model,
                 stop_threshold=cfg.stop_threshold,
@@ -733,6 +862,15 @@ class SpatialV2NavPolicy(nn.Module):
                 init_spatial_gate=0.1,
                 detach_backbone=cfg.detach_backbone,
             )
+        elif not nav_head_trained and not allow_untrained_nav_head:
+            raise RuntimeError(
+                f"Refusing to evaluate Spatial-V2 bundle at {bdir}: FactorizedNavActionHead is untrained "
+                f"(nav_head_trained={nav_head_trained}, trained_subsystems['vla']={vla_trained}, "
+                f"optimizer_steps={getattr(s2_model, 'optimizer_steps', 0)}). Train via train_nav_vla.py "
+                "first, or pass unit-test-only allow_untrained_nav_head=True."
+            )
+
+        cfg.nav_head_trained = bool(nav_head_trained)
 
         # Sync stop_threshold if model_config.json was updated by calibrate_and_overfit_v3.py
         if not bridge_cfg_path.is_file():
@@ -760,8 +898,33 @@ class SpatialV2NavPolicy(nn.Module):
             policy.set_fast_deltanet_backend(cfg.fast_deltanet_backend)  # type: ignore[arg-type]
 
         load_meta["arm"] = cfg.arm_name
+        load_meta["nav_head_trained"] = bool(nav_head_trained)
         load_meta["bridge_config"] = asdict(cfg)
         return policy, load_meta
+
+    @classmethod
+    def load_for_eval(
+        cls,
+        bundle_dir: str | Path,
+        device: str | torch.device = "cpu",
+        param_dtype: Optional[torch.dtype] = None,
+        fast_deltanet_backend: Optional[DeltaNetBackend] = None,
+        action_exit_layer: Optional[int] = None,
+        offline: bool = True,
+        verify_sha256: bool = True,
+        allow_untrained_nav_head: bool = False,
+    ) -> Tuple["SpatialV2NavPolicy", Dict[str, Any]]:
+        """Fail-closed evaluation loader requiring a trained `FactorizedNavActionHead` (`nav_head_trained=True`)."""
+        return cls.load_bundle(
+            bundle_dir=bundle_dir,
+            device=device,
+            param_dtype=param_dtype,
+            fast_deltanet_backend=fast_deltanet_backend,
+            action_exit_layer=action_exit_layer,
+            offline=offline,
+            verify_sha256=verify_sha256,
+            allow_untrained_nav_head=allow_untrained_nav_head,
+        )
 
     def set_fast_deltanet_backend(self, backend: DeltaNetBackend) -> int:
         patched = install_fast_deltanet_backend(
@@ -815,21 +978,32 @@ class SpatialV2NavPolicy(nn.Module):
             reshard_after_forward=reshard_after_forward,
         )
 
-    def set_trainable_scope(self, scope: str = "full") -> Dict[str, int]:
+    def set_trainable_scope(
+        self,
+        scope: str = "full",
+        freeze_qwen_vision: Optional[bool] = None,
+    ) -> Dict[str, int]:
         """Configure trainable parameters cleanly for Orchard 4x H100 `full` FT, `top_taps`, or `head_only`.
 
-        Freezes Stage-2 QA/SF2/aux-tap heads (`tap_pose_heads`, `tap_depth_heads`, `tap_cam_projs`,
-        `sf2_loss`, `front_sf2_probe`, `scale_donor`, `lm_head`, `layers[max_tap:]`) that do not
-        participate in navigation action supervision, while keeping ALL active navigation subsystems
-        (`FactorizedNavActionHead`, `StructuredSE3ControlSlots`, `slot_cross_attns`, `QwenMicroGrounder`,
-        `ArmCNativeFrontend` geometry/trunk, `lm` layers `0..max_tap-1` + `visual`) end-to-end differentiable!
+        Preserves ALL previously frozen base parameters (frozen Arm C stem blocks, LoRA base weights,
+        and frozen base Qwen3.5 ViT/merger when `freeze_qwen_vision` is active on either the bundle or
+        CLI) while freezing unused Stage-2 QA/SF2/aux-tap heads (`tap_pose_heads`, `tap_depth_heads`,
+        `tap_cam_projs`, `sf2_loss`, `front_sf2_probe`, `scale_donor`, `lm_head`, `layers[max_tap:]`).
         """
         max_tap = max(int(l) for l in self.s2.vla_head_cfg.tap_layers)
         lm_text = self.s2.lm.model.language_model
+        eff_freeze_vision = (
+            bool(self.s2.freeze_qwen_vision)
+            or bool(self.cfg.freeze_qwen_vision)
+            or (bool(freeze_qwen_vision) if freeze_qwen_vision is not None else False)
+        )
+        if eff_freeze_vision:
+            self.cfg.freeze_qwen_vision = True
+            self.s2.freeze_qwen_vision = True
 
         if scope == "full":
-            for p in self.s2.parameters():
-                p.requires_grad = True
+            for name, p in self.s2.named_parameters():
+                p.requires_grad = name not in self._initial_frozen_param_names
             # Respect any frozen LoRA base weights installed by Spatial-V2 (Arm C / Qwen Vision LoRA)
             for mod in self.s2.modules():
                 if hasattr(mod, "base") and (hasattr(mod, "lora_a") or hasattr(mod, "lora_A")):
@@ -855,11 +1029,22 @@ class SpatialV2NavPolicy(nn.Module):
                 self.s2.frontend.depth_head.requires_grad_(True)
             if hasattr(self.s2.frontend, "pose_head") and self.s2.frontend.pose_head is not None:
                 self.s2.frontend.pose_head.requires_grad_(True)
+            if eff_freeze_vision:
+                _apply_freeze_qwen_vision_preserve_lora(self.s2)
         elif scope == "top_taps":
             for p in self.s2.parameters():
                 p.requires_grad = False
             if hasattr(self.s2.lm.model.visual, "merger"):
-                self.s2.lm.model.visual.merger.requires_grad_(True)
+                if eff_freeze_vision:
+                    for mod in self.s2.lm.model.visual.merger.modules():
+                        if hasattr(mod, "lora_a") and hasattr(mod, "lora_b"):
+                            mod.lora_a.requires_grad_(True)
+                            mod.lora_b.requires_grad_(True)
+                else:
+                    self.s2.lm.model.visual.merger.requires_grad_(True)
+                    for mod in self.s2.lm.model.visual.merger.modules():
+                        if hasattr(mod, "base") and (hasattr(mod, "lora_a") or hasattr(mod, "lora_A")):
+                            mod.base.requires_grad_(False)
             for lid in self.s2.vla_head_cfg.tap_layers:
                 for idx in (int(lid) - 2, int(lid) - 1):
                     if 0 <= idx < len(lm_text.layers):
@@ -942,13 +1127,15 @@ class SpatialV2NavPolicy(nn.Module):
             else self.s2.lm.model.language_model.embed_tokens.weight.dtype
         )
 
-        # 1. Right-align valid frames so `pmap_cam[:, -1]` is ALWAYS exact `step_t`, and zero masked slots
+        # 1. Right-align valid frames into fixed configured `history_frames` (NO rank-local trimming!)
+        #    so `pmap_cam[:, -1]` is ALWAYS exact `step_t` and all FSDP2 ranks share identical shapes.
         rgb_dev = rgb_history.to(device=device)
         fmask_dev = frame_mask.to(device=device, dtype=torch.bool)
         aligned_rgb, aligned_mask, timestamps = right_align_valid_history(
             rgb_dev,
             fmask_dev,
-            trim_leading_all_false=True,
+            trim_leading_all_false=False,
+            fixed_history_len=int(self.cfg.history_frames),
         )
         rgb_qwen, rgb_da3 = preprocess_rgb_for_spatial_v2(
             aligned_rgb,
@@ -958,7 +1145,7 @@ class SpatialV2NavPolicy(nn.Module):
             da3_size_hw=self.cfg.da3_size_hw,
         )
 
-        # 2. Tokenize prompt-only navigation instructions (P0.5 prompt mask)
+        # 2. Tokenize verified prompt-only navigation instructions (zero gold action/answer tokens; P0.5 prompt mask)
         input_ids, text_mask = self.tokenize_instructions(instructions, device=device)
 
         # 3. Single-checkpoint end-to-end forward through Qwen3.5 + Arm C + QMG + SE(3) slots + FactorizedNavActionHead
@@ -976,7 +1163,7 @@ class SpatialV2NavPolicy(nn.Module):
             batch=None,
             return_logits=False,
             return_action_distribution=True,
-            allow_full_prompt_slots=True,
+            allow_full_prompt_slots=True,  # Explicit opt-in: verified instruction-only prompt (zero gold tokens)
             action_exit_layer=eff_exit,
             run_aux_tap_heads=False,
         )
@@ -997,6 +1184,7 @@ class SpatialV2NavPolicy(nn.Module):
             "aux_polar": aux_polar,
             "nav_polar_subgoal": nav_polar_s2,
             "text_len": int(input_ids.shape[1]),
+            "aligned_history_len": int(aligned_rgb.shape[1]),
         }
         if return_s2_out:
             result["s2_out"] = s2_out
@@ -1124,6 +1312,8 @@ class SpatialV2NavPolicy(nn.Module):
         self.s2.nav_v1_cfg.stop_threshold = float(self.cfg.stop_threshold)
         self.s2.serving_cfg.action_exit_layer = self.cfg.action_exit_layer
         self.s2.fast_deltanet_cfg.backend = self.cfg.fast_deltanet_backend  # type: ignore[assignment]
+        self.cfg.freeze_qwen_vision = bool(self.cfg.freeze_qwen_vision or self.s2.freeze_qwen_vision)
+        self.cfg.nav_head_trained = bool(getattr(self.s2, "trained_subsystems", {}).get("vla", False))
 
         hf_tok = None if isinstance(self.tokenizer, _SurrogateHashTokenizer) else self.tokenizer
         export_info = _export_s2_consolidated_bundle(
@@ -1197,6 +1387,7 @@ def load_any_nav_policy_bundle(
     action_exit_layer: Optional[int] = None,
     offline: bool = True,
     verify_sha256: bool = True,
+    allow_untrained_nav_head: bool = False,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Auto-detect and cold-load either a Spatial-V2 Nav-VLA bundle or legacy `Qwen35NavPolicy` bundle offline."""
     if is_spatial_v2_bundle(bundle_dir):
@@ -1208,5 +1399,6 @@ def load_any_nav_policy_bundle(
             action_exit_layer=action_exit_layer,
             offline=offline,
             verify_sha256=verify_sha256,
+            allow_untrained_nav_head=allow_untrained_nav_head,
         )
     return load_nav_policy_bundle(bundle_dir=bundle_dir, device=device, param_dtype=param_dtype)

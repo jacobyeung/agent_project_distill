@@ -1,28 +1,33 @@
-"""End-to-End R2R-CE Navigation VLA Trainer (Single-GPU 2-28 Smoke & Orchard 4x H100 DeepSpeed ZeRO-3).
+"""End-to-End R2R-CE Navigation VLA Trainer (FSDP2 FP32-Master / BF16-Compute & Legacy DeepSpeed ZeRO-3).
 
-Trains `Qwen35NavPolicy` (`N0` base Qwen3.5-9B, `N1` step-544, or `V2` Spatial-V2)
+Trains `Qwen35NavPolicy` (`N0` base Qwen3.5-9B, `N1` step-544) or `SpatialV2NavPolicy` (`V2`)
 directly on strictly causal teacher-forced `R2R-CE` `train_10pct_s0` RGB trajectories
 using native action CE + optional auxiliary polar subgoal Huber loss.
 
-Zero external geometry/depth/click-solver processes. Enforces strict `fp32` on all 48
-Qwen3.5 `GatedDeltaNet` (`linear_attn.{A_log, norm.weight}`) tensors and exports one
+Zero external geometry/depth/click-solver processes. Enforces strict `fp32` on all 72
+Qwen3.5 `GatedDeltaNet` (`linear_attn.{A_log, dt_bias, norm.weight}`) tensors and exports one
 self-contained offline policy bundle verified by cold reload.
 """
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import math
 import os
 import random
 import time
+from dataclasses import asdict
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.distributed as dist
+from safetensors.torch import save_file as safetensors_save_file
 from torch.utils.data import DataLoader, DistributedSampler, Sampler, WeightedRandomSampler
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 
 from nav_dataset import (
     ACTION_NAMES,
@@ -37,6 +42,8 @@ from nav_policy import (
     EXPECTED_DELTANET_FP32_COUNT,
     NavPolicyConfig,
     Qwen35NavPolicy,
+    _SurrogateHashTokenizer,
+    _is_deltanet_fp32_param_name,
     load_nav_policy_bundle,
     save_nav_policy_bundle,
 )
@@ -59,6 +66,195 @@ def get_blocked_eval_scenes(manifest_path: Path) -> List[str]:
         if key in m.get("splits", {}):
             blocked.update(m["splits"][key].get("scene_ids", []))
     return sorted(blocked)
+
+
+def parse_excluded_scenes(exclude_scenes: str) -> List[str]:
+    """Parse comma-separated excluded scene IDs (treating empty string or 'NONE' as empty)."""
+    raw = [s.strip() for s in (exclude_scenes or "").split(",") if s.strip()]
+    return [s for s in raw if s.casefold() != "none"]
+
+
+def filter_excluded_scenes(shard_dir: str | Path, exclude_scenes: str) -> Tuple[Optional[List[str]], List[str]]:
+    """Compute `(allowed_scenes, excluded_scene_ids)` for `R2RCETrajectoryDataset` from shard `index.json`."""
+    excluded_raw = parse_excluded_scenes(exclude_scenes)
+    if not excluded_raw:
+        return None, []
+    extra_excluded = {s.casefold() for s in excluded_raw}
+    idx_raw = json.loads((Path(shard_dir) / "index.json").read_text(encoding="utf-8"))
+    all_shard_scenes = sorted({str(ep["scene"]) for ep in idx_raw["episodes"]})
+    allowed_scenes = [s for s in all_shard_scenes if s.casefold() not in extra_excluded]
+    return allowed_scenes, sorted(excluded_raw)
+
+
+def apply_qwen35_fsdp2(
+    policy: Qwen35NavPolicy,
+    mesh: Optional[object] = None,
+    reshard_after_forward: bool = True,
+) -> Dict[str, int]:
+    """Shard `Qwen35NavPolicy` using Spatial-V2's exact FP32-master / BF16-compute FSDP2 policy.
+
+    Protects all 72/72 `linear_attn.{A_log, dt_bias, norm.weight}` params, `linear_attn.conv1d`
+    (unsharded inside `linear_attn`'s FP32 FSDP group with BF16 activation compat hooks), and
+    rotary `inv_freq` buffers in strict FP32, while sharding all other modules under
+    `MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, cast_forward_inputs=False)`.
+    """
+    from spatial_v2.stage2_model import apply_fsdp2_mixed_precision
+
+    policy.enforce_gated_deltanet_fp32()
+    for name, buf in policy.named_buffers():
+        if name.endswith(
+            (
+                "rotary_emb.inv_freq",
+                "rotary_pos_emb.inv_freq",
+                "rotary_emb.original_inv_freq",
+                "rotary_pos_emb.original_inv_freq",
+            )
+        ) and buf.dtype != torch.float32:
+            buf.data = buf.data.float()
+    return apply_fsdp2_mixed_precision(
+        policy,
+        mesh=mesh,
+        reshard_after_forward=reshard_after_forward,
+    )
+
+
+def _detach_shared_storages(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Clone any tensor sharing storage (e.g., tied lm_head/embed_tokens) for safetensors compatibility."""
+    seen_ptrs: set[Tuple[int, Tuple[int, ...], torch.dtype]] = set()
+    clean: Dict[str, torch.Tensor] = {}
+    for k, t in state_dict.items():
+        t_cpu = t.detach().cpu().contiguous()
+        ptr_key = (int(t_cpu.untyped_storage().data_ptr()), tuple(t_cpu.shape), t_cpu.dtype)
+        if ptr_key in seen_ptrs:
+            t_cpu = t_cpu.clone()
+        else:
+            seen_ptrs.add(ptr_key)
+        clean[k] = t_cpu
+    return clean
+
+
+def _sha256_file(path: Path, chunk_bytes: int = 1 << 22) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(chunk_bytes), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def gather_qwen35_fsdp2_state_dict(policy: Qwen35NavPolicy) -> Dict[str, torch.Tensor]:
+    """Gather full CPU state dict across ALL FSDP2 ranks without deadlock."""
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+
+    opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+    raw_sd = get_model_state_dict(policy, options=opts)
+    out: Dict[str, torch.Tensor] = {}
+    for k, v in raw_sd.items():
+        t = v.full_tensor() if hasattr(v, "full_tensor") else v
+        out[k] = t.detach().cpu().contiguous()
+    return out
+
+
+def export_qwen35_bundle_from_state_dict(
+    policy_cfg: NavPolicyConfig,
+    lm_config: object,
+    tokenizer: object,
+    full_sd: Dict[str, torch.Tensor],
+    out_dir: str | Path,
+    export_dtype: torch.dtype,
+    extra_meta: Optional[Dict[str, object]] = None,
+) -> Tuple[Dict[str, object], Dict[str, torch.Tensor]]:
+    """Export a self-contained `Qwen35NavPolicy` bundle on rank 0 from an FSDP2 full state dict."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    fp32_manifest: Dict[str, str] = {}
+    state_dict: Dict[str, torch.Tensor] = {}
+    rotary_suffixes = (
+        "rotary_emb.inv_freq",
+        "rotary_pos_emb.inv_freq",
+        "rotary_emb.original_inv_freq",
+        "rotary_pos_emb.original_inv_freq",
+    )
+    for k, v in full_sd.items():
+        t = v.detach().cpu().contiguous()
+        if _is_deltanet_fp32_param_name(k):
+            if t.dtype != torch.float32:
+                raise RuntimeError(
+                    f"Exported GatedDeltaNet parameter {k!r} drifted to {t.dtype} before serialization!"
+                )
+            t = t.float()
+            fp32_manifest[k] = str(t.dtype)
+        elif k.endswith(rotary_suffixes) and t.is_floating_point():
+            t = t.float()
+        elif t.is_floating_point():
+            t = t.to(dtype=export_dtype)
+        state_dict[k] = t
+
+    if len(fp32_manifest) != EXPECTED_DELTANET_FP32_COUNT:
+        raise RuntimeError(
+            f"Expected {EXPECTED_DELTANET_FP32_COUNT} GatedDeltaNet fp32 tensors in gathered state dict, "
+            f"found {len(fp32_manifest)}."
+        )
+
+    clean_sd = _detach_shared_storages(state_dict)
+    weights_path = out_path / "policy_weights.safetensors"
+    tmp_weights = out_path / "policy_weights.safetensors.tmp"
+    safetensors_save_file(clean_sd, str(tmp_weights))
+    os.replace(tmp_weights, weights_path)
+
+    lm_config.save_pretrained(str(out_path / "lm_config"))  # type: ignore[attr-defined]
+    if not isinstance(tokenizer, _SurrogateHashTokenizer):
+        tokenizer.save_pretrained(str(out_path / "tokenizer"))  # type: ignore[attr-defined]
+    else:
+        (out_path / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (out_path / "tokenizer" / "surrogate_vocab.json").write_text(
+            json.dumps({"vocab_size": tokenizer.vocab_size}) + "\n",
+            encoding="utf-8",
+        )
+
+    cfg_dict = asdict(policy_cfg)
+    cfg_dict["tap_layers"] = list(policy_cfg.tap_layers)
+    cfg_dict["requires_teacher_files"] = False
+    (out_path / "nav_policy_config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+
+    weights_sha256 = _sha256_file(weights_path)
+    dtype_manifest: Dict[str, object] = {
+        "schema": "nav_e2e_vla_bundle_v1",
+        "requires_teacher_files": False,
+        "weights_file": weights_path.name,
+        "weights_bytes": weights_path.stat().st_size,
+        "weights_sha256": weights_sha256,
+        "gated_deltanet_fp32_count": len(fp32_manifest),
+        "gated_deltanet_fp32_tensors": fp32_manifest,
+        "extra_meta": extra_meta or {},
+    }
+    (out_path / "dtype_manifest.json").write_text(json.dumps(dtype_manifest, indent=2) + "\n", encoding="utf-8")
+    return dtype_manifest, clean_sd
+
+
+def _build_qwen35_from_state_dict(
+    policy_cfg: NavPolicyConfig,
+    lm_config: object,
+    tokenizer: object,
+    state_dict: Dict[str, torch.Tensor],
+    device: str | torch.device,
+    param_dtype: torch.dtype,
+) -> Qwen35NavPolicy:
+    """Build an in-memory reference `Qwen35NavPolicy` directly from a gathered state dict (no disk read)."""
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(param_dtype)
+        ref_lm = Qwen3_5ForConditionalGeneration(copy.deepcopy(lm_config))
+    finally:
+        torch.set_default_dtype(prev_dtype)
+    ref_policy = Qwen35NavPolicy(cfg=copy.deepcopy(policy_cfg), lm=ref_lm, tokenizer=tokenizer)
+    ref_policy.nav_head = ref_policy.nav_head.to(dtype=param_dtype)
+    ref_policy.enforce_gated_deltanet_fp32()
+    ref_policy.load_state_dict(state_dict, strict=True)
+    ref_policy.to(device=device)
+    ref_policy.enforce_gated_deltanet_fp32()
+    ref_policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+    return ref_policy
 
 
 def build_optimizer_param_groups(
@@ -339,6 +535,11 @@ def parse_args() -> argparse.Namespace:
         help="If >0 (e.g. 0.10), oversample STOP steps to target sampling probability without distorting turn vs forward ratios",
     )
     ap.add_argument("--trainable-scope", type=str, default="full", choices=["full", "top_taps", "head_only"])
+    ap.add_argument(
+        "--freeze-qwen-vision",
+        action="store_true",
+        help="Keep base Qwen3.5 vision encoder/merger frozen (while allowing any installed Vision LoRA adapters to train)",
+    )
     ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--lm-lr", type=float, default=2e-5)
     ap.add_argument("--frontend-lr", type=float, default=5e-5, help="Spatial-V2 Arm C frontend learning rate")
@@ -352,7 +553,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--verify-cold-reload", action="store_true")
     ap.add_argument("--tiny", action="store_true")
 
-    # Spatial-V2 FSDP2 + serving options (ignored for legacy N0/N1)
+    # FSDP2 (shared by qwen35 N0/N1 and spatial_v2 V2) + Spatial-V2 serving options
     ap.add_argument("--sharding", type=str, default="none", choices=["none", "fsdp2"])
     ap.add_argument(
         "--fast-deltanet-backend",
@@ -405,7 +606,7 @@ def main() -> None:
         import deepspeed
 
         deepspeed.init_distributed()
-    elif is_dist and not dist.is_initialized():
+    elif (is_dist or (use_fsdp2 and "MASTER_ADDR" in os.environ)) and not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
         dist.init_process_group(backend=backend)
         initialized_dist_here = True
@@ -414,6 +615,7 @@ def main() -> None:
 
     # 1. Build dataset with hard scene-leakage exclusion guard
     need_action_labels = bool(args.balanced_batch_quota or args.stop_oversample_prob > 0.0 or args.recovery_shard_dir)
+    excluded_scenes_list: List[str] = []
     if args.synthetic_data:
         dataset = SyntheticCausalNavDataset(
             num_samples=max(64, args.steps * args.batch_size * args.grad_accum),
@@ -426,11 +628,8 @@ def main() -> None:
         if not args.shard_dir:
             raise ValueError("Must pass --shard-dir for real R2R-CE training (or --synthetic-data for tests).")
         blocked_scenes = get_blocked_eval_scenes(args.split_manifest)
-        extra_excluded = {s.strip().casefold() for s in args.exclude_scenes.split(",") if s.strip()}
         # Filter out held-out train_cal_dev scenes via allowed_scenes while keeping eval splits strictly blocked
-        idx_raw = json.loads((Path(args.shard_dir) / "index.json").read_text(encoding="utf-8"))
-        all_shard_scenes = sorted({str(ep["scene"]) for ep in idx_raw["episodes"]})
-        allowed_scenes = [s for s in all_shard_scenes if s.casefold() not in extra_excluded] if extra_excluded else None
+        allowed_scenes, excluded_scenes_list = filter_excluded_scenes(args.shard_dir, args.exclude_scenes)
         extra_dirs = [args.recovery_shard_dir] if args.recovery_shard_dir else None
         dataset = R2RCETrajectoryDataset(
             shard_dir=args.shard_dir,
@@ -561,6 +760,7 @@ def main() -> None:
             action_exit_layer=args.action_exit_layer,
             fast_deltanet_backend=args.fast_deltanet_backend,
             detach_backbone=False,
+            freeze_qwen_vision=bool(args.freeze_qwen_vision),
             tiny=args.tiny,
         )
         policy, _s2_meta = SpatialV2NavPolicy.from_sealed_bundle(
@@ -573,7 +773,10 @@ def main() -> None:
             offline=True,
             verify_sha256=True,
         )
-        param_counts = policy.set_trainable_scope(args.trainable_scope)
+        param_counts = policy.set_trainable_scope(
+            args.trainable_scope,
+            freeze_qwen_vision=bool(args.freeze_qwen_vision),
+        )
         policy.enforce_gated_deltanet_fp32()
         fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
         if use_fsdp2:
@@ -596,8 +799,14 @@ def main() -> None:
         ds_engine = None
         optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
     else:
-        seed_everything(args.seed + rank)
-        param_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        # Under FSDP2, load FP32 master weights under identical seed across all ranks so newly initialized
+        # nav_head weights match before sharding and MixedPrecisionPolicy(param_dtype=bf16, reduce_dtype=fp32)
+        # keeps exact FP32 AdamW updates (matching Spatial-V2 v1.1!).
+        if use_fsdp2:
+            param_dtype = torch.float32
+        else:
+            seed_everything(args.seed + rank)
+            param_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
         cfg = NavPolicyConfig(
             backbone_type=args.backbone_type,
             arm_name=args.arm,
@@ -626,18 +835,38 @@ def main() -> None:
             gradient_checkpointing=args.gradient_checkpointing,
         )
         param_counts = policy.set_trainable_scope(args.trainable_scope)
+        if args.freeze_qwen_vision:
+            policy.lm.model.visual.requires_grad_(False)
+            param_counts = {
+                "total_params": sum(p.numel() for p in policy.parameters()),
+                "trainable_params": sum(p.numel() for p in policy.parameters() if p.requires_grad),
+            }
         policy.enforce_gated_deltanet_fp32()
         fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
 
-        param_groups = build_optimizer_param_groups(
-            policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
-        )
-
         ds_engine = None
         optimizer = None
-        if use_ds:
+        if use_fsdp2:
+            if not dist.is_initialized():
+                raise RuntimeError("--sharding fsdp2 requires distributed launch (torchrun with WORLD_SIZE >= 1).")
+            if device.type == "cuda":
+                policy.to(device=device)
+            apply_qwen35_fsdp2(policy)
+            fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            # Apply per-rank RNG offset ONLY after identical model construction & FSDP2 sharding
+            seed_everything(args.seed + rank)
+            param_groups = build_optimizer_param_groups(
+                policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
+            )
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
+        elif use_ds:
             import deepspeed
 
+            param_groups = build_optimizer_param_groups(
+                policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
+            )
             ds_cfg = json.loads(Path(args.deepspeed).read_text(encoding="utf-8"))
             ds_cfg["train_micro_batch_size_per_gpu"] = args.batch_size
             ds_cfg["gradient_accumulation_steps"] = args.grad_accum
@@ -652,6 +881,9 @@ def main() -> None:
         else:
             policy.to(device=device)
             policy.enforce_gated_deltanet_fp32()
+            param_groups = build_optimizer_param_groups(
+                policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
+            )
             optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
 
     if torch.cuda.is_available():
@@ -663,6 +895,9 @@ def main() -> None:
     metrics_path = args.out_dir / "metrics.jsonl"
     base_lrs = [float(g["lr"]) for g in optimizer.param_groups]
 
+    effective_freeze_qwen_vision = bool(
+        args.freeze_qwen_vision or (policy.cfg.freeze_qwen_vision if use_s2_bridge else False)
+    )
     if is_main:
         print(
             json.dumps(
@@ -674,11 +909,13 @@ def main() -> None:
                     "init_ckpt": args.init_ckpt,
                     "sharding": args.sharding,
                     "trainable_scope": args.trainable_scope,
+                    "freeze_qwen_vision": effective_freeze_qwen_vision,
                     "total_params": param_counts["total_params"],
                     "trainable_params": param_counts["trainable_params"],
                     "gated_deltanet_fp32_count": fp32_count,
                     "dataset_samples": len(dataset),
                     "dataset_scenes": len(dataset_scenes),
+                    "excluded_scenes": excluded_scenes_list,
                     "history_mode": args.history_mode,
                     "drop_prev_action": bool(args.drop_prev_action),
                     "proprio_mode": effective_proprio_mode,
@@ -851,10 +1088,90 @@ def main() -> None:
                 )
                 conf_win.fill(0)
 
-    # 4. Export consolidated offline single-checkpoint bundle
+    # 4. Export consolidated offline single-checkpoint bundle (capturing pre-export logits before export when verifying)
+    if ds_engine is None:
+        del optimizer
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     final_bundle_dir = args.out_dir / "final_bundle"
     bundle_manifest: Optional[dict] = None
+    qwen35_fsdp2_export_sd: Optional[Dict[str, torch.Tensor]] = None
+    qwen35_fsdp2_lm_cfg: Optional[object] = None
+    qwen35_fsdp2_tokenizer: Optional[object] = None
+    qwen35_fsdp2_export_dtype: torch.dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+
+    s2_probe_batch: Optional[Dict[str, object]] = None
+    s2_reload_dtype: torch.dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    s2_pre_logits: Optional[torch.Tensor] = None
+    s2_pre_stop: Optional[torch.Tensor] = None
+    s2_pre_polar: Optional[torch.Tensor] = None
+
     if use_s2_bridge:
+        if args.verify_cold_reload and ds_engine is None:
+            from spatial_v2_nav_bridge import SpatialV2NavPolicy, gather_s2_fsdp2_state_dict
+
+            policy.s2.nav_v1_cfg.stop_threshold = float(policy.cfg.stop_threshold)
+            policy.s2.serving_cfg.action_exit_layer = policy.cfg.action_exit_layer
+            policy.s2.fast_deltanet_cfg.backend = policy.cfg.fast_deltanet_backend  # type: ignore[assignment]
+
+            if is_main:
+                s2_probe_batch = nav_collate_fn([dataset[0]])
+
+            if use_fsdp2:
+                # Gather unsharded FP32 weights across ALL ranks BEFORE export and compute pre-export reference logits on rank 0
+                pre_export_sd = gather_s2_fsdp2_state_dict(policy)
+                if is_main:
+                    assert s2_probe_batch is not None
+                    ref_pol = SpatialV2NavPolicy.from_state_dict(
+                        s2_cfg_dict=policy.s2.export_config_dict(),
+                        nav_cfg=policy.cfg,
+                        tokenizer=policy.tokenizer,
+                        state_dict=pre_export_sd,
+                        device=device,
+                        param_dtype=s2_reload_dtype,
+                    )
+                    ref_pol.eval()
+                    with torch.no_grad(), torch.autocast(
+                        device_type=device.type,
+                        dtype=torch.bfloat16,
+                        enabled=(device.type == "cuda"),
+                    ):
+                        pre_out = ref_pol(
+                            rgb_history=s2_probe_batch["rgb_history"],
+                            frame_mask=s2_probe_batch["frame_mask"],
+                            instructions=s2_probe_batch["instructions"],
+                            proprio=s2_probe_batch["proprio"],
+                        )
+                    s2_pre_logits = pre_out["action_logits"].detach().float().cpu()
+                    s2_pre_stop = pre_out["stop_logit"].detach().float().cpu()
+                    s2_pre_polar = pre_out["aux_polar"].detach().float().cpu() if pre_out["aux_polar"] is not None else None
+                    del ref_pol
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                del pre_export_sd
+                if dist.is_initialized():
+                    dist.barrier()
+            else:
+                s2_reload_dtype = param_dtype
+                if is_main:
+                    assert s2_probe_batch is not None
+                    policy.eval()
+                    with torch.no_grad(), torch.autocast(
+                        device_type=device.type,
+                        dtype=torch.bfloat16,
+                        enabled=(device.type == "cuda"),
+                    ):
+                        pre_out = policy(
+                            rgb_history=s2_probe_batch["rgb_history"],
+                            frame_mask=s2_probe_batch["frame_mask"],
+                            instructions=s2_probe_batch["instructions"],
+                            proprio=s2_probe_batch["proprio"],
+                        )
+                    s2_pre_logits = pre_out["action_logits"].detach().float().cpu()
+                    s2_pre_stop = pre_out["stop_logit"].detach().float().cpu()
+                    s2_pre_polar = pre_out["aux_polar"].detach().float().cpu() if pre_out["aux_polar"] is not None else None
+
         bundle_manifest = policy.export_consolidated_bundle(
             final_bundle_dir,
             metrics=step_logs[-1] if step_logs else {},
@@ -865,6 +1182,7 @@ def main() -> None:
                 "arm": args.arm,
                 "steps": args.steps,
                 "trainable_scope": args.trainable_scope,
+                "freeze_qwen_vision": bool(policy.cfg.freeze_qwen_vision),
                 "final_loss": step_logs[-1]["loss"] if step_logs else None,
             },
             optimizer_steps=args.steps,
@@ -893,6 +1211,30 @@ def main() -> None:
             )
         if dist.is_initialized():
             dist.barrier()
+    elif use_fsdp2:
+        policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+        full_sd = gather_qwen35_fsdp2_state_dict(policy)
+        if is_main:
+            qwen35_fsdp2_lm_cfg = copy.deepcopy(policy.lm.config)
+            qwen35_fsdp2_tokenizer = policy.tokenizer
+            bundle_manifest, qwen35_fsdp2_export_sd = export_qwen35_bundle_from_state_dict(
+                policy_cfg=policy.cfg,
+                lm_config=qwen35_fsdp2_lm_cfg,
+                tokenizer=qwen35_fsdp2_tokenizer,
+                full_sd=full_sd,
+                out_dir=final_bundle_dir,
+                export_dtype=qwen35_fsdp2_export_dtype,
+                extra_meta={
+                    "arm": args.arm,
+                    "steps": args.steps,
+                    "trainable_scope": args.trainable_scope,
+                    "sharding": args.sharding,
+                    "final_loss": step_logs[-1]["loss"] if step_logs else None,
+                },
+            )
+        del full_sd
+        if dist.is_initialized():
+            dist.barrier()
     else:
         policy.enforce_gated_deltanet_fp32()
         policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
@@ -908,23 +1250,127 @@ def main() -> None:
         )
 
     # 5. Optional post-export cold-reload numerical parity check (verifies 0-teacher offline reload)
+    if (use_s2_bridge or use_fsdp2) and args.verify_cold_reload and ds_engine is None:
+        # Free live training model symmetrically on all ranks so rank 0 has full VRAM for isolated cold reload
+        del policy
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     cold_reload_receipt: Optional[dict] = None
     if is_main and args.verify_cold_reload and ds_engine is None:
-        if use_s2_bridge and use_fsdp2:
-            # Under FSDP2, verify isolated offline cold reload cleanly on rank 0 without collective skew
+        if use_s2_bridge:
             from spatial_v2_nav_bridge import SpatialV2NavPolicy
 
-            probe_batch = nav_collate_fn([dataset[0]])
-            reload_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+            assert s2_probe_batch is not None and s2_pre_logits is not None and s2_pre_stop is not None
             reloaded, rel_meta = SpatialV2NavPolicy.load_bundle(
                 final_bundle_dir,
-                device="cpu",
-                param_dtype=torch.float32,
+                device=device,
+                param_dtype=s2_reload_dtype,
                 offline=True,
                 verify_sha256=True,
+                allow_untrained_nav_head=(args.steps == 0),
             )
             reloaded.eval()
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                rel_out = reloaded(
+                    rgb_history=s2_probe_batch["rgb_history"],
+                    frame_mask=s2_probe_batch["frame_mask"],
+                    instructions=s2_probe_batch["instructions"],
+                    proprio=s2_probe_batch["proprio"],
+                )
+            rel_logits = rel_out["action_logits"].detach().float().cpu()
+            rel_stop = rel_out["stop_logit"].detach().float().cpu()
+            rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
+            del reloaded
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            logits_max_diff = float((s2_pre_logits - rel_logits).abs().max().item())
+            stop_max_diff = float((s2_pre_stop - rel_stop).abs().max().item())
+            polar_max_diff = (
+                float((s2_pre_polar - rel_polar).abs().max().item())
+                if (s2_pre_polar is not None and rel_polar is not None)
+                else 0.0
+            )
+            tol = 1e-5
+            cold_reload_receipt = {
+                "passed": (
+                    bool(torch.isfinite(rel_logits).all().item())
+                    and bool(torch.isfinite(rel_stop).all().item())
+                    and int(rel_meta["verified_fp32_count"]) == EXPECTED_DELTANET_FP32_COUNT
+                    and logits_max_diff < tol
+                    and stop_max_diff < tol
+                    and polar_max_diff < tol
+                ),
+                "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
+                "nav_head_trained": bool(rel_meta.get("nav_head_trained", False)),
+                "logits_max_abs_diff": logits_max_diff,
+                "stop_max_abs_diff": stop_max_diff,
+                "polar_max_abs_diff": polar_max_diff,
+                "parity_tolerance": tol,
+                "export_dtype": str(s2_reload_dtype),
+                "ref_logits": s2_pre_logits[0].tolist(),
+                "rel_logits": rel_logits[0].tolist(),
+            }
+            if not cold_reload_receipt["passed"]:
+                raise RuntimeError(f"Spatial-V2 pre/post-export cold-reload parity check failed: {cold_reload_receipt}")
+        elif use_fsdp2:
+            # Under FSDP2 for Qwen35NavPolicy: compare in-memory gathered full weights vs cold-reloaded bundle on rank 0
+            assert bundle_manifest is not None
+            assert qwen35_fsdp2_export_sd is not None
+            assert qwen35_fsdp2_lm_cfg is not None
+            assert qwen35_fsdp2_tokenizer is not None
+
+            weights_path = final_bundle_dir / str(bundle_manifest["weights_file"])
+            actual_sha = _sha256_file(weights_path)
+            if actual_sha != str(bundle_manifest["weights_sha256"]):
+                raise RuntimeError(
+                    f"Cold-reload SHA256 mismatch for {weights_path}: {actual_sha} != {bundle_manifest['weights_sha256']}"
+                )
+
+            probe_batch = nav_collate_fn([dataset[0]])
+            ref_policy = _build_qwen35_from_state_dict(
+                policy_cfg=cfg,
+                lm_config=qwen35_fsdp2_lm_cfg,
+                tokenizer=qwen35_fsdp2_tokenizer,
+                state_dict=qwen35_fsdp2_export_sd,
+                device=device,
+                param_dtype=qwen35_fsdp2_export_dtype,
+            )
+            ref_policy.eval()
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                ref_out = ref_policy(
+                    rgb_history=probe_batch["rgb_history"],
+                    frame_mask=probe_batch["frame_mask"],
+                    instructions=probe_batch["instructions"],
+                    proprio=probe_batch["proprio"],
+                )
+            ref_logits = ref_out["action_logits"].detach().float().cpu()
+            ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
+            del ref_policy
+            qwen35_fsdp2_export_sd = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            reloaded, rel_meta = load_nav_policy_bundle(
+                final_bundle_dir,
+                device=device,
+                param_dtype=qwen35_fsdp2_export_dtype,
+            )
+            reloaded.eval()
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
                 rel_out = reloaded(
                     rgb_history=probe_batch["rgb_history"],
                     frame_mask=probe_batch["frame_mask"],
@@ -932,16 +1378,33 @@ def main() -> None:
                     proprio=probe_batch["proprio"],
                 )
             rel_logits = rel_out["action_logits"].detach().float().cpu()
-            cold_reload_receipt = {
-                "passed": bool(torch.isfinite(rel_logits).all().item()),
-                "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
-                "offline_cold_reload_only": True,
-                "rel_logits": rel_logits[0].tolist(),
-                "reload_dtype_note": str(reload_dtype),
-            }
+            rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
             del reloaded
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            logits_max_diff = float((ref_logits - rel_logits).abs().max().item())
+            polar_max_diff = (
+                float((ref_polar - rel_polar).abs().max().item())
+                if (ref_polar is not None and rel_polar is not None)
+                else 0.0
+            )
+            cold_reload_receipt = {
+                "passed": (
+                    bool(torch.isfinite(rel_logits).all().item())
+                    and int(rel_meta["verified_fp32_count"]) == EXPECTED_DELTANET_FP32_COUNT
+                    and logits_max_diff < 1e-6
+                    and polar_max_diff < 1e-6
+                ),
+                "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
+                "logits_max_abs_diff": logits_max_diff,
+                "polar_max_abs_diff": polar_max_diff,
+                "export_dtype": str(qwen35_fsdp2_export_dtype),
+                "ref_logits": ref_logits[0].tolist(),
+                "rel_logits": rel_logits[0].tolist(),
+            }
             if not cold_reload_receipt["passed"]:
-                raise RuntimeError(f"Cold-reload finiteness check failed: {cold_reload_receipt}")
+                raise RuntimeError(f"FSDP2 Qwen35 cold-reload parity check failed: {cold_reload_receipt}")
         else:
             policy.eval()
             probe_batch = nav_collate_fn([dataset[0]])
@@ -960,23 +1423,11 @@ def main() -> None:
             ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
 
             # Free live training model before cold reload to prove cold start & keep VRAM low
-            del optimizer
             del policy
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-            if use_s2_bridge:
-                from spatial_v2_nav_bridge import SpatialV2NavPolicy
-
-                reloaded, rel_meta = SpatialV2NavPolicy.load_bundle(
-                    final_bundle_dir,
-                    device=device,
-                    param_dtype=param_dtype,
-                    offline=True,
-                    verify_sha256=True,
-                )
-            else:
-                reloaded, rel_meta = load_nav_policy_bundle(final_bundle_dir, device=device, param_dtype=param_dtype)
+            reloaded, rel_meta = load_nav_policy_bundle(final_bundle_dir, device=device, param_dtype=param_dtype)
             reloaded.eval()
             with torch.no_grad(), torch.autocast(
                 device_type=device.type,
@@ -1019,9 +1470,11 @@ def main() -> None:
             "init_ckpt": args.init_ckpt,
             "sharding": args.sharding,
             "trainable_scope": args.trainable_scope,
+            "freeze_qwen_vision": effective_freeze_qwen_vision,
             "steps": args.steps,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
+            "world_size": world_size,
             "global_batch_size": args.batch_size * args.grad_accum * world_size,
             "lm_lr": args.lm_lr,
             "frontend_lr": args.frontend_lr if use_s2_bridge else None,
@@ -1038,6 +1491,7 @@ def main() -> None:
             "balanced_quota": balanced_quota_info,
             "stop_oversample": stop_oversample_info,
             "action_class_weights": action_class_weights_info,
+            "excluded_scenes": excluded_scenes_list,
             "seed": args.seed,
             "nonfinite_steps": nonfinite_steps,
             "total_params": param_counts["total_params"],

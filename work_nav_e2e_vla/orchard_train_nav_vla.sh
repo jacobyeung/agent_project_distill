@@ -14,21 +14,22 @@
 #SBATCH --error=/tmp/a15_cot_apnav_%j.err
 # ==============================================================================
 # Orchard 4x H100 80GB Launcher for Native End-to-End R2R-CE Navigation VLA
-# (DeepSpeed ZeRO-3 bf16, sub_group_size=1e9, stage3_gather_16bit_weights_on_model_save=true)
+# (Default: PyTorch FSDP2 FP32-master / BF16-compute, 72/72 FP32 GatedDeltaNet,
+#  --verify-cold-reload, leak-free EXCLUDE_SCENES train_cal_dev holdout;
+#  Legacy opt-in: SHARDING=deepspeed for DeepSpeed ZeRO-3 bf16)
 #
-# Matches proven vla_libero Job 176685 stability & storage hygiene recipe:
+# Matches Spatial-V2 v1.1 (orchard_nav_s2_launch.sh) sharding, precision & hygiene:
 #   - All staging, caches, and checkpoints strictly on compute-node /tmp (>=250 GiB free)
-#   - Zero /home or /project cache writes
+#   - Zero /home or /project cache/artifact writes
 #   - Consolidated offline single-checkpoint bundle uploaded to GCS before /tmp teardown
 #
 # Usage:
-#   # N0 (base Qwen3.5-9B):
-#   sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2000 17
-#   # N1 (step-544, heads dropped, artifact SHA verified):
-#   sbatch -J a15_cot_apnav02 orchard_train_nav_vla.sh N1 2000 17
-#   # V2 (Spatial-V2 consolidated GCS bundle):
-#   V2_GCS_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/<RUN>/final_bundle \
-#     sbatch -J a15_cot_apnav03 orchard_train_nav_vla.sh V2 2000 17
+#   # N0 (base Qwen3.5-9B, FSDP2 default):
+#   sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
+#   # N1 (step-544, heads dropped, artifact SHA verified, FSDP2 default):
+#   sbatch -J a15_cot_apnav02 orchard_train_nav_vla.sh N1 2500 17
+#   # Legacy DeepSpeed ZeRO-3 opt-in:
+#   SHARDING=deepspeed sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
 # ==============================================================================
 
 set -euo pipefail
@@ -36,6 +37,10 @@ set -euo pipefail
 ARM="${1:-N0}"
 STEPS="${2:-2500}"
 SEED="${3:-17}"
+
+NGPUS="${NGPUS:-4}"
+SHARDING="${SHARDING:-fsdp2}"
+EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
 
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"     # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
@@ -78,12 +83,14 @@ export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
 export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
 export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/project/community/jjyeung/gcloud}"
 export TOKENIZERS_PARALLELISM=false
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
 export OMP_NUM_THREADS=8
 export NCCL_DEBUG=WARN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
 
-echo "[$(date -u +%FT%TZ)] Starting Nav E2E VLA on $(hostname -s) job=${JOB_TAG} arm=${ARM} steps=${STEPS} seed=${SEED}"
+echo "[$(date -u +%FT%TZ)] Starting Nav E2E VLA on $(hostname -s) job=${JOB_TAG} arm=${ARM} sharding=${SHARDING} steps=${STEPS} seed=${SEED} exclude_scenes=${EXCLUDE_SCENES}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv
 df -h /tmp
 
@@ -169,10 +176,18 @@ case "${ARM}" in
     ;;
 esac
 
-# 5. Launch 4x H100 DeepSpeed ZeRO-3 bf16 training
+# 5. Launch 4x H100 training (default: PyTorch FSDP2 FP32-master/BF16-compute; legacy opt-in: SHARDING=deepspeed)
 CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 export PYTHONPATH="${CODE_DIR}:$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
-DEEPSPEED_BIN="${DEEPSPEED_BIN:-$(command -v deepspeed)}"
+
+ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
+if [ -d "${ENV_BIN}" ]; then
+  export PATH="${ENV_BIN}:${PATH}"
+fi
+PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
+if [ ! -x "${PYTHON_BIN}" ]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
 
 EXTRA_FLAGS=()
 if [ "${FACTORIZED_STOP_HEAD}" = "1" ]; then
@@ -197,11 +212,34 @@ fi
 if [ "${STOP_OVERSAMPLE_PROB}" != "0" ] && [ "${STOP_OVERSAMPLE_PROB}" != "0.0" ] && [ -z "${BALANCED_BATCH_QUOTA}" ]; then
   EXTRA_FLAGS+=(--stop-oversample-prob "${STOP_OVERSAMPLE_PROB}")
 fi
-if [ -n "${EXCLUDE_SCENES:-}" ]; then
+if [ -n "${EXCLUDE_SCENES:-}" ] && [ "${EXCLUDE_SCENES^^}" != "NONE" ]; then
   EXTRA_FLAGS+=(--exclude-scenes "${EXCLUDE_SCENES}")
 fi
 
-"${DEEPSPEED_BIN}" --num_gpus="${NGPUS:-4}" --master_port=29527 \
+if [ "${SHARDING}" = "fsdp2" ]; then
+  TORCHRUN_BIN="${TORCHRUN_BIN:-${ENV_BIN}/torchrun}"
+  if [ -x "${TORCHRUN_BIN}" ]; then
+    LAUNCH_CMD=("${TORCHRUN_BIN}" --nproc_per_node="${NGPUS}" --master_port=29527)
+  elif command -v torchrun >/dev/null 2>&1; then
+    LAUNCH_CMD=("$(command -v torchrun)" --nproc_per_node="${NGPUS}" --master_port=29527)
+  else
+    LAUNCH_CMD=("${PYTHON_BIN}" -m torch.distributed.run --nproc_per_node="${NGPUS}" --master_port=29527)
+  fi
+  SHARDING_FLAGS=(--sharding fsdp2 --verify-cold-reload)
+elif [ "${SHARDING}" = "deepspeed" ]; then
+  DEEPSPEED_BIN="${DEEPSPEED_BIN:-${ENV_BIN}/deepspeed}"
+  if [ ! -x "${DEEPSPEED_BIN}" ]; then
+    DEEPSPEED_BIN="$(command -v deepspeed)"
+  fi
+  LAUNCH_CMD=("${DEEPSPEED_BIN}" --num_gpus="${NGPUS}" --master_port=29527)
+  SHARDING_FLAGS=(--deepspeed "${CODE_DIR}/ds_z3_nav.json")
+else
+  echo "REFUSED: unknown SHARDING=${SHARDING} (expected fsdp2|deepspeed)" >&2
+  exit 4
+fi
+
+rc=0
+"${LAUNCH_CMD[@]}" \
   "${CODE_DIR}/train_nav_vla.py" \
   --arm "${ARM}" \
   --backbone-type "${BACKBONE_TYPE}" \
@@ -209,7 +247,7 @@ fi
   --shard-dir "${SHARD_DIR}" \
   --split-manifest "${CODE_DIR}/manifests/r2rce_g4_split_manifest.json" \
   --out-dir "${OUT_DIR}" \
-  --deepspeed "${CODE_DIR}/ds_z3_nav.json" \
+  "${SHARDING_FLAGS[@]}" \
   --trainable-scope full \
   --gradient-checkpointing \
   --steps "${STEPS}" \
@@ -225,9 +263,7 @@ fi
   --action-weight-cap "${ACTION_WEIGHT_CAP}" \
   "${EXTRA_FLAGS[@]}" \
   --warmup-steps "${WARMUP_STEPS}" \
-  --seed "${SEED}"
-
-rc=$?
+  --seed "${SEED}" || rc=$?
 
 # 6. Upload consolidated offline bundle + logs to GCS before Slurm tears down /tmp
 if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
