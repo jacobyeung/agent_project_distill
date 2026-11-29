@@ -843,3 +843,30 @@ def test_real_stage3_bundle_load_adapter_bf16_and_one_item(tmp_path, monkeypatch
 
     rec = E.cmd_run(args)  # full CLI path: verify -> collect -> preflight -> load_adapter -> eval -> receipt
     assert rec["model_source"] == "bundle" and rec["n_shard_items"] == 1
+
+
+def _call_from_fake_triton(argv: List[str]) -> None:
+    """Run `subprocess.Popen(argv)` from a frame whose filename contains `/triton/`."""
+    code = compile("import subprocess\np = subprocess.Popen(argv, stdout=subprocess.PIPE)\np.communicate()\n",
+                   "/site-packages/triton/runtime/build.py", "exec")
+    exec(code, {"argv": argv})
+
+
+def test_guard_allows_triton_toolchain_subprocess():
+    with E.NoExternalCallsGuard() as guard:
+        _call_from_fake_triton(["gcc", "--version"])
+    assert len(guard.toolchain_calls) == 1 and "gcc" in guard.toolchain_calls[0]
+    assert guard.tool_calls == [] and guard.violations == []
+    # A non-toolchain binary is still blocked even from a triton frame.
+    with E.NoExternalCallsGuard() as guard2:
+        with pytest.raises(E.ZeroToolViolation):
+            _call_from_fake_triton(["bash", "-c", "echo hi"])
+    assert guard2.toolchain_calls == [] and len(guard2.violations) == 1
+
+
+@pytest.mark.parametrize("argv", [["ptxas", "--version"], ["gcc", "--version"], ["bash", "-c", "echo hi"]])
+def test_guard_blocks_non_triton_subprocess(argv):
+    with E.NoExternalCallsGuard() as guard:
+        with pytest.raises(E.ZeroToolViolation):
+            subprocess.Popen(argv)
+    assert guard.toolchain_calls == [] and len(guard.violations) == 1

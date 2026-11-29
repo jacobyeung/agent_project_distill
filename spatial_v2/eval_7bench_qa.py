@@ -37,6 +37,7 @@ import struct
 import subprocess
 import sys
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -123,9 +124,33 @@ class NoExternalCallsGuard:
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = enabled
         self.violations: List[str] = []
+        self.tool_calls: List[str] = []
+        self.toolchain_calls: List[str] = []
         self._orig_popen_init: Optional[Callable[..., Any]] = None
         self._orig_connect: Optional[Callable[..., Any]] = None
         self._orig_connect_ex: Optional[Callable[..., Any]] = None
+
+    _TOOLCHAIN_BINARIES = frozenset(
+        {"ptxas", "cuobjdump", "nvdisasm", "gcc", "g++", "cc", "clang", "ld", "ldconfig"}
+    )
+
+    @classmethod
+    def _is_triton_toolchain_call(cls, args: Any) -> bool:
+        """True only for a compiler-toolchain binary spawned from a call stack that includes the triton package."""
+        try:
+            if isinstance(args, (str, bytes, os.PathLike)):
+                first = os.fsdecode(args).split()[0] if os.fsdecode(args).strip() else ""
+            else:
+                first = os.fsdecode(list(args)[0])
+        except Exception:
+            return False
+        if not first:
+            return False
+        base = os.path.basename(first)
+        norm = first.replace("\\", "/")
+        if base not in cls._TOOLCHAIN_BINARIES and "triton/backends/" not in norm:
+            return False
+        return any("/triton/" in f.filename or "\\triton\\" in f.filename for f in traceback.extract_stack())
 
     def __enter__(self) -> "NoExternalCallsGuard":
         if not self.enabled:
@@ -135,8 +160,14 @@ class NoExternalCallsGuard:
         self._orig_connect = socket.socket.connect
         self._orig_connect_ex = socket.socket.connect_ex
 
+        orig_popen_init = self._orig_popen_init
+
         def _popen_block(popen_self: Any, *a: Any, **k: Any) -> None:
-            guard.violations.append(f"subprocess:{a[0] if a else k.get('args')!r}")
+            args = a[0] if a else k.get("args")
+            if guard._is_triton_toolchain_call(args):
+                guard.toolchain_calls.append(f"subprocess:{args!r}")
+                return orig_popen_init(popen_self, *a, **k)
+            guard.violations.append(f"subprocess:{args!r}")
             raise ZeroToolViolation("External subprocess spawned during zero-tool generation")
 
         def _connect_block(sock_self: socket.socket, address: Any) -> Any:
