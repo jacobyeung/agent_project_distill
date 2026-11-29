@@ -1,10 +1,12 @@
-"""Single-checkpoint zero-tool official spatial QA evaluator for the 7 Spatial-V2 benchmarks.
+"""Single-checkpoint zero-tool official spatial QA evaluator for the Spatial-V2 benchmarks.
 
-Benchmarks: `vsi5130`, `revsi999`, `vsti450`, `resti_clean`, `dsi`, `egoexo4d_2ab`, `hd_epic`.
+Benchmarks: `vsi5130`, `revsi999`, `vsti450`, `resti_clean`, `dsi`, `egoexo4d_2ab`, `hd_epic`, `dev_twins`.
 
 Subcommands:
   prepare   Convert one raw benchmark file (JSON list / JSONL / parquet) into the normalized JSONL schema.
-  run       Evaluate one sealed consolidated bundle on one shard (`--shard-idx/--num-shards`).
+  run       Evaluate one sealed consolidated bundle (`--bundle-dir`) or one vanilla HF VLM baseline
+            (`--hf-baseline-dir`, e.g. B0 = Qwen3.5-9B) on one shard (`--shard-idx/--num-shards`). Both paths
+            share the media resolver, view selection, prompt text, runtime guard, parser, and scorer.
   merge     Merge shard receipts into exact per-benchmark and per-category tables (`--merge-shards` alias).
 
 Normalized item schema (one JSON object per line in `<data-root>/<benchmark>.jsonl`):
@@ -56,6 +58,8 @@ BENCHMARKS: Dict[str, Dict[str, Any]] = {
     "dsi": {"expected_count": 1000, "require_lineage": False, "macro_over_categories": True},
     "egoexo4d_2ab": {"expected_count": 205, "require_lineage": False, "macro_over_categories": True},
     "hd_epic": {"expected_count": None, "require_lineage": False, "macro_over_categories": True},
+    # K1 dev twins (media: `canonical_scene` -> k1_stage2_bundle.tar `manifest_train_clean.json` + `frames/`).
+    "dev_twins": {"expected_count": 1081, "require_lineage": False, "macro_over_categories": True},
 }
 ALL_BENCHMARKS: Tuple[str, ...] = tuple(BENCHMARKS.keys())
 
@@ -126,6 +130,7 @@ class NoExternalCallsGuard:
         self.violations: List[str] = []
         self.tool_calls: List[str] = []
         self.toolchain_calls: List[str] = []
+        self.toolchain_binaries: List[str] = []
         self._orig_popen_init: Optional[Callable[..., Any]] = None
         self._orig_connect: Optional[Callable[..., Any]] = None
         self._orig_connect_ex: Optional[Callable[..., Any]] = None
@@ -133,6 +138,16 @@ class NoExternalCallsGuard:
     _TOOLCHAIN_BINARIES = frozenset(
         {"ptxas", "cuobjdump", "nvdisasm", "gcc", "g++", "cc", "clang", "ld", "ldconfig"}
     )
+
+    @staticmethod
+    def _argv0_basename(args: Any) -> str:
+        try:
+            if isinstance(args, (str, bytes, os.PathLike)):
+                txt = os.fsdecode(args).strip()
+                return os.path.basename(txt.split()[0]) if txt else ""
+            return os.path.basename(os.fsdecode(list(args)[0]))
+        except Exception:
+            return ""
 
     @classmethod
     def _is_triton_toolchain_call(cls, args: Any) -> bool:
@@ -166,6 +181,7 @@ class NoExternalCallsGuard:
             args = a[0] if a else k.get("args")
             if guard._is_triton_toolchain_call(args):
                 guard.toolchain_calls.append(f"subprocess:{args!r}")
+                guard.toolchain_binaries.append(guard._argv0_basename(args))
                 return orig_popen_init(popen_self, *a, **k)
             guard.violations.append(f"subprocess:{args!r}")
             raise ZeroToolViolation("External subprocess spawned during zero-tool generation")
@@ -708,6 +724,9 @@ class ZeroToolAdapter:
         self.builder_kwargs = dict(builder_kwargs or {})
         self.is_mock = bool(getattr(model, "is_mock", False))
         self.last_media_meta: Optional[Dict[str, Any]] = None
+        self.toolchain_binaries: List[str] = []
+
+    model_source = property(lambda self: "mock" if self.is_mock else "bundle")
 
     def eval_state(self) -> Dict[str, Any]:
         training = bool(getattr(self.model, "training", False))
@@ -738,6 +757,7 @@ class ZeroToolAdapter:
             wall_ms = (time.perf_counter() - t0) * 1000.0
         if guard.violations:
             raise ZeroToolViolation(f"Runtime guard violations: {guard.violations}")
+        self.toolchain_binaries.extend(guard.toolchain_binaries)
         texts = out.get("texts") if isinstance(out, dict) else None
         if texts:
             text = str(texts[0])
@@ -766,6 +786,321 @@ def _cuda_sync_fn(device: Any) -> Callable[[], None]:
         except Exception:  # pragma: no cover
             pass
     return lambda: None
+
+
+# ---------------------------------------------------------------------------------------------------
+# Vanilla HF VLM baseline (B0 = Qwen3.5-9B) on the same media, views, prompt text, guard, and scorer
+# ---------------------------------------------------------------------------------------------------
+
+HF_IDENTITY_FILES = ("config.json", "generation_config.json", "model.safetensors.index.json", "preprocessor_config.json",
+                     "video_preprocessor_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json",
+                     "chat_template.jinja", "chat_template.json", "vocab.json", "merges.txt")
+HF_THINK_MODES = ("nothink", "strip")
+
+
+def _infer_hf_model_id(hf_dir: Path) -> Tuple[Optional[str], Optional[str]]:
+    """`.../models--Org--Name/snapshots/<rev>` -> (`Org/Name`, `<rev>`); otherwise (None, None)."""
+    parts = hf_dir.parts
+    for i, part in enumerate(parts):
+        if part.startswith("models--") and i + 2 < len(parts) and parts[i + 1] == "snapshots":
+            return part[len("models--"):].replace("--", "/"), parts[i + 2]
+    return None, None
+
+
+def describe_hf_baseline(hf_dir: str | Path, model_id: Optional[str] = None) -> Dict[str, Any]:
+    """Fail-closed static checks on a local HF VLM directory; returns the receipt identity block.
+
+    `hf_baseline_identity_sha256` hashes the (name, sha256) of every present identity file (config, index,
+    processor, tokenizer, chat template); weight shards are identified by name + size + the index hash.
+    """
+    d = Path(hf_dir)
+    cfg_p = d / "config.json"
+    if not cfg_p.is_file():
+        raise BundleVerificationError(f"HF baseline dir {d} lacks config.json")
+    cfg = json.loads(cfg_p.read_text())
+    if cfg.get("auto_map"):
+        raise BundleVerificationError(f"HF baseline {d} needs remote code (auto_map); refusing")
+    idx_p = d / "model.safetensors.index.json"
+    if idx_p.is_file():
+        shards = sorted(set(json.loads(idx_p.read_text()).get("weight_map", {}).values()))
+    else:
+        shards = sorted(p.name for p in d.glob("*.safetensors"))
+    if not shards:
+        raise BundleVerificationError(f"HF baseline {d} has no safetensors weights")
+    missing = [s for s in shards if not (d / s).is_file()]
+    if missing:
+        raise BundleVerificationError(f"HF baseline {d} is missing weight shards {missing[:3]}")
+    files = {n: sha256_file(d / n) for n in HF_IDENTITY_FILES if (d / n).is_file()}
+    if not any(n in files for n in ("tokenizer.json", "tokenizer_config.json")):
+        raise BundleVerificationError(f"HF baseline {d} has no tokenizer files")
+    h = hashlib.sha256()
+    for n in sorted(files):
+        h.update(f"{n}\t{files[n]}\n".encode())
+    sizes = {s: (d / s).stat().st_size for s in shards}
+    for s in shards:
+        h.update(f"{s}\t{sizes[s]}\n".encode())
+    inferred_id, revision = _infer_hf_model_id(d if "snapshots" in d.parts else d.resolve())
+    return {
+        "hf_baseline_dir": str(d),
+        "hf_model_id": model_id or inferred_id or cfg.get("_name_or_path") or d.name,
+        "hf_revision": revision,
+        "architectures": cfg.get("architectures"),
+        "model_type": cfg.get("model_type"),
+        "hf_baseline_config_sha256": files["config.json"],
+        "hf_identity_files_sha256": files,
+        "weight_shards": sizes,
+        "weights_bytes": int(sum(sizes.values())),
+        "hf_baseline_identity_sha256": h.hexdigest(),
+        "external_tool_calls_at_inference": False,
+    }
+
+
+class HFBaselineAdapter:
+    """Zero-tool adapter for a vanilla HF VLM (`AutoModelForImageTextToText` + `AutoProcessor`).
+
+    Per item: `stage3_data.select_zero_tool_eval_views` (the bundle builder's resolver, 32-anchor grid,
+    transforms, view selection, and prompt text) -> the selected views as PIL images resized like the bundle's
+    `rgb_qwen` pixels -> one user turn `[image] * num_views + prompt` through the processor's chat template ->
+    greedy `generate` inside the same `NoExternalCallsGuard`.
+    """
+
+    is_mock = False
+    model_source = "hf_baseline"
+
+    def __init__(self, model: Any, processor: Any, hf_info: Mapping[str, Any], device: Any = "cpu",
+                 media_root: Optional[str] = None, max_new_tokens: int = 32, runtime_guard: bool = True,
+                 builder_kwargs: Optional[Mapping[str, Any]] = None, image_hw: Tuple[int, int] = (320, 320),
+                 think_mode: str = "nothink") -> None:
+        if think_mode not in HF_THINK_MODES:
+            raise ValueError(f"think_mode must be one of {HF_THINK_MODES}, got {think_mode!r}")
+        self.model = model
+        self.processor = processor
+        self.hf_info = dict(hf_info)
+        self.device = device
+        self.media_root = media_root
+        self.max_new_tokens = int(max_new_tokens)
+        self.runtime_guard = runtime_guard
+        self.builder_kwargs = dict(builder_kwargs or {})
+        self.image_hw = (int(image_hw[0]), int(image_hw[1]))
+        self.think_mode = think_mode
+        self.last_media_meta: Optional[Dict[str, Any]] = None
+        self.last_rendered_text: Optional[str] = None
+        self.toolchain_binaries: List[str] = []
+
+    def eval_state(self) -> Dict[str, Any]:
+        if bool(getattr(self.model, "training", False)):
+            raise RuntimeError("HF baseline model is in train() mode at eval")
+        return {"model_training": False, "whole_vis_mask_eval": None}
+
+    def generation_settings(self) -> Dict[str, Any]:
+        return {"do_sample": False, "num_beams": 1, "max_new_tokens": self.max_new_tokens, "image_hw": list(self.image_hw),
+                "think_mode": self.think_mode, "images_per_item": int(self.builder_kwargs.get("num_views", 16)),
+                "processor_impl": processor_impl_name(self.processor)}
+
+    def render_chat(self, prompt: str, n_images: int) -> str:
+        """One user turn (`n_images` images, then the prompt text) + generation prompt.
+
+        `nothink`: the template's `enable_thinking=False` stub (`<think>\n\n</think>\n\n`, Qwen's documented
+        non-thinking mode). `strip`: the bundle's training prefix (trailing think stub removed, as in
+        `stage3_data.render_zero_tool_user_prefix`).
+        """
+        content = [{"type": "image"} for _ in range(n_images)] + [{"type": "text", "text": str(prompt).strip()}]
+        msgs = [{"role": "user", "content": content}]
+        kw: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+        if self.think_mode == "nothink":
+            kw["enable_thinking"] = False
+        text = str(self.processor.apply_chat_template(msgs, **kw))
+        if self.think_mode == "strip":
+            text = re.sub(r"<think>\s*(?:</think>\s*)?$", "", text)
+        return text
+
+    def build_inputs(self, model_input: Mapping[str, Any]) -> Dict[str, Any]:
+        from .stage3_data import load_selected_view_images, select_zero_tool_eval_views, zero_tool_eval_media_meta
+
+        bk = {"num_views": 16, "num_anchor_frames": 32, "timestamp_mode": "anchor_norm", **self.builder_kwargs}
+        views = select_zero_tool_eval_views(dict(model_input), media_root=self.media_root, num_views=int(bk["num_views"]),
+                                            num_anchor_frames=int(bk["num_anchor_frames"]), timestamp_mode=str(bk["timestamp_mode"]))
+        images = load_selected_view_images(views, self.image_hw[0], self.image_hw[1])
+        text = self.render_chat(views["prompt"], len(images))
+        assert_zero_tool_text(text, where=f"rendered prompt {model_input.get('qid')}")
+        try:
+            enc = dict(self.processor(text=[text], images=images, return_tensors="pt", return_mm_token_type_ids=True))
+        except TypeError:
+            enc = dict(self.processor(text=[text], images=images, return_tensors="pt"))
+        if "mm_token_type_ids" not in enc:  # M-RoPE needs it (5.3 silently drops to 1-D positions without it)
+            import torch
+
+            ids = enc["input_ids"]
+            tok = getattr(self.processor, "tokenizer", self.processor)
+            mm = torch.zeros_like(ids)
+            mm[ids == int(tok.convert_tokens_to_ids("<|image_pad|>"))] = 1
+            enc["mm_token_type_ids"] = mm
+        meta = zero_tool_eval_media_meta(dict(model_input), views, str(bk["timestamp_mode"]))
+        meta["frame_indices"] = list(views["sel"])
+        return {"enc": enc, "text": text, "prompt": views["prompt"], "meta": meta}
+
+    def generate(self, model_input: Mapping[str, Any], slot_intervention_mode: str = "none", seed: int = 0) -> GenerationResult:
+        if slot_intervention_mode != "none":
+            raise ValueError("HF baseline has no slots; only slot_intervention_mode='none' is defined")
+        assert_no_gold_in_model_input(model_input)
+        built = self.build_inputs(model_input)
+        self.last_media_meta = built["meta"]
+        self.last_rendered_text = built["text"]
+        enc = built["enc"]
+        model_dtype = getattr(self.model, "dtype", None)
+        inputs: Dict[str, Any] = {}
+        for k, v in dict(enc).items():
+            if hasattr(v, "to"):
+                v = v.to(self.device)
+                if model_dtype is not None and hasattr(v, "is_floating_point") and v.is_floating_point():
+                    v = v.to(model_dtype)
+            inputs[k] = v
+        n_in = int(inputs["input_ids"].shape[-1])
+        sync = _cuda_sync_fn(self.device)
+        import torch
+
+        with NoExternalCallsGuard(self.runtime_guard) as guard, torch.inference_mode():
+            sync()
+            t0 = time.perf_counter()
+            out = self.model.generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=self.max_new_tokens)
+            sync()
+            wall_ms = (time.perf_counter() - t0) * 1000.0
+        if guard.violations:
+            raise ZeroToolViolation(f"Runtime guard violations: {guard.violations}")
+        self.toolchain_binaries.extend(guard.toolchain_binaries)
+        seq = out.sequences if hasattr(out, "sequences") else out
+        new_ids = seq[0, n_in:]
+        tok = getattr(self.processor, "tokenizer", self.processor)
+        text = str(tok.decode(new_ids, skip_special_tokens=True))
+        assert_zero_tool_text(text)
+        return GenerationResult(text=text, latency_ms=wall_ms, prefill_ms=None, decode_ms=None, tool_calls=0)
+
+
+def _parse_image_hw(spec: Optional[str]) -> Tuple[int, int]:
+    """`--hf-image-size`: `H,W` / `S`; default = the bundle builder's 20x20 Qwen grid (320x320 px)."""
+    if not spec:
+        return (320, 320)
+    parts = [int(x) for x in re.split(r"[,x]", str(spec)) if x.strip()]
+    if len(parts) == 1:
+        parts = parts * 2
+    if len(parts) != 2 or min(parts) <= 0:
+        raise ValueError(f"--hf-image-size must be S or H,W, got {spec!r}")
+    return parts[0], parts[1]
+
+
+class ImageOnlyVLProcessor:
+    """Image-only stand-in for a Qwen-VL `AutoProcessor` when its video processor cannot load (no torchvision).
+
+    Uses the snapshot's own tokenizer + chat template and its own HF image processor class (PIL / slow backend),
+    and expands each `<|image_pad|>` to `prod(image_grid_thw) // merge_size**2` tokens exactly as
+    `Qwen3VLProcessor.__call__` does; `mm_token_type_ids` marks image tokens with 1 (video 2).
+    """
+
+    def __init__(self, tokenizer: Any, image_processor: Any, image_token: str = "<|image_pad|>",
+                 video_token: str = "<|video_pad|>") -> None:
+        self.tokenizer = tokenizer
+        self.image_processor = image_processor
+        self.image_token = image_token
+        self.image_token_id = int(tokenizer.convert_tokens_to_ids(image_token))
+        self.video_token_id = int(tokenizer.convert_tokens_to_ids(video_token))
+        self.chat_template = getattr(tokenizer, "chat_template", None)
+
+    def apply_chat_template(self, messages: Any, **kw: Any) -> Any:
+        return self.tokenizer.apply_chat_template(messages, **kw)
+
+    def __call__(self, text: Sequence[str], images: Sequence[Any], return_tensors: str = "pt", **_: Any) -> Dict[str, Any]:
+        import torch
+
+        ip = self.image_processor(images=list(images), return_tensors="pt")
+        grid = ip["image_grid_thw"]
+        merge = int(getattr(self.image_processor, "merge_size", 2)) ** 2
+        texts: List[str] = []
+        idx = 0
+        for t in text:
+            t = str(t)
+            while self.image_token in t:
+                if idx >= len(grid):
+                    raise ValueError("More image placeholders than images")
+                t = t.replace(self.image_token, "<|placeholder|>" * int(grid[idx].prod().item() // merge), 1)
+                idx += 1
+            texts.append(t.replace("<|placeholder|>", self.image_token))
+        if idx != len(grid):
+            raise ValueError(f"{len(grid)} images but {idx} image placeholders")
+        enc = self.tokenizer(texts, return_tensors="pt")
+        ids = enc["input_ids"]
+        mm = torch.zeros_like(ids)
+        mm[ids == self.image_token_id] = 1
+        mm[ids == self.video_token_id] = 2
+        return {"input_ids": ids, "attention_mask": enc["attention_mask"], "mm_token_type_ids": mm,
+                "pixel_values": ip["pixel_values"], "image_grid_thw": grid}
+
+
+def _load_image_processor(hf_dir: str) -> Any:
+    """The snapshot's image processor class, PIL / slow backend first (neither needs torchvision)."""
+    import transformers
+
+    cfg_p = Path(hf_dir) / "preprocessor_config.json"
+    name = str(json.loads(cfg_p.read_text()).get("image_processor_type", "")) if cfg_p.is_file() else ""
+    base = name[: -len("Fast")] if name.endswith("Fast") else name
+    errs: List[str] = []
+    for cand in (base + "Pil", base):
+        cls = getattr(transformers, cand, None) if cand else None
+        if cls is None:
+            continue
+        try:
+            return cls.from_pretrained(hf_dir, local_files_only=True)
+        except ImportError as e:
+            errs.append(f"{cand}: {str(e).strip()[:120]}")
+    raise BundleVerificationError(f"No usable image processor for {hf_dir} ({name!r}): {errs}")
+
+
+def load_hf_processor(hf_dir: str, impl: str = "auto") -> Any:
+    """`AutoProcessor` (`impl='auto'`; falls back to `ImageOnlyVLProcessor` on a missing backend) or `image_only`."""
+    from transformers import AutoProcessor, AutoTokenizer
+
+    if impl == "auto":
+        try:
+            proc = AutoProcessor.from_pretrained(hf_dir, local_files_only=True)
+            if getattr(proc, "tokenizer", None) is None:
+                raise BundleVerificationError(f"AutoProcessor for {hf_dir} has no tokenizer")
+            return proc
+        except ImportError:
+            pass
+    elif impl != "image_only":
+        raise ValueError(f"Unknown HF processor impl {impl!r}")
+    tok = AutoTokenizer.from_pretrained(hf_dir, local_files_only=True)
+    return ImageOnlyVLProcessor(tok, _load_image_processor(hf_dir))
+
+
+def processor_impl_name(processor: Any) -> str:
+    ip = getattr(processor, "image_processor", None)
+    return f"{type(processor).__name__}[{type(ip).__name__ if ip is not None else None}]"
+
+
+def load_hf_baseline(hf_dir: str, dtype: Any, device: Any, processor_impl: str = "auto") -> Tuple[Any, Any]:
+    """`AutoModelForImageTextToText` + processor, local files only, `device_map=None` then `.to(device)`."""
+    from transformers import AutoModelForImageTextToText
+
+    kw: Dict[str, Any] = {"local_files_only": True, "device_map": None}
+    try:
+        model = AutoModelForImageTextToText.from_pretrained(hf_dir, dtype=dtype, **kw)
+    except TypeError:  # older transformers: `torch_dtype` only
+        model = AutoModelForImageTextToText.from_pretrained(hf_dir, torch_dtype=dtype, **kw)
+    model = model.to(device)
+    model.eval()
+    return model, load_hf_processor(hf_dir, processor_impl)
+
+
+def load_hf_baseline_adapter(args: argparse.Namespace, hf_info: Mapping[str, Any]) -> HFBaselineAdapter:
+    import torch
+
+    device = torch.device(args.device if args.device else ("cuda" if torch.cuda.is_available() else "cpu"))
+    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32, "fp16": torch.float16}[args.dtype]
+    model, processor = load_hf_baseline(args.hf_baseline_dir, dtype, device, args.hf_processor)
+    return HFBaselineAdapter(model, processor, hf_info, device=device, media_root=args.media_root,
+                             max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                             builder_kwargs=builder_kwargs_from_args(args), image_hw=_parse_image_hw(args.hf_image_size),
+                             think_mode=args.hf_think_mode)
 
 
 def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> ZeroToolAdapter:
@@ -985,15 +1320,53 @@ def read_pred_jsonl(path: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     return header, rows
 
 
+def _validate_model_args(args: argparse.Namespace) -> bool:
+    """Returns True for HF-baseline mode; refuses mixed bundle / HF options."""
+    hf = bool(getattr(args, "hf_baseline_dir", None))
+    if hf:
+        bad = [f for f, v in (("--expected-bundle-sha256", args.expected_bundle_sha256), ("--mock-model", args.mock_model),
+                              ("--input-builder", args.input_builder), ("--tokenizer-path", args.tokenizer_path)) if v]
+        if bad:
+            raise ValueError(f"--hf-baseline-dir is exclusive with sealed-bundle options {bad}")
+    elif getattr(args, "expected_hf_baseline_id", None):
+        raise ValueError("--expected-hf-baseline-id needs --hf-baseline-dir")
+    return hf
+
+
+def _check_expected_hf_id(info: Mapping[str, Any], expected: Optional[str]) -> None:
+    """`expected` is a 64-hex identity SHA-256 or an `Org/Name` model id (optionally `@<revision>`)."""
+    if not expected:
+        return
+    e = expected.strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", e):
+        ok = e.lower() == info.get("hf_baseline_identity_sha256")
+    elif "@" in e:
+        ok = e == f"{info.get('hf_model_id')}@{info.get('hf_revision')}"
+    else:
+        ok = e == info.get("hf_model_id")
+    if not ok:
+        raise BundleVerificationError(
+            f"HF baseline identity mismatch: expected {e!r}, have id={info.get('hf_model_id')!r} "
+            f"rev={info.get('hf_revision')!r} sha={info.get('hf_baseline_identity_sha256')}")
+
+
 def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
-    bundle = verify_sealed_bundle(args.bundle_dir, args.expected_bundle_sha256, args.expected_fp32_gdn)
+    hf_mode = _validate_model_args(args)
+    if hf_mode:
+        hf_info = describe_hf_baseline(args.hf_baseline_dir, getattr(args, "hf_model_id", None))
+        _check_expected_hf_id(hf_info, getattr(args, "expected_hf_baseline_id", None))
+        bundle: Dict[str, Any] = {"bundle_sha256": None, "model_source": "hf_baseline", **hf_info}
+        identity = hf_info["hf_baseline_identity_sha256"]
+    else:
+        bundle = verify_sealed_bundle(args.bundle_dir, args.expected_bundle_sha256, args.expected_fp32_gdn)
+        identity = bundle["bundle_sha256"]
     items, meta = collect_items(args)
     full_sha = item_set_sha256(items)
     shard = select_shard(items, args.shard_idx, args.num_shards)
     media_check = None
-    if not args.no_media_preflight and not (getattr(args, "mock_model", None) and not args.input_builder):
+    if not args.no_media_preflight and (hf_mode or not (getattr(args, "mock_model", None) and not args.input_builder)):
         media_check = preflight_media(shard, args.media_root)
-    adapter = load_adapter(args, bundle)
+    adapter: Any = load_hf_baseline_adapter(args, bundle) if hf_mode else load_adapter(args, bundle)
     eval_state = adapter.eval_state()
     t0 = time.time()
     # Scene-grouped order keeps the video anchor cache hot; merge/aggregate re-sort by qid.
@@ -1003,6 +1376,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     tag = f"shard{args.shard_idx:02d}of{args.num_shards:02d}"
     header = {
         "bundle_sha256": bundle["bundle_sha256"],
+        "model_source": adapter.model_source,
+        "model_identity_sha256": identity,
         "shard_idx": args.shard_idx,
         "num_shards": args.num_shards,
         "full_item_set_sha256": full_sha,
@@ -1017,11 +1392,16 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         "kind": "eval_7bench_qa_shard",
         "bundle": bundle,
         "eval_state": eval_state,
-        "zero_tool": {"tool_calls": 0, "runtime_guard": not args.no_runtime_guard, "tool_markers_found": 0},
-        "model_source": "mock" if adapter.is_mock else "bundle",
+        "zero_tool": {"tool_calls": 0, "runtime_guard": not args.no_runtime_guard, "tool_markers_found": 0,
+                      "toolchain_calls_count": len(adapter.toolchain_binaries),
+                      "toolchain_binaries": sorted(set(adapter.toolchain_binaries))},
         "dataset_meta": meta,
         "media_preflight": media_check,
         "builder_kwargs": adapter.builder_kwargs,
+        **({"hf_baseline_dir": bundle["hf_baseline_dir"], "hf_model_id": bundle["hf_model_id"],
+            "hf_baseline_config_sha256": bundle["hf_baseline_config_sha256"],
+            "hf_generation": {**adapter.generation_settings(), "dtype": args.dtype},
+            "runtime_versions": _runtime_versions()} if hf_mode else {}),
         "preds_file": f"preds_{tag}.jsonl",
         "preds_sha256": sha256_file(out_dir / f"preds_{tag}.jsonl"),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -1030,8 +1410,19 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         "tables": aggregate(rows),
     }
     write_json(out_dir / f"receipt_{tag}.json", receipt)
-    print(json.dumps({"shard": tag, "n": len(rows), "bundle_sha256": bundle["bundle_sha256"]}), flush=True)
+    print(json.dumps({"shard": tag, "n": len(rows), "model_source": adapter.model_source,
+                      "model_identity_sha256": identity}), flush=True)
     return receipt
+
+
+def _runtime_versions() -> Dict[str, Optional[str]]:
+    out: Dict[str, Optional[str]] = {}
+    for m in ("torch", "transformers"):
+        try:
+            out[m] = str(importlib.import_module(m).__version__)
+        except Exception:
+            out[m] = None
+    return out
 
 
 def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1043,8 +1434,31 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
     shas = {r["bundle_sha256"] for r in recs}
     nshards = {r["num_shards"] for r in recs}
     fulls = {r["full_item_set_sha256"] for r in recs}
-    if len(shas) != 1 or len(nshards) != 1 or len(fulls) != 1:
-        raise ValueError(f"Inconsistent shards: bundle_sha={shas} num_shards={nshards} item_sets={fulls}")
+    sources = {r.get("model_source") for r in recs}
+    idents = {r.get("model_identity_sha256", r["bundle_sha256"]) for r in recs}
+    if len(shas) != 1 or len(nshards) != 1 or len(fulls) != 1 or len(sources) != 1 or len(idents) != 1:
+        raise ValueError(f"Inconsistent shards: bundle_sha={shas} model_source={sources} identity={idents} "
+                         f"num_shards={nshards} item_sets={fulls}")
+    source = next(iter(sources))
+    identity = next(iter(idents))
+    hf_expect = getattr(args, "expected_hf_baseline_id", None) or getattr(args, "hf_baseline_dir", None)
+    if args.expected_bundle_sha256 and hf_expect:
+        raise ValueError("--expected-bundle-sha256 is exclusive with --expected-hf-baseline-id / --hf-baseline-dir")
+    if source == "hf_baseline":
+        if args.expected_bundle_sha256:
+            raise ValueError("Shards are an HF baseline (model_source=hf_baseline), not a sealed bundle; "
+                             "--expected-bundle-sha256 cannot match")
+        if shas != {None} or any(r.get("bundle", {}).get("hf_baseline_identity_sha256") != identity for r in recs):
+            raise ValueError("HF baseline shards must carry bundle_sha256=None and a matching identity block")
+        gens = {json.dumps(r.get("hf_generation"), sort_keys=True) for r in recs}
+        if len(gens) != 1:
+            raise ValueError(f"HF baseline shards used different generation/processor settings: {sorted(gens)}")
+        info = recs[0]["bundle"]
+        if getattr(args, "hf_baseline_dir", None):
+            _check_expected_hf_id(describe_hf_baseline(args.hf_baseline_dir, info.get("hf_model_id")), identity)
+        _check_expected_hf_id(info, getattr(args, "expected_hf_baseline_id", None))
+    elif hf_expect:
+        raise ValueError(f"Shards are model_source={source!r}, but HF-baseline identity checks were requested")
     n = nshards.pop()
     if args.num_shards is not None and n != args.num_shards:
         raise ValueError(f"Shard receipts report num_shards={n}, expected {args.num_shards}")
@@ -1060,7 +1474,8 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         if sha256_file(pf) != r["preds_sha256"]:
             raise ValueError(f"Predictions file hash mismatch for {pf}")
         hdr, rs = read_pred_jsonl(pf)
-        if hdr.get("bundle_sha256") != bundle_sha or hdr.get("shard_idx") != r["shard_idx"]:
+        if (hdr.get("bundle_sha256") != bundle_sha or hdr.get("shard_idx") != r["shard_idx"]
+                or hdr.get("model_identity_sha256", hdr.get("bundle_sha256")) != identity):
             raise ValueError(f"Prediction header mismatch in {pf}")
         rows.extend(rs)
     qids = [r["qid"] for r in rows]
@@ -1076,23 +1491,31 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         raise ZeroToolViolation("Tool use found in merged predictions")
     lats = [float(r["latency_ms"]) for r in rows]
     tables = aggregate(rows)
+    tc_count = sum(int(r.get("zero_tool", {}).get("toolchain_calls_count", 0)) for r in recs)
+    tc_bins = sorted({b for r in recs for b in r.get("zero_tool", {}).get("toolchain_binaries", [])})
+    tc_logged = all("toolchain_calls_count" in r.get("zero_tool", {}) for r in recs)
     merged = {
         "kind": "eval_7bench_qa_merged",
         "bundle_sha256": bundle_sha,
+        "model_identity_sha256": identity,
         "num_shards": n,
         "full_item_set_sha256": full_sha,
         "n_items": len(rows),
         "bundle": recs[0]["bundle"],
         "dataset_meta": recs[0]["dataset_meta"],
-        "model_source": recs[0].get("model_source"),
-        "zero_tool": {"tool_calls": 0, "tool_markers_found": 0},
+        "model_source": source,
+        **({k: recs[0].get(k) for k in ("hf_baseline_dir", "hf_model_id", "hf_baseline_config_sha256", "hf_generation",
+                                         "runtime_versions")} if source == "hf_baseline" else {}),
+        "zero_tool": {"tool_calls": 0, "tool_markers_found": 0,
+                      "toolchain_calls_count": tc_count if tc_logged else None, "toolchain_binaries": tc_bins},
         "latency_ms_p50": round(float(np.percentile(lats, 50)), 4) if lats else None,
         "latency_ms_p95": round(float(np.percentile(lats, 95)), 4) if lats else None,
         "tables": tables,
         "shard_receipts": [p.name for p in receipts],
     }
     write_json(out_dir / "merged_receipt.json", merged)
-    write_jsonl(out_dir / "merged_preds.jsonl", {"bundle_sha256": bundle_sha, "full_item_set_sha256": full_sha},
+    write_jsonl(out_dir / "merged_preds.jsonl", {"bundle_sha256": bundle_sha, "model_source": source,
+                                                 "model_identity_sha256": identity, "full_item_set_sha256": full_sha},
                 sorted(rows, key=lambda r: r["qid"]))
     (out_dir / "merged_tables.md").write_text(render_tables_md(merged), encoding="utf-8")
     print(render_tables_md(merged), flush=True)
@@ -1100,7 +1523,11 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def render_tables_md(merged: Mapping[str, Any]) -> str:
-    lines = [f"# 7-benchmark zero-tool QA (bundle `{merged['bundle_sha256'][:16]}`)", "",
+    if merged.get("model_source") == "hf_baseline":
+        title = f"HF baseline `{merged.get('hf_model_id')}` (identity `{str(merged.get('model_identity_sha256'))[:16]}`)"
+    else:
+        title = f"bundle `{str(merged['bundle_sha256'])[:16]}`"
+    lines = [f"# Zero-tool spatial QA ({title})", "",
              "| Benchmark | n | Official % | Micro % | Macro % |", "|---|---:|---:|---:|---:|"]
     for bm, t in merged["tables"].items():
         lines.append(f"| {bm} | {t['n']} | {t['official_pct']:.2f} | {t['micro_pct']:.2f} | {t['macro_over_categories_pct']:.2f} |")
@@ -1126,7 +1553,18 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 
 
 def add_model_args(ap: argparse.ArgumentParser) -> None:
-    ap.add_argument("--bundle-dir", required=True)
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--bundle-dir", default=None, help="Sealed consolidated Spatial-V2 bundle")
+    src.add_argument("--hf-baseline-dir", default=None,
+                     help="Local HF VLM dir (AutoModelForImageTextToText + AutoProcessor), e.g. B0 Qwen3.5-9B snapshot")
+    ap.add_argument("--hf-model-id", default=None, help="HF baseline model id for receipts (default: from the snapshot path)")
+    ap.add_argument("--expected-hf-baseline-id", default=None,
+                    help="Fail closed unless the HF baseline identity SHA-256 / model id[@revision] matches")
+    ap.add_argument("--hf-image-size", default=None, help="HF baseline view size S or H,W (default 320 = bundle 20x20 grid)")
+    ap.add_argument("--hf-think-mode", choices=HF_THINK_MODES, default="nothink",
+                    help="nothink: enable_thinking=False template stub; strip: the bundle's training prefix")
+    ap.add_argument("--hf-processor", choices=("auto", "image_only"), default="auto",
+                    help="auto: AutoProcessor, image_only fallback when its video backend (torchvision) is missing")
     ap.add_argument("--expected-bundle-sha256", default=None)
     ap.add_argument("--expected-fp32-gdn", type=int, default=72)
     ap.add_argument("--mock-model", default=None, help="module:factory returning a mock model (tests only)")
@@ -1169,6 +1607,9 @@ def build_parser() -> argparse.ArgumentParser:
     me.add_argument("--out-dir", required=True)
     me.add_argument("--num-shards", type=int, default=None)
     me.add_argument("--expected-bundle-sha256", default=None)
+    me.add_argument("--expected-hf-baseline-id", default=None,
+                    help="HF baseline identity SHA-256 or model id[@revision] the shards must carry")
+    me.add_argument("--hf-baseline-dir", default=None, help="Recompute the HF baseline identity from this dir and match")
     return ap
 
 

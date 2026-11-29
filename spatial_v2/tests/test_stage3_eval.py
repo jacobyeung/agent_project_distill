@@ -870,3 +870,344 @@ def test_guard_blocks_non_triton_subprocess(argv):
         with pytest.raises(E.ZeroToolViolation):
             subprocess.Popen(argv)
     assert guard.toolchain_calls == [] and len(guard.violations) == 1
+
+
+# ---------------------------------------------------------------------------------------------------
+# dev_twins benchmark + HF-baseline (B0) adapter on the shared media / views / prompt / guard / scorer
+# ---------------------------------------------------------------------------------------------------
+
+DEV_TWINS_JSONL = _EGO_ASSETS / "dev_twins.jsonl"
+K1_TREE = REAL_MEDIA_ROOTS[4]
+
+
+def test_dev_twins_registered_all_rows_load_and_resolve(tmp_path):
+    assert E.BENCHMARKS["dev_twins"]["expected_count"] == 1081 and "dev_twins" in E.ALL_BENCHMARKS
+    _need(DEV_TWINS_JSONL)
+    args = E.build_parser().parse_args(["run", "--hf-baseline-dir", str(tmp_path), "--benchmarks", "dev_twins",
+                                        "--data-root", str(_EGO_ASSETS), "--out-dir", str(tmp_path / "o")])
+    items, meta = E.collect_items(args)  # fails closed unless exactly 1,081 rows
+    assert len(items) == 1081 and meta["counts"]["dev_twins"]["n_eval"] == 1081
+    assert all("gold" not in it.model_input and "label_set" not in it.model_input for it in items)
+    assert {it.answer_type for it in items} == {"numeric", "label"}
+    assert all(it.label_set for it in items if it.answer_type == "label")
+    twins = [it for it in items if it.extra.get("twin_pair_id")]
+    assert twins and all(it.extra.get("twin_role") in ("a", "b") for it in twins)
+    _need(K1_TREE / "manifest_train_clean.json")
+    from spatial_v2.stage3_data import select_zero_tool_eval_views
+
+    pf = E.preflight_media(items, str(K1_TREE))  # every row resolves to its K1 32-anchor capture
+    assert pf == {"n_items": 1081, "kinds": {"dev_twins:frames": 1081}}
+    for it in items[:3]:
+        v = select_zero_tool_eval_views(dict(it.model_input), str(K1_TREE), num_views=16)
+        assert v["res"]["source"].startswith("k1:") and v["n_anchor"] == 32 and len(v["sel"]) == 16
+        assert set(it.model_input["media"]["contact_frames_0idx"]) <= set(v["sel"]) and v["applied"] == []
+        assert v["prompt"].startswith("Frame indices (1-indexed): [") and it.model_input["question"] in v["prompt"]
+
+
+def _frames_media(root: Path, scenes: List[str], n: int = 40, hw: tuple = (48, 64)) -> Path:
+    from PIL import Image
+
+    rng = np.random.default_rng(3)
+    for sc in scenes:
+        d = root / "frames" / sc
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(n):
+            Image.fromarray(rng.integers(0, 255, (*hw, 3), dtype=np.uint8)).save(d / f"{sc}_{i:06d}.png")
+    return root
+
+
+def _hf_bench(tmp_path: Path) -> Dict[str, Any]:
+    """6 DSI-style items on synthetic frame dirs: 4 MCQ + 2 numeric, with known stub answers."""
+    scenes = [f"{i:016x}" for i in range(1, 7)]
+    media = _frames_media(tmp_path / "media", scenes)
+    rows, answers = [], {}
+    for i, sc in enumerate(scenes):
+        q = f"Question number {i}: how is the camera moving?"
+        if i < 4:
+            rows.append({"qid": f"dsi:std__row_h{i}", "benchmark": "dsi", "category": f"cat{i % 2}", "question": q,
+                         "options": ["A. forward", "B. backward", "C. left", "D. right"], "answer_type": "mcq",
+                         "gold": "B", "scene_id": sc, "media": {"dataset": "dsibench"}})
+            answers[q] = "B" if i % 2 == 0 else "The answer is (C)"
+        else:
+            rows.append({"qid": f"dsi:std__row_h{i}", "benchmark": "dsi", "category": "dist", "question": q,
+                         "answer_type": "numeric", "gold": "2.0", "scene_id": sc, "media": {"dataset": "dsibench"}})
+            answers[q] = "2.1" if i == 4 else "<answer>3.5</answer>"
+    write_jsonl(tmp_path / "bench" / "dsi.jsonl", rows)
+    return {"media": media, "answers": answers, "rows": rows}
+
+
+def _stub_hf_dir(root: Path) -> Path:
+    d = root / "models--Org--StubVLM" / "snapshots" / "0123abcd"
+    d.mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"architectures": ["StubVLM"], "model_type": "stub"}))
+    (d / "tokenizer.json").write_text("{}")
+    save_file({"w": torch.zeros(2)}, str(d / "model.safetensors"))
+    return d
+
+
+class _StubTok:
+    def __init__(self, table: List[str]) -> None:
+        self.table = table
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(self.table[int(i) - 1000] for i in ids)
+
+    def convert_tokens_to_ids(self, t):
+        return 7
+
+
+class _StubProcessor:
+    """Records every rendered chat; emits one id per item that `_StubHFModel` echoes into the answer slot."""
+
+    def __init__(self, answers: Dict[str, str]) -> None:
+        self.answers = answers
+        self.questions = list(answers)
+        self.tokenizer = _StubTok([answers[q] for q in self.questions])
+        self.rendered: List[str] = []
+        self.n_images: List[int] = []
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True):
+        c = msgs[0]["content"]
+        txt = "<|im_start|>user\n" + "".join("<|image_pad|>" for x in c if x["type"] == "image")
+        txt += [x["text"] for x in c if x["type"] == "text"][0] + "<|im_end|>\n<|im_start|>assistant\n"
+        return txt + ("<think>\n\n</think>\n\n" if enable_thinking is False else "<think>\n")
+
+    def __call__(self, text, images, return_tensors="pt", return_mm_token_type_ids=False):
+        t = text[0]
+        self.rendered.append(t)
+        self.n_images.append(len(images))
+        qi = [i for i, q in enumerate(self.questions) if q in t]
+        assert len(qi) == 1
+        ids = torch.tensor([[5, 7, 7, 9, 2000 + qi[0]]])
+        out = {"input_ids": ids, "attention_mask": torch.ones_like(ids),
+               "pixel_values": torch.stack([torch.from_numpy(np.asarray(im, dtype=np.float32)) for im in images])}
+        if return_mm_token_type_ids:
+            out["mm_token_type_ids"] = (ids == 7).long()
+        return out
+
+
+class _StubHFModel:
+    training = False
+    dtype = torch.float32
+
+    def __init__(self) -> None:
+        self.calls: List[Dict[str, Any]] = []
+
+    def generate(self, input_ids, attention_mask=None, pixel_values=None, mm_token_type_ids=None, do_sample=True,
+                 num_beams=1, max_new_tokens=0, **_):
+        assert do_sample is False and num_beams == 1 and mm_token_type_ids is not None
+        self.calls.append({"n_img": int(pixel_values.shape[0]), "max_new_tokens": max_new_tokens})
+        _call_from_fake_triton(["gcc", "--version"])  # an allowlisted Triton toolchain spawn, logged per item
+        ans = torch.tensor([[1000 + int(input_ids[0, -1]) - 2000]])
+        return torch.cat([input_ids, ans], dim=1)
+
+
+def _hf_run(tmp_path, hf_dir, data, media, out, shard, n, extra=None):
+    return E.main(["run", "--hf-baseline-dir", str(hf_dir), "--benchmarks", "dsi", "--data-root", str(data),
+                   "--media-root", str(media), "--out-dir", str(out), "--shard-idx", str(shard), "--num-shards", str(n),
+                   "--num-views", "8", "--device", "cpu", "--dtype", "fp32", "--allow-count-mismatch"] + (extra or []))
+
+
+def test_hf_baseline_adapter_stub_run_merge_receipts_and_fail_closed(tmp_path, monkeypatch):
+    b = _hf_bench(tmp_path)
+    hf_dir = _stub_hf_dir(tmp_path / "hub")
+    procs: List[_StubProcessor] = []
+
+    def _fake_load(d, dtype, device, impl="auto"):
+        procs.append(_StubProcessor(b["answers"]))
+        return _StubHFModel(), procs[-1]
+
+    monkeypatch.setattr(E, "load_hf_baseline", _fake_load)
+    data = tmp_path / "bench"
+    assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "one", 0, 1) == 0
+    assert E.main(["merge", "--out-dir", str(tmp_path / "one"), "--num-shards", "1", "--hf-baseline-dir", str(hf_dir)]) == 0
+    for s in (0, 1):
+        assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "two", s, 2) == 0
+    assert E.main(["merge", "--out-dir", str(tmp_path / "two"), "--num-shards", "2"]) == 0
+    m1 = json.loads((tmp_path / "one" / "merged_receipt.json").read_text())
+    m2 = json.loads((tmp_path / "two" / "merged_receipt.json").read_text())
+    ident = E.describe_hf_baseline(hf_dir)
+    for m in (m1, m2):
+        assert m["model_source"] == "hf_baseline" and m["bundle_sha256"] is None
+        assert m["model_identity_sha256"] == ident["hf_baseline_identity_sha256"]
+        assert m["hf_model_id"] == "Org/StubVLM" and m["bundle"]["hf_revision"] == "0123abcd"
+        assert m["hf_baseline_dir"] == str(hf_dir) and m["hf_baseline_config_sha256"] == ident["hf_baseline_config_sha256"]
+        assert m["zero_tool"] == {"tool_calls": 0, "tool_markers_found": 0, "toolchain_calls_count": 6, "toolchain_binaries": ["gcc"]}
+        assert m["hf_generation"]["think_mode"] == "nothink" and m["hf_generation"]["images_per_item"] == 8
+        assert m["hf_generation"]["do_sample"] is False and m["hf_generation"]["dtype"] == "fp32"
+    assert m1["tables"] == m2["tables"] and m1["n_items"] == m2["n_items"] == 6
+    # Exact scores: MCQ 2/4 correct (macro over cat0 100%, cat1 0%), numeric MRA(2.1|2.0)=0.9, MRA(3.5|2.0)=0.0
+    t = m1["tables"]["dsi"]
+    assert t["per_category"]["cat0"]["score_pct"] == 100.0 and t["per_category"]["cat1"]["score_pct"] == 0.0
+    assert t["per_category"]["dist"]["score_pct"] == round(100.0 * (_lab_mra(2.1, 2.0) + 0.0) / 2, 4)
+    _, rows = E.read_pred_jsonl(tmp_path / "one" / "merged_preds.jsonl")
+    gold = {r["qid"]: r for r in b["rows"]}
+    for r in rows:
+        g = gold[r["qid"]]
+        assert r["tool_calls"] == 0 and r["media_kind"] == "frames"
+        assert r["score"] == E.score_prediction(g["answer_type"], r["pred_text"], g["gold"], g.get("options"))[0]
+    shard_rec = json.loads((tmp_path / "two" / "receipt_shard01of02.json").read_text())
+    assert shard_rec["zero_tool"]["toolchain_calls_count"] == 3 and shard_rec["model_source"] == "hf_baseline"
+    # The rendered prompt is the bundle builder's prompt text; 8 images per item, all calls greedy.
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs, select_zero_tool_eval_views
+
+    it = E.load_items(data / "dsi.jsonl")[0]
+    v = select_zero_tool_eval_views(dict(it.model_input), str(b["media"]), num_views=8)
+    rendered = [t for t in procs[0].rendered if it.model_input["question"] in t]
+    assert len(rendered) == 1 and v["prompt"] in rendered[0] and rendered[0].endswith("<think>\n\n</think>\n\n")
+    assert rendered[0].count("<|image_pad|>") == 8 and set(procs[0].n_images) == {8}
+    kw = build_zero_tool_eval_inputs(dict(it.model_input), tokenizer=_tok(), media_root=str(b["media"]), num_views=8,
+                                     return_meta=True)
+    assert kw["frame_indices"][0].tolist() == v["sel"]
+
+    # Fail closed: an HF-baseline dir never passes as a sealed bundle, mixed shards refuse, identity must match.
+    with pytest.raises(ValueError, match="not a sealed bundle"):
+        E.main(["merge", "--out-dir", str(tmp_path / "one"), "--expected-bundle-sha256", "a" * 64])
+    with pytest.raises(E.BundleVerificationError, match="identity mismatch"):
+        E.main(["merge", "--out-dir", str(tmp_path / "one"), "--expected-hf-baseline-id", "f" * 64])
+    with pytest.raises(E.BundleVerificationError, match="identity mismatch"):
+        E.main(["merge", "--out-dir", str(tmp_path / "one"), "--expected-hf-baseline-id", "Org/Other"])
+    assert E.main(["merge", "--out-dir", str(tmp_path / "one"), "--expected-hf-baseline-id", "Org/StubVLM@0123abcd"]) == 0
+    with pytest.raises(E.BundleVerificationError, match="identity mismatch"):
+        _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "bad", 0, 1, ["--expected-hf-baseline-id", "e" * 64])
+    with pytest.raises(ValueError, match="exclusive"):
+        _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "bad", 0, 1, ["--expected-bundle-sha256", "a" * 64])
+    with pytest.raises(SystemExit):
+        _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "bad", 0, 1, ["--bundle-dir", str(tmp_path)])
+    bundle = make_bundle(tmp_path / "sealed", answers={"none": {}})
+    assert E.main(["run", "--bundle-dir", str(bundle), "--mock-model", MOCK_SPEC, "--benchmarks", "dsi", "--data-root",
+                   str(data), "--out-dir", str(tmp_path / "mix"), "--shard-idx", "0", "--num-shards", "2",
+                   "--allow-count-mismatch"]) == 0
+    assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "mix", 1, 2) == 0
+    with pytest.raises(ValueError, match="Inconsistent"):
+        E.main(["merge", "--out-dir", str(tmp_path / "mix")])
+    # Sealed-bundle shards refuse HF identity checks; the sealed-bundle receipt now logs toolchain calls too.
+    (tmp_path / "mix" / "receipt_shard01of02.json").rename(tmp_path / "mix_hf_receipt.json")
+    rec0 = json.loads((tmp_path / "mix" / "receipt_shard00of02.json").read_text())
+    assert rec0["model_source"] == "mock" and rec0["zero_tool"]["toolchain_calls_count"] == 0
+    assert rec0["model_identity_sha256"] == rec0["bundle_sha256"] == E.verify_sealed_bundle(bundle)["bundle_sha256"]
+    with pytest.raises(ValueError, match="HF-baseline identity checks"):
+        E.main(["merge", "--out-dir", str(tmp_path / "mix"), "--num-shards", "2", "--expected-hf-baseline-id", "a" * 64])
+
+
+def test_hf_baseline_think_modes_and_tool_marker_output(tmp_path, monkeypatch):
+    b = _hf_bench(tmp_path)
+    proc = _StubProcessor(b["answers"])
+    info = E.describe_hf_baseline(_stub_hf_dir(tmp_path / "hub"))
+    ad = E.HFBaselineAdapter(_StubHFModel(), proc, info, media_root=str(b["media"]), builder_kwargs={"num_views": 4},
+                             think_mode="strip")
+    it = E.load_items(tmp_path / "bench" / "dsi.jsonl")[0]
+    assert ad.generate(it.model_input).text == "B"
+    assert ad.last_rendered_text.endswith("<|im_start|>assistant\n")  # bundle training prefix (think stub stripped)
+    assert ad.last_media_meta["frame_indices"] == [0, 10, 21, 31] and len(ad.toolchain_binaries) == 1
+    with pytest.raises(ValueError):
+        ad.generate(it.model_input, slot_intervention_mode="shuffle")
+    proc.answers[it.model_input["question"]] = "<tool_call>depth()</tool_call>"
+    proc.tokenizer.table[0] = "<tool_call>depth()</tool_call>"
+    with pytest.raises(E.ZeroToolViolation):
+        ad.generate(it.model_input)
+    with pytest.raises(ValueError):
+        E.HFBaselineAdapter(_StubHFModel(), proc, info, think_mode="think")
+
+
+def test_hf_view_images_match_bundle_rgb_qwen_with_transforms(tmp_path):
+    from spatial_v2.data_k1_local import QWEN_MEAN, QWEN_STD
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs, load_selected_view_images, select_zero_tool_eval_views
+
+    _frames_media(tmp_path / "media", ["00000000000000aa"], n=40, hw=(37, 53))
+    mi = {"qid": "dsi:std__row_x", "benchmark": "dsi", "question": "Where is the chair in frame 7 of 32?", "scene_id": "00000000000000aa",
+          "media": {"dataset": "dsibench", "pre_transformed": False, "contact_frames_0idx": [3]}}
+    for tr in ([], ["hflip"], ["reverse", "hflip"]):
+        m = {**mi, "eval_transforms": tr}
+        v = select_zero_tool_eval_views(m, str(tmp_path / "media"), num_views=16)
+        imgs = load_selected_view_images(v, 320, 320)
+        arr = np.stack([np.asarray(im, dtype=np.float32) / 255.0 for im in imgs])
+        t = (torch.from_numpy(arr).permute(0, 3, 1, 2) - torch.tensor(QWEN_MEAN).view(1, 3, 1, 1)) / torch.tensor(QWEN_STD).view(1, 3, 1, 1)
+        kw = build_zero_tool_eval_inputs(m, tokenizer=_tok(), media_root=str(tmp_path / "media"), num_views=16, return_meta=True)
+        assert kw["frame_indices"][0].tolist() == v["sel"] and {3, 6} <= set(v["sel"])
+        assert kw["eval_media_meta"]["applied_transforms"] == tr == v["applied"]
+        assert torch.equal(t, kw["rgb_qwen"][0])  # bit-exact: same frames, resize, flip order, normalization
+
+
+_QWEN35_PROC = [Path(p) for p in (__import__("os").environ.get("SPATIAL_V2_QWEN35_PROCESSOR_DIR", ""),
+                                  "/scratch/jjyeung/stage3_eval_assets/qwen35_processor") if p]
+
+
+def _tiny_qwen35_dir(root: Path) -> Path:
+    """Tiny random `Qwen3_5ForConditionalGeneration` with the real Qwen3.5 tokenizer / processor / chat template."""
+    import shutil
+
+    src = next((p for p in _QWEN35_PROC if (p / "tokenizer.json").is_file() and (p / "preprocessor_config.json").is_file()), None)
+    if src is None:
+        pytest.skip("Qwen3.5 processor files not on this node (set SPATIAL_V2_QWEN35_PROCESSOR_DIR)")
+    from transformers import AutoConfig, Qwen3_5ForConditionalGeneration
+
+    d = root / "models--Qwen--Qwen3.5-9B" / "snapshots" / "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+    d.mkdir(parents=True)
+    for n in ("preprocessor_config.json", "video_preprocessor_config.json", "tokenizer.json", "tokenizer_config.json",
+              "chat_template.jinja", "vocab.json", "merges.txt"):
+        if (src / n).is_file():
+            shutil.copy(src / n, d / n)
+    cfg = json.loads((src / "config.json").read_text())
+    tc = cfg["text_config"]
+    tc.update(hidden_size=64, intermediate_size=128, num_hidden_layers=2, layer_types=["linear_attention", "full_attention"],
+              num_attention_heads=2, num_key_value_heads=1, head_dim=32, linear_num_key_heads=1, linear_num_value_heads=2,
+              linear_key_head_dim=16, linear_value_head_dim=16, mtp_num_hidden_layers=0)
+    tc["rope_parameters"]["mrope_section"] = [2, 1, 1]
+    cfg["vision_config"].update(depth=1, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=64)
+    (d / "config.json").write_text(json.dumps(cfg))
+    torch.manual_seed(0)
+    Qwen3_5ForConditionalGeneration(AutoConfig.from_pretrained(str(d), local_files_only=True)).save_pretrained(str(d))
+    return d
+
+
+def test_hf_baseline_tiny_qwen35_real_processor_cmd_run_merge(tmp_path, monkeypatch):
+    """Real `AutoModelForImageTextToText` load + real Qwen3.5 processor files through `cmd_run` / `cmd_merge`."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    hf_dir = _tiny_qwen35_dir(tmp_path / "hub")
+    b = _hf_bench(tmp_path)
+    data = tmp_path / "bench"
+    extra = ["--max-new-tokens", "3"]
+    assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "one", 0, 1, extra) == 0
+    for s in (0, 1):
+        assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "two", s, 2, extra) == 0
+    for o in ("one", "two"):
+        assert E.main(["merge", "--out-dir", str(tmp_path / o), "--hf-baseline-dir", str(hf_dir),
+                       "--expected-hf-baseline-id", "Qwen/Qwen3.5-9B@c202236235762e1c871ad0ccb60c8ee5ba337b9a"]) == 0
+    m1 = json.loads((tmp_path / "one" / "merged_receipt.json").read_text())
+    m2 = json.loads((tmp_path / "two" / "merged_receipt.json").read_text())
+    assert m1["model_source"] == m2["model_source"] == "hf_baseline" and m1["bundle_sha256"] is None
+    assert m1["hf_model_id"] == "Qwen/Qwen3.5-9B" and m1["bundle"]["architectures"] == ["Qwen3_5ForConditionalGeneration"]
+    assert m1["zero_tool"]["tool_calls"] == 0 and isinstance(m1["zero_tool"]["toolchain_calls_count"], int)
+    assert m1["tables"] == m2["tables"] and m1["n_items"] == 6
+    p1 = {r["qid"]: r for r in E.read_pred_jsonl(tmp_path / "one" / "merged_preds.jsonl")[1]}
+    p2 = {r["qid"]: r for r in E.read_pred_jsonl(tmp_path / "two" / "merged_preds.jsonl")[1]}
+    assert {q: r["pred_text"] for q, r in p1.items()} == {q: r["pred_text"] for q, r in p2.items()}  # greedy, deterministic
+    gold = {r["qid"]: r for r in b["rows"]}
+    for q, r in p1.items():
+        assert r["score"] == E.score_prediction(gold[q]["answer_type"], r["pred_text"], gold[q]["gold"], gold[q].get("options"))[0]
+    gen = m1["hf_generation"]
+    assert gen["image_hw"] == [320, 320] and gen["images_per_item"] == 8 and gen["max_new_tokens"] == 3
+    # Pixel parity: the processor's pixel_values are the bundle builder's rgb_qwen, Qwen2-VL patchified.
+    model, proc = E.load_hf_baseline(str(hf_dir), torch.float32, torch.device("cpu"))
+    ad = E.HFBaselineAdapter(model, proc, E.describe_hf_baseline(hf_dir), media_root=str(b["media"]), builder_kwargs={"num_views": 8})
+    it = E.load_items(data / "dsi.jsonl")[0]
+    built = ad.build_inputs(it.model_input)
+    enc = built["enc"]
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs
+
+    kw = build_zero_tool_eval_inputs(dict(it.model_input), tokenizer=_tok(), media_root=str(b["media"]), num_views=8, return_meta=True)
+    assert built["meta"]["frame_indices"] == kw["frame_indices"][0].tolist()
+    rq = kw["rgb_qwen"][0].float()
+    ps, m_, tps = 16, 2, 2
+    ref = []
+    for img in rq:
+        C, H, W = img.shape
+        pt = img.unsqueeze(0).repeat(tps, 1, 1, 1).reshape(1, tps, C, H // ps // m_, m_, ps, W // ps // m_, m_, ps)
+        ref.append(pt.permute(0, 3, 6, 4, 7, 2, 1, 5, 8).reshape((H // ps) * (W // ps), C * tps * ps * ps))
+    assert torch.allclose(enc["pixel_values"].float(), torch.cat(ref), atol=1e-6, rtol=0)
+    assert enc["image_grid_thw"].tolist() == [[1, 20, 20]] * 8
+    img_tok = proc.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    assert int((enc["input_ids"] == img_tok).sum()) == 8 * 100 == int(enc["mm_token_type_ids"].sum())
+    assert built["prompt"] in built["text"] and built["text"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")

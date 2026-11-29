@@ -11,15 +11,22 @@
 #SBATCH --output=/tmp/a15_s3_eval7_%j.out
 #SBATCH --error=/tmp/a15_s3_eval7_%j.err
 # ==============================================================================
-# Orchard 4x H100 launcher: official 7-benchmark zero-tool spatial QA eval of ONE
-# sealed consolidated bundle (spatial_v2/eval_7bench_qa.py).
+# Orchard 4x H100 launcher: official zero-tool spatial QA eval of ONE model
+# (spatial_v2/eval_7bench_qa.py): a sealed consolidated Spatial-V2 bundle, or a vanilla HF VLM
+# baseline (B0 = Qwen3.5-9B) under the same media, views, prompt text, guard, parser and scorer.
 #
-#   1. Stage code, sealed bundle, and normalized benchmark JSONL + media from GCS to /tmp.
-#   2. Verify the bundle SHA-256 against EXPECTED_BUNDLE_SHA256 (fail-closed).
+#   1. Stage code, the model, and normalized benchmark JSONL + media from GCS to /tmp.
+#   2. Bundle mode: verify the bundle SHA-256 against EXPECTED_BUNDLE_SHA256 (fail-closed).
+#      HF-baseline mode: copy the (symlinked) snapshot with `cp -rL` to /tmp; /project is only read.
 #   3. Run 4 shards in parallel (CUDA_VISIBLE_DEVICES=0..3), one process per GPU.
 #   4. Merge shards (exact per-benchmark / per-category tables) and upload receipts to GCS.
 #
-# Required env: GCS_BUNDLE_URI, EXPECTED_BUNDLE_SHA256.
+# Model (exactly one):
+#   bundle mode (default): GCS_BUNDLE_URI + EXPECTED_BUNDLE_SHA256 required.
+#   HF-baseline mode: HF_BASELINE_DIR set and GCS_BUNDLE_URI empty. Optional HF_MODEL_ID,
+#     EXPECTED_HF_BASELINE_ID (identity SHA-256 or Org/Name[@rev]), HF_BASELINE_COPY (default 1: cp -rL to
+#     /tmp; 0: load in place read-only), HF_THINK_MODE (nothink|strip), HF_PROCESSOR (auto|image_only),
+#     HF_IMAGE_SIZE (default 320 = the bundle's 20x20 Qwen grid).
 # Optional env: BENCHMARKS (default vsi5130,revsi999,vsti450,dsi), NUM_SHARDS (default 4),
 #               GCS_CODE_TAR (default stage2_data_v1/spatial_v2_code_s3_v11.tar.zst),
 #               GCS_MANIFESTS_URI (stage3_eval_v1/manifests), GCS_MEDIA_URI (stage3_eval_v1/media),
@@ -31,7 +38,8 @@
 # Shard logs upload on every exit to ${GCS_LIVE_LOG_URI}/job_<job>_shard_logs.tar and, on failure,
 # to ${GCS_OUT_URI}/fail_logs/job_<job>_shard_logs.tar.
 # Media layout under ${MEDIA_DIR}: vsibench_videos/ (vsi5130, vsti450), 32_frame/ (revsi999),
-# frames/ + DSI-Bench/videos/ (dsi), videos_* (resti_clean). Every shard resolves all of its
+# frames/ + DSI-Bench/videos/ (dsi), videos_* (resti_clean), k1_tree/ (dev_twins: manifest_train_clean.json +
+# frames/ from GCS_K1_TAR; gt/ and exclusions/ are never extracted). Every shard resolves all of its
 # items' media before loading the model and fails closed on any missing clip.
 # Any failing step exits non-zero; receipts upload only after a clean merge.
 # ==============================================================================
@@ -63,8 +71,16 @@ GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
 GCS_MANIFESTS_URI="${GCS_MANIFESTS_URI:-${GCS_ROOT}/stage3_eval_v1/manifests}"
 GCS_MEDIA_URI="${GCS_MEDIA_URI:-${GCS_ROOT}/stage3_eval_v1/media}"
 GCS_DSI_VIDEOS_TAR="${GCS_DSI_VIDEOS_TAR:-${GCS_MEDIA_URI}/dsi_bench_videos.tar}"
+GCS_K1_TAR="${GCS_K1_TAR:-${GCS_DATA_BASE}/k1_stage2_bundle.tar}"
 GCS_BUNDLE_URI="${GCS_BUNDLE_URI:-}"
 EXPECTED_BUNDLE_SHA256="${EXPECTED_BUNDLE_SHA256:-}"
+HF_BASELINE_DIR="${HF_BASELINE_DIR:-}"
+HF_MODEL_ID="${HF_MODEL_ID:-}"
+EXPECTED_HF_BASELINE_ID="${EXPECTED_HF_BASELINE_ID:-}"
+HF_BASELINE_COPY="${HF_BASELINE_COPY:-1}"
+HF_THINK_MODE="${HF_THINK_MODE:-nothink}"
+HF_PROCESSOR="${HF_PROCESSOR:-auto}"
+HF_IMAGE_SIZE="${HF_IMAGE_SIZE:-320}"
 GCS_LINEAGE_EXCLUSIONS_URI="${GCS_LINEAGE_EXCLUSIONS_URI:-}"
 GCS_OUT_URI="${GCS_OUT_URI:-${GCS_ROOT}/eval7/${RUN_ID}}"
 
@@ -154,13 +170,24 @@ fi
 trap orch_log_exit EXIT
 trap 'exit 143' TERM INT
 # Fail-closed argument guards run after the EXIT trap so every FATAL reaches GCS_LIVE_LOG_URI.
-[ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
-[[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
+MODEL_MODE="bundle"
+if [ -n "${HF_BASELINE_DIR}" ]; then
+  [ -z "${GCS_BUNDLE_URI}" ] || fatal "Set exactly one of GCS_BUNDLE_URI (sealed bundle) or HF_BASELINE_DIR (HF baseline)"
+  [ -z "${EXPECTED_BUNDLE_SHA256}" ] || fatal "EXPECTED_BUNDLE_SHA256 applies to sealed bundles only; unset it in HF_BASELINE_DIR mode"
+  MODEL_MODE="hf_baseline"
+  [ -f "${HF_BASELINE_DIR}/config.json" ] || fatal "HF_BASELINE_DIR has no config.json: ${HF_BASELINE_DIR}"
+  [[ "${HF_BASELINE_COPY}" =~ ^[01]$ ]] || fatal "HF_BASELINE_COPY must be 0 or 1"
+  case "${HF_THINK_MODE}" in nothink|strip) ;; *) fatal "HF_THINK_MODE must be nothink or strip" ;; esac
+  case "${HF_PROCESSOR}" in auto|image_only) ;; *) fatal "HF_PROCESSOR must be auto or image_only" ;; esac
+else
+  [ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
+  [[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
+fi
 [[ "${NUM_SHARDS}" =~ ^[1-9][0-9]*$ ]] || fatal "NUM_SHARDS must be a positive integer"
 [ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
 for b in ${BENCHMARKS//,/ }; do
   case "${b}" in
-    vsi5130|revsi999|vsti450|dsi) ;;
+    vsi5130|revsi999|vsti450|dsi|dev_twins) ;;
     resti_clean) [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ] || fatal "resti_clean needs GCS_LINEAGE_EXCLUSIONS_URI (fail-closed lineage)" ;;
     hd_epic|egoexo4d_2ab) log "WARNING: ${b} needs ${b}.jsonl with gold under ${GCS_MANIFESTS_URI} and media under ${GCS_MEDIA_URI}" ;;
     *) fatal "Unknown benchmark ${b}" ;;
@@ -254,6 +281,7 @@ export PYTHONPATH="${CODE_ROOT}:${DA3_SRC_DIR}:${DA3_DEPS_DIR}:${PYTHONPATH:-}"
 import torch, transformers, addict, depth_anything_3
 import spatial_v2.eval_7bench_qa, spatial_v2.stage3_data
 from spatial_v2.stage2_model import SpatialV2Stage2Model
+from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
 assert hasattr(SpatialV2Stage2Model, "generate_zero_tool")
 dec = []
 for m in ("av", "cv2", "decord"):
@@ -265,20 +293,56 @@ assert dec, "no video decoder (PyAV / cv2 / decord) in the eval env"
 print(f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} decoders={dec}")
 '
 
-# 1c. Sealed bundle -> /tmp, SHA-256 verified before any GPU work
-BUNDLE_DIR="${STAGE_ROOT}/bundle"
-mkdir -p "${BUNDLE_DIR}"
-log "Staging sealed bundle ${GCS_BUNDLE_URI}"
-gcloud storage cp -r "${GCS_BUNDLE_URI%/}/*" "${BUNDLE_DIR}/"
-[ -f "${BUNDLE_DIR}/model_consolidated.safetensors" ] || fatal "Bundle lacks model_consolidated.safetensors"
-ACTUAL_SHA=$(sha256sum "${BUNDLE_DIR}/model_consolidated.safetensors" | awk '{print $1}')
-[ "${ACTUAL_SHA}" = "${EXPECTED_BUNDLE_SHA256}" ] || fatal "Bundle SHA-256 ${ACTUAL_SHA} != expected ${EXPECTED_BUNDLE_SHA256}"
-log "Bundle SHA-256 verified: ${ACTUAL_SHA}"
+# 1c. Model -> /tmp. Bundle: SHA-256 verified before any GPU work. HF baseline: snapshot copied (symlinks resolved).
 TOKENIZER_ARGS=()
-if [ -n "${TOKENIZER_PATH:-}" ]; then
-  TOKENIZER_ARGS=(--tokenizer-path "${TOKENIZER_PATH}")
-elif [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer.json" ] && [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer_config.json" ]; then
-  fatal "Bundle has no tokenizer/ and TOKENIZER_PATH is unset"
+MODEL_ARGS=()
+MERGE_MODEL_ARGS=()
+if [ "${MODEL_MODE}" = "bundle" ]; then
+  BUNDLE_DIR="${STAGE_ROOT}/bundle"
+  mkdir -p "${BUNDLE_DIR}"
+  log "Staging sealed bundle ${GCS_BUNDLE_URI}"
+  gcloud storage cp -r "${GCS_BUNDLE_URI%/}/*" "${BUNDLE_DIR}/"
+  [ -f "${BUNDLE_DIR}/model_consolidated.safetensors" ] || fatal "Bundle lacks model_consolidated.safetensors"
+  ACTUAL_SHA=$(sha256sum "${BUNDLE_DIR}/model_consolidated.safetensors" | awk '{print $1}')
+  [ "${ACTUAL_SHA}" = "${EXPECTED_BUNDLE_SHA256}" ] || fatal "Bundle SHA-256 ${ACTUAL_SHA} != expected ${EXPECTED_BUNDLE_SHA256}"
+  log "Bundle SHA-256 verified: ${ACTUAL_SHA}"
+  if [ -n "${TOKENIZER_PATH:-}" ]; then
+    TOKENIZER_ARGS=(--tokenizer-path "${TOKENIZER_PATH}")
+  elif [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer.json" ] && [ ! -f "${BUNDLE_DIR}/tokenizer/tokenizer_config.json" ]; then
+    fatal "Bundle has no tokenizer/ and TOKENIZER_PATH is unset"
+  fi
+  MODEL_ARGS=(--bundle-dir "${BUNDLE_DIR}" --expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}" --input-builder "${INPUT_BUILDER}")
+  MERGE_MODEL_ARGS=(--expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}")
+  MODEL_LABEL="bundle ${EXPECTED_BUNDLE_SHA256}"
+else
+  HF_SRC="${HF_BASELINE_DIR%/}"
+  HF_REPO_DIR="$(basename "$(dirname "$(dirname "${HF_SRC}")")")"   # models--Org--Name for a hub snapshot
+  if [ -z "${HF_MODEL_ID}" ] && [[ "${HF_REPO_DIR}" == models--* ]]; then
+    HF_MODEL_ID="$(printf '%s' "${HF_REPO_DIR#models--}" | sed 's#--#/#g')"
+  fi
+  if [ "${HF_BASELINE_COPY}" = "1" ]; then
+    # Keep the hub path tail so the receipt keeps Org/Name + revision; `cp -rL` dereferences the blob symlinks.
+    if [[ "${HF_REPO_DIR}" == models--* ]]; then HF_TAIL="${HF_REPO_DIR}/snapshots/$(basename "${HF_SRC}")"
+    else HF_TAIL="$(basename "${HF_SRC}")"; fi
+    HF_DIR="${STAGE_ROOT}/hf_baseline/${HF_TAIL}"
+    [ ! -e "${HF_DIR}" ] || fatal "HF baseline staging dir already exists: ${HF_DIR}"
+    mkdir -p "$(dirname "${HF_DIR}")"
+    log "Copying HF baseline ${HF_SRC} -> ${HF_DIR} (cp -rL; the source is only read)"
+    cp -rL "${HF_SRC}" "${HF_DIR}" || fatal "cp -rL of HF baseline ${HF_SRC} failed"
+  else
+    HF_DIR="${HF_SRC}"
+    log "Loading HF baseline in place (read-only, HF_HUB_OFFLINE=1): ${HF_DIR}"
+  fi
+  [ -f "${HF_DIR}/config.json" ] || fatal "HF baseline copy lacks config.json: ${HF_DIR}"
+  find "${HF_DIR}/" -maxdepth 1 -name '*.safetensors' | grep -q . || fatal "HF baseline has no *.safetensors in ${HF_DIR}"
+  MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}" --hf-think-mode "${HF_THINK_MODE}" --hf-processor "${HF_PROCESSOR}"
+              --hf-image-size "${HF_IMAGE_SIZE}")
+  if [ -n "${HF_MODEL_ID}" ]; then MODEL_ARGS+=(--hf-model-id "${HF_MODEL_ID}"); fi
+  if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
+  MERGE_MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}")
+  if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MERGE_MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
+  MODEL_LABEL="hf_baseline ${HF_MODEL_ID:-${HF_DIR}}"
+  log "HF baseline mode: ${MODEL_LABEL} (think=${HF_THINK_MODE}, processor=${HF_PROCESSOR}, image=${HF_IMAGE_SIZE})"
 fi
 
 # 1d. Normalized benchmark JSONL (sha-verified) + media archives for the requested benchmarks only
@@ -308,6 +372,15 @@ if has_bench dsi; then
   stage_verified "${GCS_DSI_VIDEOS_TAR}" "${ARC_DIR}"
   extract_archive "${ARC_DIR}/$(basename "${GCS_DSI_VIDEOS_TAR}")" "${MEDIA_DIR}"
 fi
+if has_bench dev_twins; then
+  # K1 captures (canonical_scene -> 32-anchor frames): extract only the gold-free manifest + frames/.
+  log "Staging K1 media ${GCS_K1_TAR} for dev_twins"
+  stage_verified "${GCS_K1_TAR}" "${ARC_DIR}"
+  mkdir -p "${MEDIA_DIR}/k1_tree"
+  tar -xf "${ARC_DIR}/$(basename "${GCS_K1_TAR}")" -C "${MEDIA_DIR}/k1_tree" manifest_train_clean.json frames \
+    || fatal "K1 tar lacks manifest_train_clean.json / frames/"
+  [ -f "${MEDIA_DIR}/k1_tree/manifest_train_clean.json" ] || fatal "dev_twins needs ${MEDIA_DIR}/k1_tree/manifest_train_clean.json"
+fi
 LINEAGE_ARGS=()
 if [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ]; then
   gcloud storage cp "${GCS_LINEAGE_EXCLUSIONS_URI}" "${STAGE_ROOT}/lineage_exclusions.json"
@@ -326,8 +399,7 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
   if [ "${i}" -gt 0 ] && [ "${NUM_SHARDS}" -gt 1 ] && [ "${SHARD_STAGGER_S}" -gt 0 ]; then sleep "${SHARD_STAGGER_S}"; fi
   log "Launching shard ${i}/${NUM_SHARDS} on GPU ${i}"
   CUDA_VISIBLE_DEVICES="${i}" "${PYTHON_BIN}" -B -m spatial_v2.eval_7bench_qa run \
-    --bundle-dir "${BUNDLE_DIR}" \
-    --expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}" \
+    "${MODEL_ARGS[@]}" \
     --benchmarks "${BENCHMARKS}" \
     --data-root "${BENCH_DIR}" \
     --media-root "${MEDIA_DIR}" \
@@ -335,7 +407,7 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
     --out-dir "${OUT_DIR}" \
     --shard-idx "${i}" --num-shards "${NUM_SHARDS}" \
     --device cuda --dtype "${DTYPE}" --max-new-tokens "${MAX_NEW_TOKENS}" \
-    --input-builder "${INPUT_BUILDER}" --log-every 100 \
+    --log-every 100 \
     ${LINEAGE_ARGS[@]+"${LINEAGE_ARGS[@]}"} \
     ${TOKENIZER_ARGS[@]+"${TOKENIZER_ARGS[@]}"} \
     ${EVAL_EXTRA[@]+"${EVAL_EXTRA[@]}"} \
@@ -353,10 +425,10 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
 done
 [ "${FAILED}" -eq 0 ] || fatal "At least one shard failed; refusing to merge or upload"
 
-# 3. Merge (verifies bundle SHA, shard coverage, item-set hash, zero-tool)
+# 3. Merge (verifies model identity: bundle SHA or HF-baseline identity, shard coverage, item-set hash, zero-tool)
 "${PYTHON_BIN}" -B -m spatial_v2.eval_7bench_qa merge \
   --out-dir "${OUT_DIR}" --num-shards "${NUM_SHARDS}" \
-  --expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}" >"${LOG_DIR}/merge.log" 2>&1 \
+  "${MERGE_MODEL_ARGS[@]}" >"${LOG_DIR}/merge.log" 2>&1 \
   || { tail -n 40 "${LOG_DIR}/merge.log" >&2; fatal "Merge failed"; }
 cat "${OUT_DIR}/merged_tables.md"
 
@@ -366,4 +438,4 @@ gcloud storage cp "${OUT_DIR}/merged_receipt.json" "${GCS_OUT_URI%/}/merged_rece
 gcloud storage cp "${OUT_DIR}/merged_tables.md" "${GCS_OUT_URI%/}/merged_tables.md"
 gcloud storage cp "${WORK_ROOT}/eval7_receipts_${RUN_ID}.tar" "${GCS_OUT_URI%/}/eval7_receipts_${RUN_ID}.tar"
 gcloud storage ls "${GCS_OUT_URI%/}/merged_receipt.json" >/dev/null || fatal "Upload verification failed"
-log "DONE: ${GCS_OUT_URI%/}/merged_receipt.json (bundle ${EXPECTED_BUNDLE_SHA256})"
+log "DONE: ${GCS_OUT_URI%/}/merged_receipt.json (${MODEL_LABEL})"

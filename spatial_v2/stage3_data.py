@@ -1118,44 +1118,21 @@ def _norm_ts(ts: Sequence[float]) -> List[float]:
     return [(float(t) - lo) / den for t in ts]
 
 
-def build_zero_tool_eval_inputs(
+def select_zero_tool_eval_views(
     model_input: Dict[str, Any],
-    tokenizer: Any = None,
-    model: Any = None,
-    device: Any = "cpu",
     media_root: Optional[str] = None,
     num_views: int = 16,
-    grid_hw: Optional[Tuple[int, int]] = None,
     num_anchor_frames: int = K1_NUM_ANCHORS,
     timestamp_mode: str = "anchor_norm",
-    return_meta: bool = False,
 ) -> Dict[str, Any]:
-    """Gold-free `EvalItem.model_input` -> `model.generate_zero_tool(**kwargs)` inputs.
+    """Model-independent half of the zero-tool eval builder: media -> 32-anchor grid -> `num_views` views + prompt.
 
-    1. `resolve_eval_media` maps the item to staged frames or a video (fail closed, never text-only).
-    2. Media maps onto the 32-anchor grid (`0..31`, K1's `anchor_slots`): videos decode the 32 uniform anchor
-       frames with real PTS; dense frame dirs (`M > 32`) subsample to 32 anchors; `M <= 32` keeps every frame.
-    3. Counterfactual transforms (`resolve_eval_transforms`: explicit `eval_transforms` or DSI qid prefix) apply
-       to non-pre-transformed media only: `reverse` reverses the anchor sequence (`frames[::-1]`, PTS mirrored),
-       `hflip` flips the image width axis (and `cx -> W - cx` on supplied intrinsics). DSI-Bench media are the
-       benchmark's own per-aug clips, so their aug is recorded as `baked_transforms` and never applied twice.
-    4. `num_views` anchors are chosen to include `contact_frames_0idx` and prompt frame references (`frame 8 of
-       32`), uniform fill otherwise; `frame_indices` are anchor positions (always `< num_anchor_frames`).
-    5. Training PIL bilinear resize + Qwen / ImageNet normalization; the training frame-index prefix; the exact
-       training ChatML user prefix. `timestamps` are the anchors' PTS min-max normalized over the 32-anchor grid
-       (`timestamp_mode="anchor_norm"`, K1 training parity) or raw PTS seconds (`"seconds"`).
-    Returns `rgb_da3`, `rgb_qwen`, `input_ids`, `attention_mask`, `frame_indices`, `timestamps`, `view_mask`,
-    `tokenizer`, `eos_token_id`, `pad_token_id`, optional `K_supplied`/`K_ref_hw` (all `generate_zero_tool` kwargs),
-    plus gold-free `eval_media_meta` when `return_meta=True` (callers pop it before generation).
+    Shared by `build_zero_tool_eval_inputs` (sealed Spatial-V2 bundles) and the HF-baseline adapter in
+    `eval_7bench_qa.py`, so both see the same resolved media, transforms, selected anchors, and prompt text.
+    Returns `res`, `applied`, `baked`, `anchor_paths` | `anchor_frames`, `sel`, `do_hflip`, `prompt`
+    (frame-index prefix + question + options), `ts_all` (per-anchor, `timestamp_mode`), `ts_sec`, `n_anchor`,
+    `n_dense`, `contact`, `refs`, `media`.
     """
-    from .data_k1_local import IMAGENET_MEAN, IMAGENET_STD, QWEN_MEAN, QWEN_STD
-    from .stage2_data import format_frame_index_prompt
-
-    if tokenizer is None:
-        raise ValueError("build_zero_tool_eval_inputs requires the bundle tokenizer")
-    if grid_hw is None:
-        grid_hw = (8, 8) if bool(getattr(model, "tiny", False)) else (20, 20)
-    gh, gw = int(grid_hw[0]), int(grid_hw[1])
     n_anchor_max = int(num_anchor_frames)
 
     res = resolve_eval_media(model_input, media_root)
@@ -1225,25 +1202,16 @@ def build_zero_tool_eval_inputs(
     if sel and max(sel) >= n_anchor_max:
         raise AssertionError(f"frame_indices {sel} exceed the {n_anchor_max}-anchor grid")
 
-    if anchor_paths is not None:
-        sel_paths = [anchor_paths[i] for i in sel]
-        rgb_q = _load_paths_tensor(sel_paths, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
-        rgb_d = _load_paths_tensor(sel_paths, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
-    else:
-        picked = [anchor_frames[i] for i in sel]  # type: ignore[index]
-        rgb_q = _rgb_arrays_to_tensor(picked, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
-        rgb_d = _rgb_arrays_to_tensor(picked, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
-
     opts = model_input.get("options")
     if opts:
         letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         question = question + "\n" + "\n".join(f"{letters[i]}. {_strip_option_prefix(o)}" for i, o in enumerate(opts))
+    from .stage2_data import format_frame_index_prompt
+
     prompt = format_frame_index_prompt(question, sel)
     for mk in TOOL_MARKERS:
         if mk in prompt:
             raise ZeroToolViolation(f"Tool marker {mk!r} in eval prompt")
-    prefix = render_zero_tool_user_prefix(prompt, tokenizer)
-    ids = [int(x) for x in tokenizer.encode(prefix, add_special_tokens=False)]
 
     if timestamp_mode == "seconds":
         if ts_sec is None:
@@ -1253,6 +1221,109 @@ def build_zero_tool_eval_inputs(
         ts_all = _norm_ts(ts_raw)
     else:
         raise ValueError(f"Unknown timestamp_mode {timestamp_mode!r}")
+    return {"res": res, "applied": applied, "baked": baked, "anchor_paths": anchor_paths, "anchor_frames": anchor_frames,
+            "sel": sel, "do_hflip": do_hflip, "prompt": prompt, "ts_all": ts_all, "ts_sec": ts_sec, "n_anchor": n_anchor,
+            "n_dense": n_dense, "contact": contact, "refs": refs, "media": media}
+
+
+def load_selected_view_images(views: Dict[str, Any], height: int, width: int) -> List[Any]:
+    """The selected views as RGB PIL images, resized exactly like the bundle builder's `rgb_qwen` path.
+
+    PIL `BILINEAR` resize to `(width, height)` (as `_load_rgb_tensor` / `_rgb_arrays_to_tensor`), then the
+    width-axis flip when `hflip` applies (flip after resize, same order as the bundle builder).
+    """
+    from PIL import Image
+
+    sel = views["sel"]
+    out: List[Any] = []
+    if views["anchor_paths"] is not None:
+        for i in sel:
+            with Image.open(views["anchor_paths"][i]) as im:
+                out.append(im.convert("RGB").resize((width, height), resample=Image.BILINEAR))
+    else:
+        for i in sel:
+            f = views["anchor_frames"][i]
+            out.append(Image.fromarray(np.asarray(f, dtype=np.uint8)).convert("RGB").resize((width, height), resample=Image.BILINEAR))
+    if views["do_hflip"]:
+        out = [im.transpose(Image.FLIP_LEFT_RIGHT) for im in out]
+    return out
+
+
+def zero_tool_eval_media_meta(model_input: Dict[str, Any], views: Dict[str, Any], timestamp_mode: str) -> Dict[str, Any]:
+    """Gold-free provenance block (`eval_media_meta`) for one built eval item."""
+    res, sel, ts_sec = views["res"], views["sel"], views["ts_sec"]
+    return {
+        "source": str(res.get("source")),
+        "kind": res["kind"],
+        "n_dense_frames": int(views["n_dense"]),
+        "n_anchor": int(views["n_anchor"]),
+        "applied_transforms": views["applied"],
+        "baked_transforms": views["baked"],
+        "pre_transformed": bool(res.get("pre_transformed")),
+        "required_anchors": sorted(set(views["contact"] + views["refs"])),
+        "timestamp_mode": timestamp_mode,
+        "timestamps_sec": [round(float(ts_sec[i]), 6) for i in sel] if ts_sec is not None else None,
+        "twin_type": model_input.get("twin_type"),
+        "twin_pixel_transform": "identity" if model_input.get("twin_type") else None,
+    }
+
+
+def build_zero_tool_eval_inputs(
+    model_input: Dict[str, Any],
+    tokenizer: Any = None,
+    model: Any = None,
+    device: Any = "cpu",
+    media_root: Optional[str] = None,
+    num_views: int = 16,
+    grid_hw: Optional[Tuple[int, int]] = None,
+    num_anchor_frames: int = K1_NUM_ANCHORS,
+    timestamp_mode: str = "anchor_norm",
+    return_meta: bool = False,
+) -> Dict[str, Any]:
+    """Gold-free `EvalItem.model_input` -> `model.generate_zero_tool(**kwargs)` inputs.
+
+    1. `resolve_eval_media` maps the item to staged frames or a video (fail closed, never text-only).
+    2. Media maps onto the 32-anchor grid (`0..31`, K1's `anchor_slots`): videos decode the 32 uniform anchor
+       frames with real PTS; dense frame dirs (`M > 32`) subsample to 32 anchors; `M <= 32` keeps every frame.
+    3. Counterfactual transforms (`resolve_eval_transforms`: explicit `eval_transforms` or DSI qid prefix) apply
+       to non-pre-transformed media only: `reverse` reverses the anchor sequence (`frames[::-1]`, PTS mirrored),
+       `hflip` flips the image width axis (and `cx -> W - cx` on supplied intrinsics). DSI-Bench media are the
+       benchmark's own per-aug clips, so their aug is recorded as `baked_transforms` and never applied twice.
+    4. `num_views` anchors are chosen to include `contact_frames_0idx` and prompt frame references (`frame 8 of
+       32`), uniform fill otherwise; `frame_indices` are anchor positions (always `< num_anchor_frames`).
+    5. Training PIL bilinear resize + Qwen / ImageNet normalization; the training frame-index prefix; the exact
+       training ChatML user prefix. `timestamps` are the anchors' PTS min-max normalized over the 32-anchor grid
+       (`timestamp_mode="anchor_norm"`, K1 training parity) or raw PTS seconds (`"seconds"`).
+    Returns `rgb_da3`, `rgb_qwen`, `input_ids`, `attention_mask`, `frame_indices`, `timestamps`, `view_mask`,
+    `tokenizer`, `eos_token_id`, `pad_token_id`, optional `K_supplied`/`K_ref_hw` (all `generate_zero_tool` kwargs),
+    plus gold-free `eval_media_meta` when `return_meta=True` (callers pop it before generation).
+    """
+    from .data_k1_local import IMAGENET_MEAN, IMAGENET_STD, QWEN_MEAN, QWEN_STD
+
+    if tokenizer is None:
+        raise ValueError("build_zero_tool_eval_inputs requires the bundle tokenizer")
+    if grid_hw is None:
+        grid_hw = (8, 8) if bool(getattr(model, "tiny", False)) else (20, 20)
+    gh, gw = int(grid_hw[0]), int(grid_hw[1])
+
+    views = select_zero_tool_eval_views(model_input, media_root=media_root, num_views=num_views,
+                                        num_anchor_frames=num_anchor_frames, timestamp_mode=timestamp_mode)
+    sel, applied, do_hflip = views["sel"], views["applied"], views["do_hflip"]
+    anchor_paths, anchor_frames, n_anchor = views["anchor_paths"], views["anchor_frames"], views["n_anchor"]
+    media, ts_all = views["media"], views["ts_all"]
+
+    if anchor_paths is not None:
+        sel_paths = [anchor_paths[i] for i in sel]
+        rgb_q = _load_paths_tensor(sel_paths, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
+        rgb_d = _load_paths_tensor(sel_paths, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
+    else:
+        picked = [anchor_frames[i] for i in sel]  # type: ignore[index]
+        rgb_q = _rgb_arrays_to_tensor(picked, gh * 16, gw * 16, QWEN_MEAN, QWEN_STD, hflip=do_hflip)
+        rgb_d = _rgb_arrays_to_tensor(picked, gh * 14, gw * 14, IMAGENET_MEAN, IMAGENET_STD, hflip=do_hflip)
+
+    prefix = render_zero_tool_user_prefix(views["prompt"], tokenizer)
+    ids = [int(x) for x in tokenizer.encode(prefix, add_special_tokens=False)]
+
     ts = torch.tensor([float(ts_all[i]) for i in sel], dtype=torch.float32)
 
     dev = torch.device(device) if not isinstance(device, torch.device) else device
@@ -1290,18 +1361,5 @@ def build_zero_tool_eval_inputs(
         out["K_ref_hw"] = (int(ref_hw[0]), int(ref_hw[1]))
     if not return_meta:
         return out
-    out["eval_media_meta"] = {
-        "source": str(res.get("source")),
-        "kind": res["kind"],
-        "n_dense_frames": int(n_dense),
-        "n_anchor": int(n_anchor),
-        "applied_transforms": applied,
-        "baked_transforms": baked,
-        "pre_transformed": bool(res.get("pre_transformed")),
-        "required_anchors": sorted(set(contact + refs)),
-        "timestamp_mode": timestamp_mode,
-        "timestamps_sec": [round(float(ts_sec[i]), 6) for i in sel] if ts_sec is not None else None,
-        "twin_type": model_input.get("twin_type"),
-        "twin_pixel_transform": "identity" if model_input.get("twin_type") else None,
-    }
+    out["eval_media_meta"] = zero_tool_eval_media_meta(model_input, views, timestamp_mode)
     return out
