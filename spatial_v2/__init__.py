@@ -6,9 +6,16 @@ from .arm_c_loader import (
     ArmCTrunkOutput,
     TinyArmCTrunk,
 )
+from .causal_arm_c import (
+    arm_c_kv_cache_context,
+    build_timestamp_causal_token_mask,
+    build_timestamp_causal_view_mask,
+)
 from .config import (
+    ArmCV1Config,
     DeltaGeoBiasConfig,
     EpiAdapterConfig,
+    FastDeltaNetConfig,
     FlowExpertConfig,
     GaugeTwinConfig,
     GeoControlSlotsConfig,
@@ -16,18 +23,37 @@ from .config import (
     LossWeightsConfig,
     MODEL_REGISTRY,
     Metric3DRoPEConfig,
+    MicroGrounderConfig,
     NativeDepthConfig,
+    NavV1Config,
     QWEN35_9B_DELTANET_LAYERS,
     QWEN35_9B_FULL_ATTN_LAYERS,
+    ServingConfig,
     SpatialForcing2Config,
     SpatialV2Config,
     SpatialV2UnifiedConfig,
     TTBAConfig,
     VLAActionHeadConfig,
     ViewSetBatch,
+    VisionLoRAConfig,
     build_unified_config,
     build_viewset_batch,
 )
+from .fast_deltanet import (
+    install_fast_deltanet_backend,
+    make_chunk_gated_delta_rule,
+    solve_tril_inv_triangular,
+    solve_tril_inv_triton_fwdsub,
+)
+from .micro_grounder import QwenMicroGrounder, QwenMicroGrounderOutput
+from .nav_head import FactorizedNavActionHead, build_differentiable_polar_freespace_grid
+from .qwen_vision_features import (
+    QwenVisionFeaturesOutput,
+    QwenVisionLoRALinear,
+    extract_qwen_vision_features,
+    install_qwen_vision_lora,
+)
+from .stream_state import ArmCKVCache, ObservationKey, StreamState, StructuredEntityState
 from .epi_adapter import (
     DA3SmallStemAdapter, EpiAdapter, EpiAdapterOutput, EpiBlock,
     RMSNorm, apply_2d_axial_rope, pack_views_for_temporal_patch2, prevent_temporal_patch_bleeding,
@@ -48,11 +74,17 @@ from .native_depth import (
     build_signed_intrinsics_matrix,
 )
 from .native_slots import (
+    DifferentiableMasklet3DLifter,
     GatedSlotCrossAttention,
     GeoControlSlots,
     GeoControlSlotsOutput,
     GeoSlotStreamState,
     HighResRGBStem,
+    PerViewLiftOutput,
+    QMGSE3BridgeOutput,
+    QMGToSE3SlotBridge,
+    SE3PrecisionBeliefFuser,
+    StructuredSE3ControlSlots,
     build_differentiable_box_grid,
 )
 from .ttba import TTBA, TTBADiagnostics, TTBAOutput, compute_ray_yaw_disagreement_deg

@@ -39,6 +39,14 @@ from safetensors.torch import save_file as save_safetensors_file
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
 
 from .arm_c_loader import DEFAULT_DA3_DIR
+from .config import (
+    ArmCV1Config,
+    FastDeltaNetConfig,
+    MicroGrounderConfig,
+    NavV1Config,
+    ServingConfig,
+    VisionLoRAConfig,
+)
 from .data_k1_local import DEFAULT_EXCL_DIR, DEFAULT_FRAMES_ROOT, DEFAULT_MANIFEST_PATH
 from .stage1a_model import DEFAULT_DA3_CKPT, DEFAULT_QWEN_VISUAL_CKPT, DA3GiantTeacher
 from .stage2_data import (
@@ -244,6 +252,7 @@ def export_consolidated_bundle(
     rank: int = 0,
     extra_metadata: Optional[Dict[str, object]] = None,
     optimizer_steps: Optional[int] = None,
+    trained_subsystems: Optional[Dict[str, bool]] = None,
 ) -> Dict[str, object]:
     """Export a self-contained single-checkpoint Spatial-V2 deployment bundle (P0.3, P0.4, P0.8).
 
@@ -294,8 +303,20 @@ def export_consolidated_bundle(
     eff_opt_steps = int(
         optimizer_steps if optimizer_steps is not None else getattr(model, "optimizer_steps", 0)
     )
+    eff_trained_subsystems: Dict[str, bool] = (
+        {k: bool(v) for k, v in trained_subsystems.items()}
+        if trained_subsystems is not None
+        else dict(
+            getattr(
+                model,
+                "trained_subsystems",
+                {"lm": False, "geometry": False, "slots": False, "vla": False},
+            )
+        )
+    )
     model_cfg: Dict[str, object] = dict(model.export_config_dict())
     model_cfg["optimizer_steps"] = eff_opt_steps
+    model_cfg["trained_subsystems"] = eff_trained_subsystems
     model_cfg["format"] = "spatial_v2_consolidated_v2"
     model_cfg["requires_teacher_files"] = False
     model_cfg["external_tool_calls_at_inference"] = False
@@ -388,6 +409,43 @@ def cold_load_consolidated_bundle(
             else None
         )
 
+        mg_cfg = (
+            MicroGrounderConfig(**model_cfg["micro_grounder_cfg"])
+            if isinstance(model_cfg.get("micro_grounder_cfg"), dict)
+            else None
+        )
+        vl_cfg = (
+            VisionLoRAConfig(**model_cfg["vision_lora_cfg"])
+            if isinstance(model_cfg.get("vision_lora_cfg"), dict)
+            else None
+        )
+        ac_cfg = (
+            ArmCV1Config(**model_cfg["arm_c_v1_cfg"])
+            if isinstance(model_cfg.get("arm_c_v1_cfg"), dict)
+            else None
+        )
+        fd_cfg = (
+            FastDeltaNetConfig(**model_cfg["fast_deltanet_cfg"])
+            if isinstance(model_cfg.get("fast_deltanet_cfg"), dict)
+            else None
+        )
+        nv_cfg = (
+            NavV1Config(**model_cfg["nav_v1_cfg"])
+            if isinstance(model_cfg.get("nav_v1_cfg"), dict)
+            else None
+        )
+        sv_cfg = (
+            ServingConfig(**model_cfg["serving_cfg"])
+            if isinstance(model_cfg.get("serving_cfg"), dict)
+            else None
+        )
+        slots_impl = model_cfg.get(
+            "slots_implementation",
+            model_cfg.get("geo_slots_cfg", {}).get("implementation", "legacy")
+            if isinstance(model_cfg.get("geo_slots_cfg"), dict)
+            else "legacy",
+        )
+
         model = SpatialV2Stage2Model(
             frontend=model_cfg["frontend"],
             init_ckpt=None,
@@ -401,6 +459,7 @@ def cold_load_consolidated_bundle(
             tap_layers=tuple(int(x) for x in model_cfg.get("tap_layers", [16, 24])),
             slot_inject_layers=tuple(int(x) for x in model_cfg.get("slot_inject_layers", [16, 24])),
             freeze_scale_donor=bool(model_cfg.get("freeze_scale_donor", True)),
+            scale_donor_enabled=bool(model_cfg.get("scale_donor_loaded", False)),
             freeze_qwen_vision=bool(model_cfg.get("freeze_qwen_vision", False)),
             arm_c_trunk_mode=model_cfg.get("arm_c_trunk_mode", "last4"),
             rope_max_coord=int(model_cfg.get("rope_max_coord", 27)),
@@ -423,6 +482,13 @@ def cold_load_consolidated_bundle(
             gradient_checkpointing=False,
             tiny=bool(model_cfg.get("tiny", False)),
             param_dtype=dtype,
+            micro_grounder_cfg=mg_cfg,
+            vision_lora_cfg=vl_cfg,
+            slots_implementation=slots_impl,
+            arm_c_v1_cfg=ac_cfg,
+            fast_deltanet_cfg=fd_cfg,
+            nav_v1_cfg=nv_cfg,
+            serving_cfg=sv_cfg,
         )
 
         # P0.3: Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -432,11 +498,16 @@ def cold_load_consolidated_bundle(
         if forbidden:
             raise RuntimeError(f"Consolidated bundle contains forbidden da3_metric weights: {forbidden[:5]}")
         model.load_state_dict(sd, strict=True)
+        model.optimizer_steps = int(model_cfg.get("optimizer_steps", 0))
+        if isinstance(model_cfg.get("trained_subsystems"), dict):
+            model.trained_subsystems = {k: bool(v) for k, v in model_cfg["trained_subsystems"].items()}
 
         if dtype is not None:
             model = model.to(device=device, dtype=dtype)
         else:
             model = model.to(device=device)
+        if model.scale_donor.log_gamma_donor is not None:
+            model.scale_donor.log_gamma_donor.data = model.scale_donor.log_gamma_donor.data.float()
         model.enforce_gated_deltanet_fp32()
 
         expected_fp32_count = int(manifest.get("gated_deltanet_fp32_count", 72))
@@ -530,6 +601,8 @@ def save_stage2_checkpoint(
         payload["qwen_oft_head"] = _sub_sd("qwen_oft_head")
     if model.nav_action_head is not None:
         payload["nav_action_head"] = _sub_sd("nav_action_head")
+    if model.micro_grounder is not None:
+        payload["micro_grounder"] = _sub_sd("micro_grounder")
     if save_full:
         payload["model_state_dict"] = full_sd
         payload["lm_state_dict"] = _sub_sd("lm")
@@ -626,12 +699,33 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--gcs-sync-uri", type=str, default="")
     ap.add_argument("--manifest", type=str, default=DEFAULT_MANIFEST_PATH)
     ap.add_argument("--frames-root", type=str, default=DEFAULT_FRAMES_ROOT)
+    ap.add_argument("--gt-root", type=str, default=None, help="Optional relocated GT .npz root for Orchard staging")
     ap.add_argument("--excl-dir", type=str, default=DEFAULT_EXCL_DIR)
     ap.add_argument("--e05-jsonl", type=str, default=DEFAULT_E05_JSONL)
     ap.add_argument("--random-subsample", action="store_true")
     ap.add_argument("--num-workers", type=int, default=2)
     ap.add_argument("--log-every", type=int, default=1)
     ap.add_argument("--seed", type=int, default=20261128)
+    # Spatial-V2 v1.0 modular flags (ALL default to legacy off -> 0 overhead on legacy invocations!)
+    ap.add_argument("--enable-micro-grounder", action="store_true")
+    ap.add_argument("--enable-vision-lora", action="store_true")
+    ap.add_argument("--vision-lora-rank", type=int, default=16)
+    ap.add_argument("--slots-implementation", type=str, choices=("legacy", "structured_se3"), default="legacy")
+    ap.add_argument(
+        "--arm-c-attention-mode",
+        type=str,
+        choices=("legacy", "bidirectional", "timestamp_causal", "mixed"),
+        default="legacy",
+    )
+    ap.add_argument(
+        "--fast-deltanet-backend",
+        type=str,
+        choices=("reference", "solve_triangular", "triton_fwdsub"),
+        default="reference",
+    )
+    ap.add_argument("--nav-factorized-stop", action="store_true")
+    ap.add_argument("--nav-spatial-cond", action="store_true")
+    ap.add_argument("--action-exit-layer", type=int, default=None)
     return ap.parse_args()
 
 
@@ -694,6 +788,41 @@ def main() -> None:
         gradient_checkpointing=(not args.no_grad_ckpt),
         tiny=args.tiny,
         param_dtype=model_param_dtype,
+        micro_grounder_cfg=MicroGrounderConfig(
+            enabled=bool(args.enable_micro_grounder),
+            d_model=64 if args.tiny else 256,
+            d_fpn=32 if args.tiny else 128,
+            num_heads=4 if args.tiny else 8,
+            num_vl_layers=1 if args.tiny else 2,
+            mid_vision_block=2 if args.tiny else 17,
+        )
+        if args.enable_micro_grounder
+        else None,
+        vision_lora_cfg=VisionLoRAConfig(
+            enabled=bool(args.enable_vision_lora),
+            rank=int(args.vision_lora_rank),
+            alpha=float(args.vision_lora_rank) * 2.0,
+            start_block=2 if args.tiny else 25,
+            end_block=4 if args.tiny else 27,
+        )
+        if args.enable_vision_lora
+        else None,
+        slots_implementation=args.slots_implementation,
+        arm_c_v1_cfg=ArmCV1Config(attention_mode=args.arm_c_attention_mode)
+        if args.arm_c_attention_mode != "legacy"
+        else None,
+        fast_deltanet_cfg=FastDeltaNetConfig(backend=args.fast_deltanet_backend)
+        if args.fast_deltanet_backend != "reference"
+        else None,
+        nav_v1_cfg=NavV1Config(
+            factorized_stop=bool(args.nav_factorized_stop),
+            native_spatial_conditioning=bool(args.nav_spatial_cond),
+        )
+        if (args.nav_factorized_stop or args.nav_spatial_cond)
+        else None,
+        serving_cfg=ServingConfig(action_exit_layer=args.action_exit_layer)
+        if args.action_exit_layer is not None
+        else None,
     ).to(device=device, dtype=model_param_dtype)
     model.verify_fp32_deltanet(expected_count=72)
 
@@ -777,6 +906,7 @@ def main() -> None:
             manifest_path=args.manifest,
             frames_root=args.frames_root,
             excl_dir=args.excl_dir,
+            gt_root=args.gt_root,
             e05_jsonl=e05_jsonl_eff,
             random_subsample=args.random_subsample,
             seed=args.seed,
@@ -920,6 +1050,7 @@ def main() -> None:
                         labels=gpu_batch["labels"],
                         timestamps=gpu_batch["timestamps"],
                         view_mask=gpu_batch["view_mask"],
+                        frame_ids=gpu_batch.get("frame_ids"),
                         batch=gpu_batch,
                         teacher_feats=teacher_feats,
                         return_logits=False,
@@ -940,8 +1071,10 @@ def main() -> None:
         grad_norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm).item())
         if not math.isfinite(grad_norm):
             raise RuntimeError(f"Non-finite gradient norm detected at step {step}: grad_norm={grad_norm}")
+        pre_step_checksums = model.snapshot_subsystem_checksums()
         optimizer.step()
         model.optimizer_steps = step
+        model.record_trained_subsystems_delta(pre_step_checksums, is_dist=is_dist, device=device)
 
         # All-reduce scalar step metrics across ranks so rank 0 logs true cluster-wide means!
         if is_dist and accum_metrics:

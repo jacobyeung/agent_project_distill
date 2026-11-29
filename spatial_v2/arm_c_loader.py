@@ -25,7 +25,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from .causal_arm_c import ArmCAttentionMode, arm_c_kv_cache_context, build_timestamp_causal_token_mask
 from .epi_adapter import RMSNorm
+from .stream_state import ArmCKVCache, ObservationKey
 
 DEFAULT_DA3_DIR = "/scratch/jjyeung/geo_bakeoff_kit/assets/da3"
 DEFAULT_DA3_CKPT = "/scratch/jjyeung/geo_bakeoff_kit/assets/da3/model.safetensors"
@@ -153,6 +155,9 @@ class ArmCTrunkOutput:
     grid_hw: Tuple[int, int]         # (H2, W2)
     da3_metric_depth: Optional[torch.Tensor] = None  # Only populated if include_metric_teacher=True
     da3_metric_scale: Optional[torch.Tensor] = None  # Only populated if include_metric_teacher=True
+    rel_depth_full: Optional[torch.Tensor] = None    # [B, N, H, W] full-res DualDPT relative depth (280x280, zero extra FLOPs!)
+    rel_conf_full: Optional[torch.Tensor] = None     # [B, N, H, W] full-res DualDPT confidence (280x280)
+    next_kv_cache: Optional[ArmCKVCache] = None      # Functional updated ArmCKVCache when KV streaming is active
 
 
 def resolve_da3_weights_path(da3_path: str | Path) -> Path:
@@ -643,34 +648,28 @@ class ArmCPretrainedTrunk(nn.Module):
         tokens_per_view: int,
         streaming_causal: bool,
         device: torch.device,
+        timestamps: Optional[torch.Tensor] = None,
+        attention_mode: ArmCAttentionMode = "legacy",
     ) -> Optional[torch.Tensor]:
         """Build `[B, N*T, N*T]` boolean SDPA mask (`True = attend`) for single-pass collective-safe global attn.
 
         - Non-streaming with all valid views -> returns `None` (full unmasked SDPA).
-        - Non-streaming with masked views -> query view `q` attends ONLY to valid key views `k` (`vm[b, k]`).
-        - Streaming causal -> query view `q` attends ONLY to valid prefix key views `k <= q & vm[b, k]`.
-        - Empty prefix / all-invalid row fallback -> self-view diagonal `k == q` prevents NaN in SDPA while
-          post-forward masking zeroes invalid-view outputs cleanly.
+        - `attention_mode == "timestamp_causal"` (or `streaming_causal=True` with `timestamps`):
+          query view `i` attends to all valid key views `j` with `t_j <= t_i` (simultaneous multi-camera
+          views with identical timestamp attend to EACH OTHER bidirectionally!).
+        - `streaming_causal=True` without `timestamps`: index-causal `j <= i & vm[b, j]`.
+        - Empty prefix / all-invalid row fallback -> self-view diagonal `j == i` prevents NaN in SDPA.
         """
-        vm_b = (
-            view_mask.to(device=device).bool()
-            if view_mask is not None
-            else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+        return build_timestamp_causal_token_mask(
+            bsz=bsz,
+            n_views=n_views,
+            tokens_per_view=tokens_per_view,
+            device=device,
+            view_mask=view_mask,
+            timestamps=timestamps,
+            streaming_causal=streaming_causal,
+            attention_mode=attention_mode,
         )
-        all_valid = bool(vm_b.all().item())
-        if (not streaming_causal) and all_valid:
-            return None
-
-        if streaming_causal and n_views > 1:
-            idx = torch.arange(n_views, device=device)
-            causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [N, N]: k <= q
-            view_allow = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)  # [B, N, N]
-        else:
-            view_allow = vm_b.unsqueeze(1).expand(bsz, n_views, n_views).clone()  # [B, N, N]
-
-        eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
-        view_allow = torch.where(view_allow.any(dim=-1, keepdim=True), view_allow, eye_n)
-        return view_allow.repeat_interleave(tokens_per_view, dim=1).repeat_interleave(tokens_per_view, dim=2)
 
     def _run_backbone_live(
         self,
@@ -678,12 +677,17 @@ class ArmCPretrainedTrunk(nn.Module):
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
         view_mask: Optional[torch.Tensor] = None,
-    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        timestamps: Optional[torch.Tensor] = None,
+        attention_mode: ArmCAttentionMode = "legacy",
+        kv_cache: Optional[ArmCKVCache] = None,
+        camera_ids: Optional[Sequence[int]] = None,
+        frame_ids: Optional[Sequence[int]] = None,
+    ) -> Tuple[List[Tuple[torch.Tensor, torch.Tensor]], Optional[ArmCKVCache]]:
         """Run DA3 40-block ViT-G/14 in ONE uniform collective-safe pass per batch (zero view_mask branching!).
 
-        Invokes every `vit.blocks[i]` (0..39) and `vit.norm` EXACTLY ONCE per batch regardless of
-        `view_mask` sparsity or `streaming_causal`, so multi-rank FSDP2 ranks with different valid-view
-        masks always execute identical all-gather / reduce-scatter collective sequences (P0).
+        Invokes every `vit.blocks[i]` (0..39) and `vit.norm` EXACTLY ONCE per batch via normal module
+        `__call__` (never bypassing FSDP2 hooks!), supporting bidirectional, timestamp block-causal
+        (`t_j <= t_i`), and inference KV-cache streaming cleanly.
         """
         from depth_anything_3.model.reference_view_selector import (
             reorder_by_reference,
@@ -702,7 +706,8 @@ class ArmCPretrainedTrunk(nn.Module):
             else torch.ones((bsz, n_views), dtype=torch.bool, device=rgb.device)
         )
         all_valid = bool(vm_b.all().item())
-        effective_ref = "first" if streaming_causal else ref_view_strategy
+        use_causal = bool(streaming_causal) or (attention_mode == "timestamp_causal")
+        effective_ref = "first" if use_causal else ref_view_strategy
 
         # Split frozen stem vs live differentiable tail:
         #   - lora16: blocks 0..12 frozen, blocks 13..39 live differentiable
@@ -710,7 +715,9 @@ class ArmCPretrainedTrunk(nn.Module):
         live_start = 13 if self.trunk_mode == "lora16" else self.split_block_idx
 
         def _assign_camera_tokens(tensor_x: torch.Tensor) -> torch.Tensor:
-            if all_valid or n_views == 1:
+            if kv_cache is not None and kv_cache.num_cached_views > 0:
+                cam_tok = vit.camera_token[:, 1:].expand(bsz, n_views, -1)
+            elif all_valid or n_views == 1:
                 ref_token = vit.camera_token[:, :1].expand(bsz, -1, -1)
                 if n_views > 1:
                     src_token = vit.camera_token[:, 1:].expand(bsz, n_views - 1, -1)
@@ -718,7 +725,6 @@ class ArmCPretrainedTrunk(nn.Module):
                 else:
                     cam_tok = ref_token
             else:
-                # Place ref_token on each sample's first valid view so masked leading views never take ref slot
                 first_v = vm_b.long().argmax(dim=1)  # [B]
                 is_ref = torch.arange(n_views, device=tensor_x.device).unsqueeze(0) == first_v.unsqueeze(1)
                 ref_tok = vit.camera_token[:, :1].expand(bsz, n_views, -1)
@@ -728,48 +734,109 @@ class ArmCPretrainedTrunk(nn.Module):
             out_t[:, :, 0] = cam_tok.to(dtype=tensor_x.dtype)
             return out_t
 
-        with torch.no_grad():
-            x = vit.prepare_tokens_with_masks(rgb)
-            toks_per_view = x.shape[2]
-            global_attn_mask = self._build_view_global_attn_mask(
-                view_mask=vm_b,
-                bsz=bsz,
-                n_views=n_views,
-                tokens_per_view=toks_per_view,
-                streaming_causal=streaming_causal,
-                device=x.device,
-            )
-            pos, pos_nodiff = vit._prepare_rope(bsz, n_views, h, w, x.device)
-            out_early: List[Tuple[torch.Tensor, torch.Tensor]] = []
-            local_x: Optional[torch.Tensor] = None
-            b_idx: Optional[torch.Tensor] = None
-
-            for i in range(live_start):
-                blk = vit.blocks[i]
-                g_pos, l_pos = (None, None) if (i < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
-
-                if (
-                    (not streaming_causal)
-                    and all_valid
-                    and vit.alt_start != -1
-                    and i == vit.alt_start - 1
-                    and x.shape[1] >= THRESH_FOR_REF_SELECTION
-                ):
-                    b_idx = select_reference_view(x, strategy=effective_ref)
-                    x = reorder_by_reference(x, b_idx)
-                    local_x = reorder_by_reference(local_x, b_idx)
-
-                if vit.alt_start != -1 and i == vit.alt_start:
-                    x = _assign_camera_tokens(x)
-
-                if vit.alt_start != -1 and i >= vit.alt_start and i % 2 == 1:
-                    x = vit.process_attention(x, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
+        use_kv = (kv_cache is not None) and (not self.training)
+        kv_ctx = arm_c_kv_cache_context(vit.blocks, vit.alt_start, kv_cache) if use_kv else None
+        kv_rt = kv_ctx.__enter__() if kv_ctx is not None else None
+        try:
+            with torch.no_grad():
+                x = vit.prepare_tokens_with_masks(rgb)
+                toks_per_view = x.shape[2]
+                if use_kv:
+                    # KV-cached incremental inference: current views attend to all cached views + causal current views
+                    n_prev = kv_cache.num_cached_views if kv_cache is not None else 0
+                    cur_mask = self._build_view_global_attn_mask(
+                        view_mask=vm_b,
+                        bsz=bsz,
+                        n_views=n_views,
+                        tokens_per_view=toks_per_view,
+                        streaming_causal=use_causal,
+                        device=x.device,
+                        timestamps=timestamps,
+                        attention_mode=attention_mode,
+                    )
+                    if n_prev > 0:
+                        prev_allow = torch.ones((bsz, n_views * toks_per_view, n_prev * toks_per_view), dtype=torch.bool, device=x.device)
+                        cur_allow = (
+                            cur_mask
+                            if cur_mask is not None
+                            else torch.ones((bsz, n_views * toks_per_view, n_views * toks_per_view), dtype=torch.bool, device=x.device)
+                        )
+                        global_attn_mask = torch.cat([prev_allow, cur_allow], dim=2)
+                    else:
+                        global_attn_mask = cur_mask
                 else:
-                    x = vit.process_attention(x, blk, "local", pos=l_pos)
-                    local_x = x
+                    global_attn_mask = self._build_view_global_attn_mask(
+                        view_mask=vm_b,
+                        bsz=bsz,
+                        n_views=n_views,
+                        tokens_per_view=toks_per_view,
+                        streaming_causal=streaming_causal,
+                        device=x.device,
+                        timestamps=timestamps,
+                        attention_mode=attention_mode,
+                    )
+                pos, pos_nodiff = vit._prepare_rope(bsz, n_views, h, w, x.device)
+                out_early: List[Tuple[torch.Tensor, torch.Tensor]] = []
+                local_x: Optional[torch.Tensor] = None
+                b_idx: Optional[torch.Tensor] = None
 
-                if i in (19, 27, 33):
-                    out_x = torch.cat([local_x, x], dim=-1)
+                for i in range(live_start):
+                    blk = vit.blocks[i]
+                    g_pos, l_pos = (None, None) if (i < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
+
+                    if (
+                        (not use_causal)
+                        and (not use_kv)
+                        and all_valid
+                        and vit.alt_start != -1
+                        and i == vit.alt_start - 1
+                        and x.shape[1] >= THRESH_FOR_REF_SELECTION
+                    ):
+                        b_idx = select_reference_view(x, strategy=effective_ref)
+                        x = reorder_by_reference(x, b_idx)
+                        local_x = reorder_by_reference(local_x, b_idx)
+
+                    if vit.alt_start != -1 and i == vit.alt_start:
+                        x = _assign_camera_tokens(x)
+
+                    if vit.alt_start != -1 and i >= vit.alt_start and i % 2 == 1:
+                        x = vit.process_attention(x, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
+                    else:
+                        x = vit.process_attention(x, blk, "local", pos=l_pos)
+                        local_x = x
+
+                    if i in (19, 27, 33):
+                        out_x = torch.cat([local_x, x], dim=-1)
+                        if b_idx is not None:
+                            out_x = restore_original_order(out_x, b_idx)
+                        cam_i = out_x[:, :, 0]
+                        patch_i = torch.cat(
+                            [out_x[..., : vit.embed_dim], vit.norm(out_x[..., vit.embed_dim :])],
+                            dim=-1,
+                        )[..., patch_start:, :]
+                        out_early.append((patch_i, cam_i))
+
+                x_stem = x.detach()
+                local_x_stem = local_x.detach() if local_x is not None else x.detach()
+
+            # Live differentiable tail (blocks live_start..39 + norm) — always 1 call per block!
+            x_s = x_stem
+            local_s = local_x_stem
+            for idx in range(live_start, len(vit.blocks)):
+                blk = vit.blocks[idx]
+                g_pos, l_pos = (None, None) if (idx < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
+
+                if vit.alt_start != -1 and idx == vit.alt_start:
+                    x_s = _assign_camera_tokens(x_s)
+
+                if vit.alt_start != -1 and idx >= vit.alt_start and idx % 2 == 1:
+                    x_s = vit.process_attention(x_s, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
+                else:
+                    x_s = vit.process_attention(x_s, blk, "local", pos=l_pos)
+                    local_s = x_s
+
+                if idx in (19, 27, 33):
+                    out_x = torch.cat([local_s, x_s], dim=-1)
                     if b_idx is not None:
                         out_x = restore_original_order(out_x, b_idx)
                     cam_i = out_x[:, :, 0]
@@ -779,46 +846,42 @@ class ArmCPretrainedTrunk(nn.Module):
                     )[..., patch_start:, :]
                     out_early.append((patch_i, cam_i))
 
-            x_stem = x.detach()
-            local_x_stem = local_x.detach() if local_x is not None else x.detach()
+            out_39 = torch.cat([local_s, x_s], dim=-1)
+            if b_idx is not None:
+                out_39 = restore_original_order(out_39, b_idx)
+            c_39 = out_39[:, :, 0]
+            p_39 = torch.cat(
+                [out_39[..., : vit.embed_dim], vit.norm(out_39[..., vit.embed_dim :])],
+                dim=-1,
+            )[..., patch_start:, :]
 
-        # Live differentiable tail (blocks live_start..39 + norm) — always 1 call per block!
-        x_s = x_stem
-        local_s = local_x_stem
-        for idx in range(live_start, len(vit.blocks)):
-            blk = vit.blocks[idx]
-            g_pos, l_pos = (None, None) if (idx < vit.rope_start or vit.rope is None) else (pos_nodiff, pos)
-
-            if vit.alt_start != -1 and idx == vit.alt_start:
-                x_s = _assign_camera_tokens(x_s)
-
-            if vit.alt_start != -1 and idx >= vit.alt_start and idx % 2 == 1:
-                x_s = vit.process_attention(x_s, blk, "global", pos=g_pos, attn_mask=global_attn_mask)
-            else:
-                x_s = vit.process_attention(x_s, blk, "local", pos=l_pos)
-                local_s = x_s
-
-            if idx in (19, 27, 33):
-                out_x = torch.cat([local_s, x_s], dim=-1)
-                if b_idx is not None:
-                    out_x = restore_original_order(out_x, b_idx)
-                cam_i = out_x[:, :, 0]
-                patch_i = torch.cat(
-                    [out_x[..., : vit.embed_dim], vit.norm(out_x[..., vit.embed_dim :])],
-                    dim=-1,
-                )[..., patch_start:, :]
-                out_early.append((patch_i, cam_i))
-
-        out_39 = torch.cat([local_s, x_s], dim=-1)
-        if b_idx is not None:
-            out_39 = restore_original_order(out_39, b_idx)
-        c_39 = out_39[:, :, 0]
-        p_39 = torch.cat(
-            [out_39[..., : vit.embed_dim], vit.norm(out_39[..., vit.embed_dim :])],
-            dim=-1,
-        )[..., patch_start:, :]
-
-        return out_early + [(p_39, c_39)]
+            next_kv: Optional[ArmCKVCache] = None
+            if use_kv and kv_cache is not None and kv_rt is not None:
+                ts_vals = (
+                    [float(t) for t in timestamps[0].detach().cpu().tolist()]
+                    if timestamps is not None
+                    else [float(kv_cache.num_cached_views + j) for j in range(n_views)]
+                )
+                cids = list(camera_ids) if camera_ids is not None else [0] * n_views
+                fids = (
+                    list(frame_ids)
+                    if frame_ids is not None
+                    else [kv_cache.num_cached_views + j for j in range(n_views)]
+                )
+                obs_keys = [
+                    ObservationKey(kv_cache.episode_id, int(cids[j]), int(fids[j]))
+                    for j in range(n_views)
+                ]
+                next_kv = kv_cache.clone_with_append(
+                    new_layer_kv=kv_rt.new_layer_kv,
+                    new_obs_keys=obs_keys,
+                    new_timestamps=ts_vals,
+                    tokens_per_view=toks_per_view,
+                )
+            return out_early + [(p_39, c_39)], next_kv
+        finally:
+            if kv_ctx is not None:
+                kv_ctx.__exit__(None, None, None)
 
     @torch.no_grad()
     def _compute_reference_metric_depth(
@@ -876,6 +939,11 @@ class ArmCPretrainedTrunk(nn.Module):
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
         view_mask: Optional[torch.Tensor] = None,
+        timestamps: Optional[torch.Tensor] = None,
+        attention_mode: ArmCAttentionMode = "legacy",
+        kv_cache: Optional[ArmCKVCache] = None,
+        camera_ids: Optional[Sequence[int]] = None,
+        frame_ids: Optional[Sequence[int]] = None,
     ) -> ArmCTrunkOutput:
         """Collective-order-safe single-pass forward (ALWAYS runs backbone, cam_dec, head ONCE per batch!)."""
         bsz, n_views, _, h, w = rgb_da3.shape
@@ -903,11 +971,16 @@ class ArmCPretrainedTrunk(nn.Module):
             dtype=torch.bfloat16,
             enabled=(device_type == "cuda" and backbone_dtype == torch.bfloat16),
         ):
-            feats = self._run_backbone_live(
+            feats, next_kv_cache = self._run_backbone_live(
                 rgb_bb,
                 ref_view_strategy=ref_view_strategy,
                 streaming_causal=streaming_causal,
                 view_mask=vm_b,
+                timestamps=timestamps,
+                attention_mode=attention_mode,
+                kv_cache=kv_cache,
+                camera_ids=camera_ids,
+                frame_ids=frame_ids,
             )
         patch_tokens_39, cam_tokens_39 = feats[-1]
 
@@ -965,6 +1038,8 @@ class ArmCPretrainedTrunk(nn.Module):
             cy_norm = torch.where(vm_b, cy_norm, torch.full_like(cy_norm, 0.5))
             z_rel = torch.where(vm_b[:, :, None, None], z_rel, torch.ones_like(z_rel))
             z_rel_conf = torch.where(vm_b[:, :, None, None], z_rel_conf, torch.ones_like(z_rel_conf))
+            rel_depth_full = torch.where(vm_b[:, :, None, None], rel_depth_full, torch.ones_like(rel_depth_full))
+            rel_conf_full = torch.where(vm_b[:, :, None, None], rel_conf_full, torch.ones_like(rel_conf_full))
             ixts_raw = torch.where(vm_b[:, :, None, None], ixts_raw, eye3)
             if metric_depth is not None:
                 metric_depth = torch.where(vm_b[:, :, None, None], metric_depth, torch.ones_like(metric_depth))
@@ -984,6 +1059,9 @@ class ArmCPretrainedTrunk(nn.Module):
             grid_hw=(h2, w2),
             da3_metric_depth=metric_depth,
             da3_metric_scale=metric_scale,
+            rel_depth_full=rel_depth_full,
+            rel_conf_full=rel_conf_full,
+            next_kv_cache=next_kv_cache,
         )
 
 
@@ -1102,6 +1180,11 @@ class TinyArmCTrunk(nn.Module):
         ref_view_strategy: str = "saddle_balanced",
         streaming_causal: bool = False,
         view_mask: Optional[torch.Tensor] = None,
+        timestamps: Optional[torch.Tensor] = None,
+        attention_mode: ArmCAttentionMode = "legacy",
+        kv_cache: Optional[ArmCKVCache] = None,
+        camera_ids: Optional[Sequence[int]] = None,
+        frame_ids: Optional[Sequence[int]] = None,
     ) -> ArmCTrunkOutput:
         """Collective-order-safe single-pass forward (ALWAYS runs every submodule ONCE per batch!)."""
         from .geo_heads import so3_exp
@@ -1136,22 +1219,65 @@ class TinyArmCTrunk(nn.Module):
         loc_out, _ = self.local_attn(h_loc, h_loc, h_loc, need_weights=False)
         local_x = (toks_flat + loc_out).reshape(bsz, n_views, n_p + 1, self.hidden_size)
 
-        # Global cross-view attention (single uniform call with masked invalid/future key views!)
+        # Global cross-view attention (single uniform call with timestamp block-causal, bidirectional, or KV-cached streaming!)
         g_in = self.global_norm(local_x).reshape(bsz, n_views * (n_p + 1), self.hidden_size)
-        attn_mask = None
-        if (streaming_causal and n_views > 1) or (not all_valid):
-            if streaming_causal and n_views > 1:
-                idx = torch.arange(n_views, device=device)
-                causal_ok = idx.unsqueeze(0) <= idx.unsqueeze(1)  # [N, N]
-                view_allow = causal_ok.unsqueeze(0) & vm_b.unsqueeze(1)  # [B, N, N]
+        tok_allow = build_timestamp_causal_token_mask(
+            bsz=bsz,
+            n_views=n_views,
+            tokens_per_view=n_p + 1,
+            device=device,
+            view_mask=vm_b,
+            timestamps=timestamps,
+            streaming_causal=streaming_causal,
+            attention_mode=attention_mode,
+        )
+        next_kv_cache: Optional[ArmCKVCache] = None
+        if kv_cache is not None:
+            prev_kv = kv_cache.layer_kv.get(0)
+            if prev_kv is not None:
+                k_past = prev_kv[0].squeeze(1).to(device=device, dtype=g_in.dtype)
+                kv_seq = torch.cat([k_past, g_in], dim=1)
+                n_past_toks = k_past.shape[1]
             else:
-                view_allow = vm_b.unsqueeze(1).expand(bsz, n_views, n_views).clone()
-            eye_n = torch.eye(n_views, dtype=torch.bool, device=device).unsqueeze(0)
-            view_allow = torch.where(view_allow.any(dim=-1, keepdim=True), view_allow, eye_n)
-            tok_allow = view_allow.repeat_interleave(n_p + 1, dim=1).repeat_interleave(n_p + 1, dim=2)
-            # nn.MultiheadAttention boolean attn_mask uses True = mask out!
-            attn_mask = (~tok_allow).repeat_interleave(self.global_attn.num_heads, dim=0)
-        g_out, _ = self.global_attn(g_in, g_in, g_in, attn_mask=attn_mask, need_weights=False)
+                kv_seq = g_in
+                n_past_toks = 0
+            n_new_toks = g_in.shape[1]
+            if tok_allow is not None:
+                past_allow = torch.ones((bsz, n_new_toks, n_past_toks), dtype=torch.bool, device=device)
+                full_allow = torch.cat([past_allow, tok_allow], dim=-1)
+                attn_mask = (~full_allow).repeat_interleave(self.global_attn.num_heads, dim=0)
+            else:
+                attn_mask = None
+            g_out, _ = self.global_attn(g_in, kv_seq, kv_seq, attn_mask=attn_mask, need_weights=False)
+            ts_list = (
+                [float(timestamps[0, i].item()) for i in range(n_views)]
+                if timestamps is not None
+                else [float(kv_cache.num_cached_views + i) for i in range(n_views)]
+            )
+            cam_ids = list(camera_ids) if camera_ids is not None else [0] * n_views
+            frm_ids = (
+                list(frame_ids)
+                if frame_ids is not None
+                else [kv_cache.num_cached_views + i for i in range(n_views)]
+            )
+            obs_keys = [
+                ObservationKey(episode_id=kv_cache.episode_id, camera_id=int(cam_ids[i]), frame_id=int(frm_ids[i]))
+                for i in range(n_views)
+            ]
+            kv_packed = kv_seq.unsqueeze(1)
+            next_kv_cache = kv_cache.clone_with_append(
+                new_layer_kv={0: (kv_packed, kv_packed)},
+                new_obs_keys=obs_keys,
+                new_timestamps=ts_list,
+                tokens_per_view=n_p + 1,
+            )
+        else:
+            attn_mask = (
+                (~tok_allow).repeat_interleave(self.global_attn.num_heads, dim=0)
+                if tok_allow is not None
+                else None
+            )
+            g_out, _ = self.global_attn(g_in, g_in, g_in, attn_mask=attn_mask, need_weights=False)
         x = local_x + g_out.reshape(bsz, n_views, n_p + 1, self.hidden_size)
         x = x + self.tail_mlp(x)
 
@@ -1173,6 +1299,12 @@ class TinyArmCTrunk(nn.Module):
             dpt_raw = self.rel_dpt(p_2d)
             z_rel = torch.exp(dpt_raw[:, 0].clamp(-2.0, 3.0)).reshape(bsz, n_views, h2, w2)
             z_rel_conf = (F.softplus(dpt_raw[:, 1]) + 0.1).reshape(bsz, n_views, h2, w2)
+            rel_depth_full = F.interpolate(
+                z_rel.reshape(bsz * n_views, 1, h2, w2), size=(h, w), mode="bilinear", align_corners=False
+            ).reshape(bsz, n_views, h, w)
+            rel_conf_full = F.interpolate(
+                z_rel_conf.reshape(bsz * n_views, 1, h2, w2), size=(h, w), mode="bilinear", align_corners=False
+            ).reshape(bsz, n_views, h, w)
 
         fx = torch.exp(log_fx_w) * float(w)
         fy = torch.exp(log_fy_h) * float(h)
@@ -1201,6 +1333,8 @@ class TinyArmCTrunk(nn.Module):
             cy_norm = torch.where(vm_b, cy_norm, torch.full_like(cy_norm, 0.5))
             z_rel = torch.where(vm_b[:, :, None, None], z_rel, torch.ones_like(z_rel))
             z_rel_conf = torch.where(vm_b[:, :, None, None], z_rel_conf, torch.ones_like(z_rel_conf))
+            rel_depth_full = torch.where(vm_b[:, :, None, None], rel_depth_full, torch.ones_like(rel_depth_full))
+            rel_conf_full = torch.where(vm_b[:, :, None, None], rel_conf_full, torch.ones_like(rel_conf_full))
             ixts_raw = torch.where(vm_b[:, :, None, None], ixts_raw, eye3)
 
         return ArmCTrunkOutput(
@@ -1216,4 +1350,7 @@ class TinyArmCTrunk(nn.Module):
             z_rel_conf=z_rel_conf,
             ixts_raw=ixts_raw,
             grid_hw=(h2, w2),
+            rel_depth_full=rel_depth_full,
+            rel_conf_full=rel_conf_full,
+            next_kv_cache=next_kv_cache,
         )

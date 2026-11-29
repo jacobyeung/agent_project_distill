@@ -251,8 +251,8 @@ def test_action_loss_only_gradient_flow_and_48_fp32_deltanet() -> None:
     policy = policy.bfloat16()
     policy = policy.to(dtype=torch.bfloat16)
     fp32_count, fp32_names = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
-    assert fp32_count == 48, f"Expected 48 fp32 GatedDeltaNet tensors, got {fp32_count}"
-    assert len(fp32_names) == 48
+    assert fp32_count == 72, f"Expected 72 fp32 GatedDeltaNet tensors, got {fp32_count}"
+    assert len(fp32_names) == 72
 
     policy.set_trainable_scope("full")
     ds = SyntheticCausalNavDataset(num_samples=4, history_frames=4, image_size=64, seed=23)
@@ -297,7 +297,7 @@ def test_action_loss_only_gradient_flow_and_48_fp32_deltanet() -> None:
     opt.step()
     policy.enforce_gated_deltanet_fp32()
     fp32_after, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
-    assert fp32_after == 48
+    assert fp32_after == 72
 
 
 def test_export_and_cold_reload_parity() -> None:
@@ -326,14 +326,14 @@ def test_export_and_cold_reload_parity() -> None:
 
     bundle_dir = ARTIFACT_DIR / "tiny_export_bundle"
     manifest = save_nav_policy_bundle(policy, bundle_dir, extra_meta={"test": "export_cold_reload"})
-    assert manifest["gated_deltanet_fp32_count"] == 48
+    assert manifest["gated_deltanet_fp32_count"] == 72
     assert (bundle_dir / "policy_weights.safetensors").is_file()
     assert (bundle_dir / "dtype_manifest.json").is_file()
     assert (bundle_dir / "nav_policy_config.json").is_file()
 
     reloaded, rel_meta = load_nav_policy_bundle(bundle_dir, device="cpu", param_dtype=torch.bfloat16)
     reloaded.eval()
-    assert rel_meta["verified_fp32_count"] == 48
+    assert rel_meta["verified_fp32_count"] == 72
 
     with torch.no_grad():
         rel_out = reloaded(
@@ -382,3 +382,243 @@ def test_zero_external_tool_static_imports_and_no_oracle_eval() -> None:
     assert ".follower(" not in eval_src, "Closed-loop evaluator must NEVER invoke Habitat oracle follower"
     assert "GreedyGeodesicFollower" not in eval_src, "Closed-loop evaluator must NEVER use GreedyGeodesicFollower"
     assert "pixel_click" not in eval_src.lower(), "Closed-loop evaluator must NEVER use pixel-click solver"
+
+
+def test_action_class_weights_microbatch_one_scaling() -> None:
+    from train_nav_vla import compute_action_class_weights
+
+    class _DummyShardDS:
+        index = {"action_counts": {"stop": 1082, "forward": 40396, "turn_left": 10881, "turn_right": 10390}}
+
+        def __len__(self) -> int:
+            return 62749
+
+    w, info = compute_action_class_weights("auto", _DummyShardDS(), weight_cap=4.0)
+    assert w is not None and info is not None
+    assert abs(float(w[0] / w[1]) - 4.0) < 1e-4
+    # Expected sample weight on dataset distribution must equal 1.0
+    probs = np.array([1082, 40396, 10881, 10390], dtype=np.float64) / 62749.0
+    assert abs(float(np.dot(probs, w.numpy())) - 1.0) < 1e-5
+
+    # Verify micro-batch size 1 does NOT cancel weights!
+    torch.manual_seed(41)
+    cfg = NavPolicyConfig(
+        arm_name="TINY_WCE",
+        image_size=64,
+        history_frames=2,
+        head_dim=64,
+        head_num_heads=4,
+        head_num_layers=1,
+        use_aux_polar=False,
+        aux_polar_weight=0.0,
+        tiny=True,
+    )
+    policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=torch.float32)
+    policy.eval()
+    ds = SyntheticCausalNavDataset(num_samples=2, history_frames=2, image_size=64, seed=41)
+    batch = nav_collate_fn([ds[0]])
+    out_unw = policy(
+        rgb_history=batch["rgb_history"],
+        frame_mask=batch["frame_mask"],
+        instructions=batch["instructions"],
+        proprio=batch["proprio"],
+        action_gt=torch.tensor([0], dtype=torch.long),
+        action_class_weights=None,
+    )
+    out_w = policy(
+        rgb_history=batch["rgb_history"],
+        frame_mask=batch["frame_mask"],
+        instructions=batch["instructions"],
+        proprio=batch["proprio"],
+        action_gt=torch.tensor([0], dtype=torch.long),
+        action_class_weights=w,
+    )
+    ratio = float(out_w["action_loss"].item() / out_unw["action_loss"].item())
+    assert abs(ratio - float(w[0].item())) < 1e-5, f"bs=1 weight scaling failed: {ratio} vs {float(w[0])}"
+
+
+def test_drop_prev_action_invariance() -> None:
+    torch.manual_seed(53)
+    cfg = NavPolicyConfig(
+        arm_name="TINY_DROP_PREV",
+        image_size=64,
+        history_frames=2,
+        head_dim=64,
+        head_num_heads=4,
+        head_num_layers=1,
+        drop_prev_action=True,
+        tiny=True,
+    )
+    policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=torch.float32)
+    policy.eval()
+    ds = SyntheticCausalNavDataset(num_samples=2, history_frames=2, image_size=64, seed=53)
+    batch = nav_collate_fn([ds[0]])
+    p_a = batch["proprio"].clone()
+    p_b = batch["proprio"].clone()
+    p_a[..., 4:8] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    p_b[..., 4:8] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+    with torch.no_grad():
+        out_a = policy(
+            rgb_history=batch["rgb_history"],
+            frame_mask=batch["frame_mask"],
+            instructions=batch["instructions"],
+            proprio=p_a,
+        )
+        out_b = policy(
+            rgb_history=batch["rgb_history"],
+            frame_mask=batch["frame_mask"],
+            instructions=batch["instructions"],
+            proprio=p_b,
+        )
+    diff = float((out_a["action_logits"] - out_b["action_logits"]).abs().max().item())
+    assert diff == 0.0, f"drop_prev_action leaked prev_action_onehot into logits: diff={diff}"
+
+
+def test_hybrid_4g4r_history_and_factorized_subgoal_head_72_fp32() -> None:
+    from train_nav_vla import BalancedQuotaStepSampler
+
+    # 1. Hybrid 4-global + 4-recent history invariants
+    for step_t in range(0, 80):
+        idxs = select_causal_history_indices(step_t, history_frames=8, mode="hybrid_4g4r")
+        assert len(idxs) == min(step_t + 1, 8)
+        assert idxs[-1] == step_t
+        assert idxs == sorted(idxs) and len(set(idxs)) == len(idxs)
+        if step_t >= 7:
+            assert idxs[0] == 0
+            assert idxs[-4:] == [step_t - 3, step_t - 2, step_t - 1, step_t]
+
+    # 2. Factorized STOP head + subgoal conditioning forward, backward, export & 72/72 reload
+    torch.manual_seed(61)
+    cfg = NavPolicyConfig(
+        arm_name="TINY_V3",
+        image_size=64,
+        history_frames=8,
+        history_mode="hybrid_4g4r",
+        head_dim=64,
+        head_num_heads=4,
+        head_num_layers=1,
+        use_aux_polar=True,
+        aux_polar_weight=0.25,
+        drop_prev_action=True,
+        factorized_stop_head=True,
+        subgoal_cond_move=True,
+        stop_threshold=0.42,
+        tiny=True,
+    )
+    policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=torch.bfloat16)
+    fp32_n, _ = policy.verify_fp32_deltanet(expected_count=72)
+    assert fp32_n == 72
+
+    ds = SyntheticCausalNavDataset(num_samples=8, history_frames=8, image_size=64, seed=61)
+    batch = nav_collate_fn([ds[0], ds[1], ds[2], ds[3]])
+    out = policy(
+        rgb_history=batch["rgb_history"],
+        frame_mask=batch["frame_mask"],
+        instructions=batch["instructions"],
+        proprio=batch["proprio"],
+        action_gt=batch["action_gt"],
+        aux_polar_gt=batch["aux_polar_gt"],
+        polar_valid=batch["polar_valid"],
+    )
+    assert out["stop_logit"].shape == (4,)
+    assert out["move_logits"].shape == (4, 3)
+    # Exact probability sum == 1.0 in factorized head
+    probs = torch.exp(out["action_logits"].float())
+    assert torch.allclose(probs.sum(dim=-1), torch.ones(4), atol=1e-4)
+    out["loss"].backward()
+    for mod in (policy.nav_head.stop_head, policy.nav_head.move_head, policy.nav_head.polar_cond_mlp, policy.nav_head.polar_subgoal_head):
+        gn = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in mod.parameters() if p.grad is not None)
+        assert gn > 0.0, f"Zero grad in {mod}"
+
+    bdir = ARTIFACT_DIR / "tiny_v3_bundle"
+    m = save_nav_policy_bundle(policy, bdir)
+    assert m["gated_deltanet_fp32_count"] == 72
+    rel, rmeta = load_nav_policy_bundle(bdir, device="cpu", param_dtype=torch.bfloat16)
+    assert rmeta["verified_fp32_count"] == 72
+    assert rel.cfg.factorized_stop_head is True and rel.cfg.subgoal_cond_move is True
+    assert rel.cfg.history_mode == "hybrid_4g4r" and abs(rel.cfg.stop_threshold - 0.42) < 1e-6
+
+    # 3. BalancedQuotaStepSampler exact 1/3/2/2 quota verification
+    acts = [0] * 10 + [1] * 40 + [2] * 20 + [3] * 20
+    recs = [False] * 80 + [True] * 10
+    smp = BalancedQuotaStepSampler(acts, recs, quota=[1, 3, 2, 2], num_steps=5, step_samples_per_rank=8, recovery_mix_frac=0.2, seed=17)
+    idxs = list(iter(smp))
+    assert len(idxs) == 40
+    for s in range(5):
+        chunk = [acts[i] for i in idxs[s * 8 : (s + 1) * 8]]
+        assert [chunk.count(c) for c in range(4)] == [1, 3, 2, 2]
+
+
+def test_proprio_mode_admissibility_and_ep_f1_calibration() -> None:
+    from calibrate_and_overfit_v3 import select_stop_threshold
+
+    ds = SyntheticCausalNavDataset(num_samples=2, history_frames=2, image_size=64, seed=71)
+    batch = nav_collate_fn([ds[0]])
+
+    # 1. proprio_mode="none": zero sensitivity to ALL 8 proprio dims (dx, dz, sin, cos, prev_action)
+    torch.manual_seed(71)
+    cfg_none = NavPolicyConfig(
+        arm_name="TINY_PNONE",
+        image_size=64,
+        history_frames=2,
+        head_dim=64,
+        head_num_heads=4,
+        head_num_layers=1,
+        proprio_mode="none",
+        factorized_stop_head=True,
+        subgoal_cond_move=True,
+        tiny=True,
+    )
+    pol_none = Qwen35NavPolicy.from_backbone(cfg=cfg_none, param_dtype=torch.float32)
+    pol_none.eval()
+    p_a = torch.full_like(batch["proprio"], 12.34)
+    p_b = torch.full_like(batch["proprio"], -9.87)
+    with torch.no_grad():
+        oa = pol_none(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"], instructions=batch["instructions"], proprio=p_a)
+        ob = pol_none(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"], instructions=batch["instructions"], proprio=p_b)
+    assert float((oa["action_logits"] - ob["action_logits"]).abs().max().item()) == 0.0
+    assert float((oa["stop_logit"] - ob["stop_logit"]).abs().max().item()) == 0.0
+
+    # 2. proprio_mode="heading_only" + drop_prev_action: zero sensitivity to dx/dz & prev_action, non-zero to sin/cos
+    torch.manual_seed(73)
+    cfg_h = NavPolicyConfig(
+        arm_name="TINY_PHEAD",
+        image_size=64,
+        history_frames=2,
+        head_dim=64,
+        head_num_heads=4,
+        head_num_layers=1,
+        proprio_mode="heading_only",
+        drop_prev_action=True,
+        tiny=True,
+    )
+    pol_h = Qwen35NavPolicy.from_backbone(cfg=cfg_h, param_dtype=torch.float32)
+    pol_h.eval()
+    ph_a = torch.zeros_like(batch["proprio"])
+    ph_a[..., 0:2] = 15.0
+    ph_a[..., 2:4] = torch.tensor([0.0, 1.0])
+    ph_a[..., 4:8] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    ph_b = ph_a.clone()
+    ph_b[..., 0:2] = -20.0
+    ph_b[..., 4:8] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+    ph_c = ph_a.clone()
+    ph_c[..., 2:4] = torch.tensor([1.0, 0.0])
+    with torch.no_grad():
+        ha = pol_h(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"], instructions=batch["instructions"], proprio=ph_a)
+        hb = pol_h(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"], instructions=batch["instructions"], proprio=ph_b)
+        hc = pol_h(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"], instructions=batch["instructions"], proprio=ph_c)
+    assert float((ha["action_logits"] - hb["action_logits"]).abs().max().item()) == 0.0
+    assert float((ha["action_logits"] - hc["action_logits"]).abs().max().item()) > 1e-6
+
+    # 3. Episode-F1 threshold selection bounded by <=5% premature stop rate picks lower responsive tau on ties
+    ep_groups = {}
+    for i in range(20):
+        # 20 episodes (len 11): early decoy at t=2 has p=0.40 (premature!), terminal t=10 spikes to 0.78 on 16 eps (0.85 on 8 eps)
+        seq = [(t, 0.40 if t == 2 else 0.10, 1) for t in range(10)]
+        term_p = 0.85 if i < 8 else (0.78 if i < 16 else 0.30)
+        seq.append((10, term_p, 0))
+        ep_groups[str(i)] = seq
+    tau, best, _ = select_stop_threshold(ep_groups, objective="ep_f1", max_premature_stop_rate=0.05)
+    assert best["ep_premature_stop_rate"] <= 0.05
+    assert best["ep_near_goal_stop_rate"] == 0.8  # catches the 0.78 spikes (16/20) instead of blocking them at 0.80!
+    assert 0.42 <= tau <= 0.78

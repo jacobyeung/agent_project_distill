@@ -146,6 +146,7 @@ fi
 
 MANIFEST_PATH="${MANIFEST_PATH:-${DATA_ROOT}/manifest_train_clean.json}"
 FRAMES_ROOT="${FRAMES_ROOT:-${DATA_ROOT}/frames}"
+GT_ROOT="${GT_ROOT:-${DATA_ROOT}/gt}"
 EXCL_DIR="${EXCL_DIR:-${DATA_ROOT}/exclusions}"
 E05_JSONL="${E05_JSONL:-${DATA_ROOT}/e05_v2_traces.jsonl}"
 
@@ -248,6 +249,9 @@ else
     --excl-dir "${EXCL_DIR}"
     --e05-jsonl "${E05_JSONL}"
   )
+  if [ -d "${GT_ROOT}" ]; then
+    EXTRA_ARGS+=(--gt-root "${GT_ROOT}")
+  fi
 fi
 
 # 9. Launch 4x H100 FSDP2 Stage-2 training with consolidated bundle export & GCS sync

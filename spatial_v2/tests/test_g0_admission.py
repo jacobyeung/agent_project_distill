@@ -330,6 +330,7 @@ def test_gate_zero_parent_logit_parity() -> None:
             rgb_da3=batch["rgb_da3"],
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             return_logits=True,
@@ -340,6 +341,7 @@ def test_gate_zero_parent_logit_parity() -> None:
             rgb_da3=batch["rgb_da3"] * -5.0 + 3.0,
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             return_logits=True,
@@ -361,6 +363,7 @@ def test_gate_zero_parent_logit_parity() -> None:
             rgb_da3=batch["rgb_da3"],
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             return_logits=True,
@@ -804,6 +807,7 @@ def test_streaming_causality() -> None:
             rgb_da3=rgb_d_a,
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             streaming_causal=True,
@@ -814,6 +818,7 @@ def test_streaming_causality() -> None:
             rgb_da3=rgb_d_b,
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             streaming_causal=True,
@@ -825,6 +830,7 @@ def test_streaming_causality() -> None:
             rgb_da3=rgb_d_a,
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             streaming_causal=False,
@@ -835,6 +841,7 @@ def test_streaming_causality() -> None:
             rgb_da3=rgb_d_b,
             input_ids=batch["input_ids"],
             attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             streaming_causal=False,
@@ -1288,6 +1295,7 @@ def test_p0_5_zero_gold_answer_leakage_into_slots() -> None:
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
         out_pb = model(
             rgb_qwen=batch["rgb_qwen"],
@@ -1298,6 +1306,7 @@ def test_p0_5_zero_gold_answer_leakage_into_slots() -> None:
             timestamps=batch["timestamps"],
             view_mask=batch["view_mask"],
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
     assert not isinstance(out_pa, tuple) and not isinstance(out_pb, tuple)
     assert out_pa.slots is not None and out_pb.slots is not None
@@ -1961,7 +1970,11 @@ def test_p1_6_forward_unified_rgb_space_stream_ids_and_K_rescaling() -> None:
     i_std = torch.tensor((0.229, 0.224, 0.225)).view(1, 1, 3, 1, 1)
     rgb_q_train = (rgb_raw - q_mean) / q_std
     rgb_d_train = torch.nn.functional.interpolate(
-        ((rgb_raw - i_mean) / i_std).reshape(2, 3, 128, 128), size=(112, 112), mode="bilinear", align_corners=False
+        ((rgb_raw - i_mean) / i_std).reshape(2, 3, 128, 128),
+        size=(112, 112),
+        mode="bilinear",
+        align_corners=False,
+        antialias=True,
     ).reshape(1, 2, 3, 112, 112)
     with torch.no_grad():
         out_uni = model.forward_unified(
@@ -1977,6 +1990,7 @@ def test_p1_6_forward_unified_rgb_space_stream_ids_and_K_rescaling() -> None:
             input_ids=ids,
             stream_ids=torch.tensor([[0, 1]]),
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
     assert not isinstance(out_two, tuple) and out_uni.logits is not None and out_two.logits is not None
     assert out_uni.geometry is not None and out_two.geometry is not None
@@ -2325,8 +2339,26 @@ def test_p1_10_fast_eval_trained_bundle_vs_untrained_flag_and_separate_latency()
         assert res_bundle_untrained["heads_trained"] is False
         assert res_bundle_untrained["optimizer_steps"] == 0
 
-        # 3. Exported bundle after >= 1 optimizer step (optimizer_steps=1) reports heads_trained=True!
+        # 3a. Exported bundle after LM-only optimizer step (geometry NOT trained) MUST report heads_trained=False!
         model.optimizer_steps = 1
+        model.trained_subsystems = {"lm": True, "geometry": False, "slots": False, "vla": False}
+        bundle_lm_only = Path(tmpdir) / "bundle_lm_only"
+        export_consolidated_bundle(bundle_dir=bundle_lm_only, model=model, tokenizer=tok, optimizer_steps=1)
+        res_lm_only = eval_habitat_e0_fov(
+            device=torch.device("cpu"),
+            npz_path=npz_path,
+            bundle_dir=bundle_lm_only,
+            grid_size=4,
+            max_episodes=2,
+            offline=True,
+        )
+        assert res_lm_only["heads_trained"] is False
+        assert res_lm_only["optimizer_steps"] == 1
+        assert res_lm_only["trained_subsystems"]["lm"] is True
+        assert res_lm_only["trained_subsystems"]["geometry"] is False
+
+        # 3b. Exported bundle after actual geometry update reports heads_trained=True!
+        model.trained_subsystems["geometry"] = True
         bundle_trained = Path(tmpdir) / "bundle_trained"
         export_consolidated_bundle(bundle_dir=bundle_trained, model=model, tokenizer=tok, optimizer_steps=1)
 
@@ -2340,6 +2372,7 @@ def test_p1_10_fast_eval_trained_bundle_vs_untrained_flag_and_separate_latency()
         )
         assert res_trained["heads_trained"] is True
         assert res_trained["optimizer_steps"] == 1
+        assert res_trained["trained_subsystems"]["geometry"] is True
         assert res_trained["da3_metric_exported"] is False
         assert str(bundle_trained) in str(res_trained["weights_source"])
 
@@ -2819,8 +2852,20 @@ def test_g0_v3_remaining_p0_p1_edge_cases_and_isolated_reload() -> None:
         m_da3n_rel, _ = cold_load_consolidated_bundle(da3n_bundle, device="cpu", offline=True)
         m_da3n_rel.eval()
         with torch.no_grad():
-            o1 = m_da3n(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], return_logits=True)
-            o2 = m_da3n_rel(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], return_logits=True)
+            o1 = m_da3n(
+                batch["rgb_qwen"],
+                batch["rgb_da3"],
+                batch["input_ids"],
+                prompt_attention_mask=batch["prompt_attention_mask"],
+                return_logits=True,
+            )
+            o2 = m_da3n_rel(
+                batch["rgb_qwen"],
+                batch["rgb_da3"],
+                batch["input_ids"],
+                prompt_attention_mask=batch["prompt_attention_mask"],
+                return_logits=True,
+            )
         assert not isinstance(o1, tuple) and not isinstance(o2, tuple)
         assert o1.logits is not None and o2.logits is not None
         assert float((o1.logits - o2.logits).abs().max().item()) <= 1e-5
@@ -3015,8 +3060,289 @@ def test_g0_v3_remaining_p0_p1_edge_cases_and_isolated_reload() -> None:
         txt = launcher.read_text(encoding="utf-8")
         assert 'FRONTEND="${1:-${FRONTEND:-arm_c_native}}"' in txt
         assert "--arm-c-ckpt" in txt
+        assert "--gt-root" in txt
         assert "--manifest" in txt and "--e05-jsonl" in txt and "--export-bundle-dir" in txt
         chk = subprocess.run(["bash", "-n", str(launcher)], capture_output=True, text=True, check=False)
         assert chk.returncode == 0, f"orchard_stage2_launch.sh syntax error: {chk.stderr}"
+
+
+def test_g0_v4_codex_7_residual_items_closure() -> None:
+    """Closes ALL 7 residual items from audit_g0_v3_codex.md with Codex's exact adversarial repros."""
+    import json
+    import shutil
+    import numpy as np
+    from PIL import Image
+    from spatial_v2.data_k1_local import DEFAULT_EXCL_DIR, build_clean_k1_splits, _load_rgb_tensor
+    from spatial_v2.fast_eval import _compare_to_reference
+    from spatial_v2.stage2_data import (
+        Stage2SpatialDataset,
+        collate_stage2_batch,
+        verify_e05_v2_capture_join,
+    )
+    from spatial_v2.train_stage2 import cold_load_consolidated_bundle, export_consolidated_bundle
+
+    # --- Item 1: Fail-closed E05 v2 join (Codex's exact 4 adversarial repros!) ---
+    real_v2_s3 = Path("/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/v2_s3/v2_s3_traces.jsonl")
+    if real_v2_s3.is_file():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok = _build_byte_level_hf_tokenizer(Path(tmpdir) / "bpe_tok_v4")
+            ds = Stage2SpatialDataset(
+                split="train",
+                num_views=8,
+                grid_h=8,
+                grid_w=8,
+                max_seq_len=256,
+                e05_jsonl=real_v2_s3,
+                tokenizer=tok,
+                allow_surrogate_tokenizer=False,
+            )
+            matched_idx = next(i for i, r in enumerate(ds.records) if r.canonical in ds.verified_e05_v2_by_scene)
+            sample_rec = ds.records[matched_idx]
+            good_row = dict(ds.verified_e05_v2_by_scene[sample_rec.canonical][0][0])
+
+            # Repro 1a: crop_k_hash="WRONG" & timestamps=[NaN] MUST fail closed!
+            with pytest.raises(ValueError, match="crop_k_hash"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, crop_k_hash="WRONG"), sample_rec, ds.guard, num_views=8
+                )
+            with pytest.raises(ValueError, match="crop_k_hash"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, crop_k_hash="0123456789abcdef"), sample_rec, ds.guard, num_views=8
+                )
+            with pytest.raises(ValueError, match="(?i)Non-finite|timestamps"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, timestamps=[float("nan")]), sample_rec, ds.guard, num_views=8
+                )
+
+            # Repro 1b: canonical_room="scannet/scene9999" MUST fail closed!
+            with pytest.raises(ValueError, match="canonical_room"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, canonical_room="scannet/scene9999"), sample_rec, ds.guard, num_views=8
+                )
+
+            # Repro 1c: exclusion_sha256="0"*64 MUST fail closed!
+            with pytest.raises(ValueError, match="exclusion_sha256"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, exclusion_sha256="0" * 64), sample_rec, ds.guard, num_views=8
+                )
+
+            # Repro 1d: frame_ids=[0] + contact_frames_1idx=[99] MUST fail closed!
+            with pytest.raises(ValueError, match="(?i)Out-of-bounds|Contradictory"):
+                verify_e05_v2_capture_join(
+                    dict(good_row, frame_ids=[0], contact_frames_1idx=[99]), sample_rec, ds.guard, num_views=8
+                )
+
+            # --- Item 2: Original frame numbers reach prompt text AND model forward (mutating frame_ids changes logits!) ---
+            sample_item = ds[matched_idx]
+            valid_ids = sample_item["input_ids"][sample_item["attention_mask"] == 1].tolist()
+            decoded_prompt = tok.decode(valid_ids, skip_special_tokens=False)
+            assert "Frame indices (1-indexed):" in decoded_prompt
+            for f0 in sample_item["frame_ids"].tolist():
+                assert str(int(f0) + 1) in decoded_prompt
+
+    # Model-level Item 2 check: mutating ONLY batch["frame_ids"] changes model computation!
+    torch.manual_seed(401)
+    m_fids = SpatialV2(frontend="arm_c_native", use_geo_slots=True, vla_head_mode="none", tiny=True).eval()
+    b_f, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=4, grid_h=8, grid_w=8, seq_len=16, vocab_size=1024, teacher_dim=64, seed=401
+    )
+    with torch.no_grad():
+        out_f1 = m_fids(
+            rgb_qwen=b_f["rgb_qwen"],
+            rgb_da3=b_f["rgb_da3"],
+            input_ids=b_f["input_ids"],
+            attention_mask=b_f["attention_mask"],
+            prompt_attention_mask=b_f["prompt_attention_mask"],
+            timestamps=b_f["timestamps"],
+            view_mask=b_f["view_mask"],
+            frame_ids=torch.tensor([[0, 1, 2, 3]], dtype=torch.long),
+            return_logits=True,
+        )
+        out_f2 = m_fids(
+            rgb_qwen=b_f["rgb_qwen"],
+            rgb_da3=b_f["rgb_da3"],
+            input_ids=b_f["input_ids"],
+            attention_mask=b_f["attention_mask"],
+            prompt_attention_mask=b_f["prompt_attention_mask"],
+            timestamps=b_f["timestamps"],
+            view_mask=b_f["view_mask"],
+            frame_ids=torch.tensor([[0, 5, 16, 31]], dtype=torch.long),
+            return_logits=True,
+        )
+    assert out_f1.logits is not None and out_f2.logits is not None
+    assert float((out_f1.logits - out_f2.logits).abs().max().item()) > 1e-4
+
+    # --- Item 3: Relocated Orchard manifest GT path rebasing (--gt-root & auto-rebase) ---
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir)
+        frames_dir = root / "frames"
+        gt_dir = root / "gt" / "arkit_gt" / "gt"
+        gt_dir.mkdir(parents=True, exist_ok=True)
+        sha = "ab" + "cd" * 31
+        (frames_dir / sha[:2]).mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.full((32, 32, 3), 128, dtype=np.uint8)).save(frames_dir / sha[:2] / f"{sha}.png")
+        relocated_npz = gt_dir / "99990001.npz"
+        np.savez(
+            relocated_npz,
+            depth=np.ones((32, 16, 16), dtype=np.float32),
+            K=np.eye(3, dtype=np.float32),
+            c2w=np.broadcast_to(np.eye(4, dtype=np.float32), (32, 4, 4)).copy(),
+            valid=np.ones((32,), dtype=bool),
+        )
+        manifest_p = root / "manifest.json"
+        manifest_p.write_text(
+            json.dumps(
+                {
+                    "captures": [
+                        {
+                            "canonical": "arkitscenes/99990001",
+                            "room": "arkitscenes/99990001",
+                            "k1_split": "train",
+                            "gt": {"path": "/nonexistent_trinity/orch_cd/dose_pool/out/arkit_gt/gt/99990001.npz"},
+                            "dense_frames": [{"sha256": sha} for _ in range(32)],
+                            "anchor_slots": list(range(32)),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        tr_rel, _, _, _ = build_clean_k1_splits(
+            manifest_path=manifest_p,
+            frames_root=frames_dir,
+            excl_dir=DEFAULT_EXCL_DIR,
+            da3_pred_root=None,
+            gt_root=root / "gt",
+        )
+        assert len(tr_rel) == 1
+        assert Path(tr_rel[0].gt_path) == relocated_npz
+        # Auto-rebase without explicit gt_root (using frames_root.parent / gt) also succeeds!
+        tr_auto, _, _, _ = build_clean_k1_splits(
+            manifest_path=manifest_p,
+            frames_root=frames_dir,
+            excl_dir=DEFAULT_EXCL_DIR,
+            da3_pred_root=None,
+        )
+        assert len(tr_auto) == 1 and Path(tr_auto[0].gt_path) == relocated_npz
+
+    # --- Item 4: Donor-enabled bundle export/cold-reload roundtrip with donor=0.35 ---
+    with tempfile.TemporaryDirectory() as tmpdir:
+        donor_p = Path(tmpdir) / "donor_035.pt"
+        torch.save({"log_gamma_donor": torch.tensor([0.35], dtype=torch.float32)}, donor_p)
+        m_d = SpatialV2(frontend="arm_c_native", scale_donor_ckpt=donor_p, use_geo_slots=False, tiny=True).eval()
+        assert m_d.scale_donor.loaded is True
+        tok = _build_offline_hf_tokenizer(Path(tmpdir) / "tok_donor")
+
+        # Consolidated bundle roundtrip
+        bdir = Path(tmpdir) / "donor_bundle"
+        export_consolidated_bundle(bundle_dir=bdir, model=m_d, tokenizer=tok)
+        m_d_rel, _ = cold_load_consolidated_bundle(bdir, device="cpu", offline=True)
+        assert m_d_rel.scale_donor.loaded is True
+        assert m_d_rel.scale_donor.log_gamma_donor is not None
+        assert abs(float(m_d_rel.scale_donor.log_gamma_donor.item()) - 0.35) < 1e-6
+
+        # Unified bundle roundtrip
+        udir = Path(tmpdir) / "donor_unified"
+        m_d.save_unified_bundle(udir, tokenizer=tok)
+        m_u_rel = SpatialV2.load_unified_bundle(udir, device="cpu", strict=True)
+        assert m_u_rel.scale_donor.loaded is True
+        assert m_u_rel.scale_donor.log_gamma_donor is not None
+        assert abs(float(m_u_rel.scale_donor.log_gamma_donor.item()) - 0.35) < 1e-6
+
+    # --- Item 5: P0.5 boundary-free eval() guard fails closed unless allow_full_prompt_slots=True ---
+    ids_packed = torch.randint(4, 100, (1, 16))
+    with pytest.raises(ValueError, match="P0.5"):
+        SpatialV2._resolve_prompt_only_mask(
+            ids_packed, attention_mask=None, labels=None, prompt_attention_mask=None, is_training=False
+        )
+    with pytest.raises(ValueError, match="P0.5"):
+        m_fids(
+            rgb_qwen=b_f["rgb_qwen"],
+            rgb_da3=b_f["rgb_da3"],
+            input_ids=ids_packed,
+            return_logits=True,
+        )
+    # Explicit allow_full_prompt_slots=True succeeds cleanly for prompt-only inference
+    mask_ok = SpatialV2._resolve_prompt_only_mask(
+        ids_packed,
+        attention_mask=None,
+        labels=None,
+        prompt_attention_mask=None,
+        is_training=False,
+        allow_full_prompt_slots=True,
+    )
+    assert bool(mask_ok.all().item()) is True
+
+    # --- Item 6: Train (PIL bilinear) vs deploy (antialias=True bilinear) checkerboard resize parity < 0.01 ---
+    yy, xx = np.meshgrid(np.arange(128), np.arange(128), indexing="ij")
+    checker_u8 = (((yy + xx) % 2) * 255).astype(np.uint8)
+    checker_rgb = np.stack([checker_u8, checker_u8, checker_u8], axis=-1)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        img_p = Path(tmpdir) / "checker.png"
+        Image.fromarray(checker_rgb).save(img_p)
+        pil_t = _load_rgb_tensor([str(img_p)], 112, 112, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))  # [1, 3, 112, 112]
+    dep_in = torch.from_numpy(checker_rgb).permute(2, 0, 1).unsqueeze(0).float() / 255.0
+    dep_t = torch.nn.functional.interpolate(dep_in, size=(112, 112), mode="bilinear", align_corners=False, antialias=True)
+    max_diff = float((pil_t - dep_t).abs().max().item())
+    assert max_diff < 0.01, f"Expected PIL vs antialias=True bilinear checkerboard max diff < 0.01, got {max_diff:.6f}"
+
+    # --- Item 7: Per-subsystem trained provenance + per-capture parity assertions + paired GaugeTwin ---
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ref_p = Path(tmpdir) / "ref_parity.json"
+        ref_p.write_text(
+            json.dumps(
+                {
+                    "overall": {"rot_med_deg": 5.0, "delta1": 0.85},
+                    "per_clip": [
+                        {"capture_id": "cap_a", "rot_med_deg": 4.0, "delta1": 0.90},
+                        {"capture_id": "cap_b", "rot_med_deg": 6.0, "delta1": 0.80},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Aggregate cancels (+2 deg on cap_a, -2 deg on cap_b -> overall 5.0 == 5.0), but per-capture catches it!
+        cmp_fail = _compare_to_reference(
+            overall={"rot_med_deg": 5.0, "delta1": 0.85},
+            ref_json_path=ref_p,
+            per_clip=[
+                {"capture_id": "cap_a", "rot_med_deg": 6.0, "delta1": 0.90},
+                {"capture_id": "cap_b", "rot_med_deg": 4.0, "delta1": 0.80},
+            ],
+        )
+        assert cmp_fail is not None
+        assert cmp_fail["aggregate_passed"] is True
+        assert cmp_fail["per_clip_check"]["per_clip_passed"] is False
+        assert cmp_fail["parity_passed"] is False
+
+        cmp_ok = _compare_to_reference(
+            overall={"rot_med_deg": 5.0, "delta1": 0.85},
+            ref_json_path=ref_p,
+            per_clip=[
+                {"capture_id": "cap_a", "rot_med_deg": 4.05, "delta1": 0.901},
+                {"capture_id": "cap_b", "rot_med_deg": 6.05, "delta1": 0.799},
+            ],
+        )
+        assert cmp_ok is not None and cmp_ok["parity_passed"] is True
+
+        # GaugeTwin paired return emits BOTH original and twin in collated batch (2x batch)!
+        tok_p = _build_offline_hf_tokenizer(Path(tmpdir) / "tok_pair")
+        ds_pair = Stage2SpatialDataset(
+            split="train",
+            num_views=4,
+            grid_h=8,
+            grid_w=8,
+            max_captures=1,
+            e05_jsonl=None,
+            tokenizer=tok_p,
+            use_gauge_twins=True,
+            gauge_twin_modes=("mirror",),
+            return_gauge_twin_pair=True,
+        )
+        collated = collate_stage2_batch([ds_pair[0]])
+        assert collated["rgb_qwen"].shape[0] == 2
+        assert collated["gauge_twin_mode"] == ["original", "mirror"]
+        assert torch.allclose(collated["rgb_qwen"][1], torch.flip(collated["rgb_qwen"][0], dims=[-1]))
+
 
 

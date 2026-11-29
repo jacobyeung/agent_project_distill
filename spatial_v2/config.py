@@ -324,6 +324,88 @@ class GeoControlSlotsConfig:
     slot_inject_layers: Tuple[int, ...] = (16, 24)
     streaming_window: int = 8
     streaming_overlap: int = 2
+    # Spatial-V2 v1.0 structured SE(3) slot options (legacy default preserves 100% identical behavior)
+    implementation: Literal["legacy", "structured_se3"] = "legacy"
+    num_query_proposals: int = 5
+    fusion_mode: Literal["topk_mahal", "top1_precision"] = "topk_mahal"
+    irls_iters: int = 2
+    mv_irls_iters: int = 2
+    mahal_gate_sigma: float = 1.8
+    lateral_min_sigma: float = 0.06
+    presence_tau: float = 0.50
+
+
+@dataclass
+class MicroGrounderConfig:
+    """Native in-checkpoint QwenMicroGrounder executed at the L8 grounding boundary (v1.0)."""
+
+    enabled: bool = False
+    d_model: int = 256
+    d_fpn: int = 128
+    num_heads: int = 8
+    num_vl_layers: int = 2
+    top_k: int = 5
+    mask_size: int = 28
+    dropout: float = 0.15
+    text_noise_std: float = 0.0
+    soft_argmax_temp: float = 0.15
+    use_roi_refine: bool = True
+    use_mid_tap: bool = True
+    use_rgb_stem: bool = True
+    use_postmerge_branch: bool = True
+    use_dual_text: bool = True
+    mid_vision_block: int = 17
+    grounding_lm_layer: int = 8
+    presence_tau: float = 0.50
+    view_chunk_size: int = 4
+
+
+@dataclass
+class VisionLoRAConfig:
+    """In-place rank-r LoRA on shared Qwen3.5 vision tail blocks + merger (B=0 step-0 identity)."""
+
+    enabled: bool = False
+    rank: int = 16
+    alpha: float = 32.0
+    start_block: int = 25
+    end_block: int = 27
+    include_merger: bool = True
+    freeze_base_vision: bool = False
+
+
+@dataclass
+class ArmCV1Config:
+    """Arm C temporal attention and KV-cache controls (legacy default preserves existing behavior)."""
+
+    attention_mode: Literal["legacy", "bidirectional", "timestamp_causal", "mixed"] = "legacy"
+    max_kv_views: int = 8
+    expose_rel_depth_full: bool = True
+
+
+@dataclass
+class FastDeltaNetConfig:
+    """GatedDeltaNet chunk solver backend dispatch (training-safe vs inference-only Triton)."""
+
+    backend: Literal["reference", "solve_triangular", "triton_fwdsub"] = "reference"
+    chunk_size: int = 64
+
+
+@dataclass
+class NavV1Config:
+    """Navigation action head v1.0 options (factorized STOP + native spatial conditioning)."""
+
+    factorized_stop: bool = False
+    native_spatial_conditioning: bool = False
+    stop_threshold: float = 0.5
+    horizon_steps: int = 1
+
+
+@dataclass
+class ServingConfig:
+    """Inference-only serving controls (CUDA graphs and optional action-only L24 exit)."""
+
+    cuda_graph: bool = False
+    action_exit_layer: Optional[int] = None
 
 
 @dataclass
@@ -378,6 +460,12 @@ class SpatialV2UnifiedConfig:
     geo_slots: GeoControlSlotsConfig = field(default_factory=GeoControlSlotsConfig)
     gauge_twins: GaugeTwinConfig = field(default_factory=GaugeTwinConfig)
     vla_head: VLAActionHeadConfig = field(default_factory=VLAActionHeadConfig)
+    micro_grounder: MicroGrounderConfig = field(default_factory=MicroGrounderConfig)
+    vision_lora: VisionLoRAConfig = field(default_factory=VisionLoRAConfig)
+    arm_c: ArmCV1Config = field(default_factory=ArmCV1Config)
+    fast_deltanet: FastDeltaNetConfig = field(default_factory=FastDeltaNetConfig)
+    nav: NavV1Config = field(default_factory=NavV1Config)
+    serving: ServingConfig = field(default_factory=ServingConfig)
 
     def __post_init__(self) -> None:
         self.native_depth.depth_fov_norm = bool(self.depth_fov_norm)
@@ -388,6 +476,12 @@ class SpatialV2UnifiedConfig:
             raise ValueError(f"Unsupported frontend={self.frontend!r}")
         if self.vla_head_mode not in ("qwen_oft", "flow_expert", "nav_head", "none"):
             raise ValueError(f"Unsupported vla_head_mode={self.vla_head_mode!r}")
+        if self.geo_slots.implementation not in ("legacy", "structured_se3"):
+            raise ValueError(f"Unsupported slots.implementation={self.geo_slots.implementation!r}")
+        if self.arm_c.attention_mode not in ("legacy", "bidirectional", "timestamp_causal", "mixed"):
+            raise ValueError(f"Unsupported arm_c.attention_mode={self.arm_c.attention_mode!r}")
+        if self.fast_deltanet.backend not in ("reference", "solve_triangular", "triton_fwdsub"):
+            raise ValueError(f"Unsupported fast_deltanet.backend={self.fast_deltanet.backend!r}")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -413,10 +507,111 @@ class SpatialV2UnifiedConfig:
             if "tap_layers" in vh:
                 vh["tap_layers"] = tuple(vh["tap_layers"])
             d["vla_head"] = VLAActionHeadConfig(**vh)
+        if isinstance(d.get("micro_grounder"), dict):
+            d["micro_grounder"] = MicroGrounderConfig(**d["micro_grounder"])
+        if isinstance(d.get("vision_lora"), dict):
+            d["vision_lora"] = VisionLoRAConfig(**d["vision_lora"])
+        if isinstance(d.get("arm_c"), dict):
+            d["arm_c"] = ArmCV1Config(**d["arm_c"])
+        if isinstance(d.get("fast_deltanet"), dict):
+            d["fast_deltanet"] = FastDeltaNetConfig(**d["fast_deltanet"])
+        if isinstance(d.get("nav"), dict):
+            d["nav"] = NavV1Config(**d["nav"])
+        if isinstance(d.get("serving"), dict):
+            d["serving"] = ServingConfig(**d["serving"])
         for k in ("tap_layers", "grid_hw"):
             if k in d and isinstance(d[k], list):
                 d[k] = tuple(d[k])
         return cls(**d)
+
+    @classmethod
+    def spatial_v2_v1(
+        cls,
+        vla_head_mode: VLAHeadMode = "qwen_oft",
+        tiny: bool = False,
+        fast_deltanet_backend: Literal["reference", "solve_triangular", "triton_fwdsub"] = "solve_triangular",
+        attention_mode: Literal["legacy", "bidirectional", "timestamp_causal", "mixed"] = "timestamp_causal",
+        factorized_stop: bool = False,
+        native_spatial_conditioning: bool = False,
+        action_exit_layer: Optional[int] = None,
+    ) -> "SpatialV2UnifiedConfig":
+        """Canonical Spatial-V2 v1.0 recipe enabling all four Blue-Sky winners cleanly."""
+        if tiny:
+            base = cls.tiny_g0(vla_head_mode=vla_head_mode)
+            base.geo_slots.implementation = "structured_se3"
+            base.micro_grounder = MicroGrounderConfig(
+                enabled=True,
+                d_model=64,
+                d_fpn=32,
+                num_heads=4,
+                num_vl_layers=1,
+                top_k=5,
+                mask_size=28,
+                mid_vision_block=2,
+                grounding_lm_layer=8,
+            )
+            base.vision_lora = VisionLoRAConfig(
+                enabled=True,
+                rank=8,
+                alpha=16.0,
+                start_block=2,
+                end_block=4,
+                include_merger=True,
+            )
+            base.arm_c = ArmCV1Config(attention_mode=attention_mode, max_kv_views=8, expose_rel_depth_full=True)
+            base.fast_deltanet = FastDeltaNetConfig(backend=fast_deltanet_backend, chunk_size=64)
+            base.nav = NavV1Config(
+                factorized_stop=factorized_stop,
+                native_spatial_conditioning=native_spatial_conditioning,
+            )
+            base.serving = ServingConfig(cuda_graph=False, action_exit_layer=action_exit_layer)
+            return base
+
+        return cls(
+            frontend="arm_c_native",
+            depth_fov_norm=True,
+            use_geo_slots=True,
+            use_4d_flow=True,
+            use_gauge_twins=False,
+            vla_head_mode=vla_head_mode,
+            geo_slots=GeoControlSlotsConfig(
+                num_slots=32,
+                slot_dim=256,
+                implementation="structured_se3",
+                num_query_proposals=5,
+                fusion_mode="topk_mahal",
+                irls_iters=2,
+                mv_irls_iters=2,
+                mahal_gate_sigma=1.8,
+                lateral_min_sigma=0.06,
+            ),
+            micro_grounder=MicroGrounderConfig(
+                enabled=True,
+                d_model=256,
+                d_fpn=128,
+                num_heads=8,
+                num_vl_layers=2,
+                top_k=5,
+                mask_size=28,
+                mid_vision_block=17,
+                grounding_lm_layer=8,
+            ),
+            vision_lora=VisionLoRAConfig(
+                enabled=True,
+                rank=16,
+                alpha=32.0,
+                start_block=25,
+                end_block=27,
+                include_merger=True,
+            ),
+            arm_c=ArmCV1Config(attention_mode=attention_mode, max_kv_views=8, expose_rel_depth_full=True),
+            fast_deltanet=FastDeltaNetConfig(backend=fast_deltanet_backend, chunk_size=64),
+            nav=NavV1Config(
+                factorized_stop=factorized_stop,
+                native_spatial_conditioning=native_spatial_conditioning,
+            ),
+            serving=ServingConfig(cuda_graph=False, action_exit_layer=action_exit_layer),
+        )
 
     @classmethod
     def tiny_g0(
@@ -517,6 +712,16 @@ MODEL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "use_gauge_twins": False,
         "vla_head_mode": "qwen_oft",
     },
+    "spatial_v2_v1": {
+        "_recipe": "spatial_v2_v1",
+        "vla_head_mode": "qwen_oft",
+        "tiny": False,
+    },
+    "spatial_v2_v1_tiny": {
+        "_recipe": "spatial_v2_v1",
+        "vla_head_mode": "qwen_oft",
+        "tiny": True,
+    },
 }
 
 
@@ -526,6 +731,8 @@ def build_unified_config(preset: str = "g0_arm_c_qwen_oft", **overrides: Any) ->
         raise KeyError(f"Unknown Spatial-V2 preset {preset!r}. Available: {sorted(MODEL_REGISTRY.keys())}")
     spec = dict(MODEL_REGISTRY[preset])
     spec.update(overrides)
+    if spec.pop("_recipe", None) == "spatial_v2_v1":
+        return SpatialV2UnifiedConfig.spatial_v2_v1(**spec)
     if spec.pop("tiny", False):
         return SpatialV2UnifiedConfig.tiny_g0(**spec)
     return SpatialV2UnifiedConfig(**spec)

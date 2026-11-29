@@ -34,17 +34,29 @@
 set -euo pipefail
 
 ARM="${1:-N0}"
-STEPS="${2:-2000}"
+STEPS="${2:-2500}"
 SEED="${3:-17}"
 
 BATCH_SIZE="${BATCH_SIZE:-4}"
-GRAD_ACCUM="${GRAD_ACCUM:-4}"     # 4 GPUs x bs=4 x ga=4 = global batch 64
+GRAD_ACCUM="${GRAD_ACCUM:-4}"     # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
 HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
+HISTORY_MODE="${HISTORY_MODE:-hybrid_4g4r}"
 IMAGE_SIZE="${IMAGE_SIZE:-256}"
-LM_LR="${LM_LR:-2e-5}"
+LM_LR="${LM_LR:-1.5e-5}"
 HEAD_LR="${HEAD_LR:-2e-4}"
 AUX_POLAR_WEIGHT="${AUX_POLAR_WEIGHT:-0.25}"
-WARMUP_STEPS="${WARMUP_STEPS:-60}"
+FACTORIZED_STOP_HEAD="${FACTORIZED_STOP_HEAD:-1}"
+SUBGOAL_COND_MOVE="${SUBGOAL_COND_MOVE:-1}"
+DROP_PREV_ACTION="${DROP_PREV_ACTION:-1}"
+PROPRIO_MODE="${PROPRIO_MODE:-none}"
+DROP_SIM_XY="${DROP_SIM_XY:-1}"
+BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-1,3,2,2}"
+ACTION_CLASS_WEIGHTS="${ACTION_CLASS_WEIGHTS:-none}"
+ACTION_WEIGHT_CAP="${ACTION_WEIGHT_CAP:-4.0}"
+STOP_OVERSAMPLE_PROB="${STOP_OVERSAMPLE_PROB:-0.0}"
+GCS_RECOVERY_TAR="${GCS_RECOVERY_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_wall_recovery_v3.tar.zst}"
+RECOVERY_MIX_FRAC="${RECOVERY_MIX_FRAC:-0.18}"
+WARMUP_STEPS="${WARMUP_STEPS:-125}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_ID="${RUN_ID:-nav_e2e_${ARM}_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
@@ -91,9 +103,31 @@ elif [ ! -f "${SHARD_DIR}/DONE.json" ]; then
   mkdir -p "${SHARD_DIR}"
   echo "[$(date -u +%FT%TZ)] Staging R2R-CE 10% shards from ${SHARDS_GCS_URI} -> ${SHARD_DIR}"
   gcloud storage cp "${SHARDS_GCS_URI}" "${STAGE_ROOT}/shards.tar.zst"
-  tar --zstd -xf "${STAGE_ROOT}/shards.tar.zst" -C "${SHARD_DIR}"
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -dc "${STAGE_ROOT}/shards.tar.zst" | tar -xf - -C "${SHARD_DIR}"
+  else
+    tar --zstd -xf "${STAGE_ROOT}/shards.tar.zst" -C "${SHARD_DIR}"
+  fi
 fi
 [ -f "${SHARD_DIR}/index.json" ] && [ -f "${SHARD_DIR}/DONE.json" ] || { echo "FATAL: incomplete SHARD_DIR=${SHARD_DIR}" >&2; exit 2; }
+
+# 3b. Stage train-only wall-recovery shards on node-local /tmp (if configured)
+RECOVERY_DIR="${STAGE_ROOT}/r2rce_wall_recovery_v3"
+if [ -n "${RECOVERY_SHARD_DIR:-}" ] && [ -f "${RECOVERY_SHARD_DIR}/DONE.json" ]; then
+  RECOVERY_DIR="${RECOVERY_SHARD_DIR}"
+elif [ -n "${GCS_RECOVERY_TAR:-}" ] && [ "${GCS_RECOVERY_TAR}" != "none" ]; then
+  mkdir -p "${RECOVERY_DIR}"
+  echo "[$(date -u +%FT%TZ)] Staging train-only wall-recovery shards from ${GCS_RECOVERY_TAR} -> ${RECOVERY_DIR}"
+  gcloud storage cp "${GCS_RECOVERY_TAR}" "${STAGE_ROOT}/wall_recovery.tar.zst"
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -dc "${STAGE_ROOT}/wall_recovery.tar.zst" | tar -xf - -C "${RECOVERY_DIR}"
+  else
+    tar --zstd -xf "${STAGE_ROOT}/wall_recovery.tar.zst" -C "${RECOVERY_DIR}"
+  fi
+  [ -f "${RECOVERY_DIR}/index.json" ] && [ -f "${RECOVERY_DIR}/DONE.json" ] || { echo "FATAL: incomplete RECOVERY_DIR=${RECOVERY_DIR}" >&2; exit 2; }
+else
+  RECOVERY_DIR=""
+fi
 
 # 4. Stage frozen-lineage backbone checkpoint (`N0`, `N1`, or `V2`) cleanly into /tmp
 BASE_HF_DIR="${BASE_HF_DIR:-/project/community/jjyeung/cache/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a}"
@@ -140,6 +174,33 @@ CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 export PYTHONPATH="${CODE_DIR}:$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
 DEEPSPEED_BIN="${DEEPSPEED_BIN:-$(command -v deepspeed)}"
 
+EXTRA_FLAGS=()
+if [ "${FACTORIZED_STOP_HEAD}" = "1" ]; then
+  EXTRA_FLAGS+=(--factorized-stop-head)
+fi
+if [ "${SUBGOAL_COND_MOVE}" = "1" ]; then
+  EXTRA_FLAGS+=(--subgoal-cond-move)
+fi
+if [ "${DROP_PREV_ACTION}" = "1" ]; then
+  EXTRA_FLAGS+=(--drop-prev-action)
+fi
+EXTRA_FLAGS+=(--proprio-mode "${PROPRIO_MODE}")
+if [ "${DROP_SIM_XY}" = "1" ]; then
+  EXTRA_FLAGS+=(--drop-sim-xy)
+fi
+if [ -n "${BALANCED_BATCH_QUOTA}" ]; then
+  EXTRA_FLAGS+=(--balanced-batch-quota "${BALANCED_BATCH_QUOTA}")
+fi
+if [ -n "${RECOVERY_DIR:-}" ] && [ -f "${RECOVERY_DIR}/DONE.json" ]; then
+  EXTRA_FLAGS+=(--recovery-shard-dir "${RECOVERY_DIR}" --recovery-mix-frac "${RECOVERY_MIX_FRAC}")
+fi
+if [ "${STOP_OVERSAMPLE_PROB}" != "0" ] && [ "${STOP_OVERSAMPLE_PROB}" != "0.0" ] && [ -z "${BALANCED_BATCH_QUOTA}" ]; then
+  EXTRA_FLAGS+=(--stop-oversample-prob "${STOP_OVERSAMPLE_PROB}")
+fi
+if [ -n "${EXCLUDE_SCENES:-}" ]; then
+  EXTRA_FLAGS+=(--exclude-scenes "${EXCLUDE_SCENES}")
+fi
+
 "${DEEPSPEED_BIN}" --num_gpus="${NGPUS:-4}" --master_port=29527 \
   "${CODE_DIR}/train_nav_vla.py" \
   --arm "${ARM}" \
@@ -155,10 +216,14 @@ DEEPSPEED_BIN="${DEEPSPEED_BIN:-$(command -v deepspeed)}"
   --batch-size "${BATCH_SIZE}" \
   --grad-accum "${GRAD_ACCUM}" \
   --history-frames "${HISTORY_FRAMES}" \
+  --history-mode "${HISTORY_MODE}" \
   --image-size "${IMAGE_SIZE}" \
   --lm-lr "${LM_LR}" \
   --head-lr "${HEAD_LR}" \
   --aux-polar-weight "${AUX_POLAR_WEIGHT}" \
+  --action-class-weights "${ACTION_CLASS_WEIGHTS}" \
+  --action-weight-cap "${ACTION_WEIGHT_CAP}" \
+  "${EXTRA_FLAGS[@]}" \
   --warmup-steps "${WARMUP_STEPS}" \
   --seed "${SEED}"
 

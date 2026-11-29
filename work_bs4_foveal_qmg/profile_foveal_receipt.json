@@ -1,0 +1,44 @@
+{
+  "gpu": "NVIDIA RTX 6000 Ada Generation",
+  "params": {
+    "shared_qwen_vision_params": 456867568,
+    "stage1_head_params": 8653115,
+    "stage2_foveal_head_params": 8721553,
+    "total_unique_params": 474242236,
+    "duplicate_vit_params": 0
+  },
+  "stage1_full_640": {
+    "mean_ms": 26.08071474727088,
+    "p50_ms": 26.034448004793376,
+    "p95_ms": 26.64670527447015,
+    "base_vram_mib": 945.57958984375,
+    "peak_vram_mib": 1027.20068359375,
+    "delta_vram_mib": 81.62109375
+  },
+  "stage2_2crop_384_shared_vit": {
+    "mean_ms": 16.405848843472388,
+    "p50_ms": 16.384934482630342,
+    "p95_ms": 16.72301552607678,
+    "base_vram_mib": 945.57958984375,
+    "peak_vram_mib": 1003.50146484375,
+    "delta_vram_mib": 57.921875
+  },
+  "stage2_foveal_head_only": {
+    "mean_ms": 8.890925969462842,
+    "p50_ms": 8.868286007782444,
+    "p95_ms": 8.940832709777169,
+    "base_vram_mib": 945.57958984375,
+    "peak_vram_mib": 983.6015625,
+    "delta_vram_mib": 38.02197265625
+  },
+  "full_e2e_stage1_plus_stage2": {
+    "mean_ms": 52.10275591913766,
+    "p50_ms": 52.02777447993867,
+    "p95_ms": 52.507808117661625,
+    "base_vram_mib": 945.57958984375,
+    "peak_vram_mib": 1027.20068359375,
+    "delta_vram_mib": 81.62109375
+  },
+  "incremental_stage2_ms": 26.02204117186678,
+  "incremental_stage2_peak_vram_mib": 0.0
+}

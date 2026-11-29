@@ -303,6 +303,8 @@ def evaluate_closed_loop(
                 ep_actions: List[int] = []
                 ep_policy_ms: List[float] = []
                 ep_step_ms: List[float] = []
+                ep_stop_probs: List[float] = []
+                ep_polar_r_m: List[float] = []
 
                 for step_i in range(max_steps):
                     t_step_total = time.perf_counter()
@@ -311,6 +313,12 @@ def evaluate_closed_loop(
                     proprio = compute_causal_proprio(start_pos, start_heading, cur_pos, cur_heading, prev_act)
 
                     resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=temperature)
+                    act_probs = resp.get("action_probs")
+                    if act_probs is not None and len(act_probs) > 0:
+                        ep_stop_probs.append(float(act_probs[0]))
+                    aux_p = resp.get("aux_polar")
+                    if aux_p is not None and len(aux_p) > 0:
+                        ep_polar_r_m.append(float(math.expm1(max(float(aux_p[0]), 0.0))))
                     act_id = int(resp["action_id"])
                     if min_stop_steps > 0 and act_id == 0 and step_i < min_stop_steps:
                         # Optional diagnostic guard (default 0 = pure greedy policy)
@@ -353,6 +361,10 @@ def evaluate_closed_loop(
                     dtw="fast",
                 )
                 coll_rate = float(collisions / forward_steps) if forward_steps > 0 else 0.0
+                ep_act_counts = {
+                    ACTION_NAMES[i]: int(sum(1 for a in ep_actions if a == i))
+                    for i in range(len(ACTION_NAMES))
+                }
                 row = {
                     "episode_id": str(ep.episode_id),
                     "trajectory_id": str(ep.trajectory_id),
@@ -362,6 +374,11 @@ def evaluate_closed_loop(
                     "forward_steps": int(forward_steps),
                     "collisions": int(collisions),
                     "collision_rate": round(coll_rate, 5),
+                    "action_counts": ep_act_counts,
+                    "max_stop_prob": round(float(max(ep_stop_probs)), 5) if ep_stop_probs else None,
+                    "mean_stop_prob": round(float(np.mean(ep_stop_probs)), 5) if ep_stop_probs else None,
+                    "min_pred_polar_r_m": round(float(min(ep_polar_r_m)), 4) if ep_polar_r_m else None,
+                    "min_dist_to_goal_m": round(float(min(distances)), 4),
                     "shortest_m": round(shortest, 4),
                     "SR": m["SR"],
                     "SPL": m["SPL"],

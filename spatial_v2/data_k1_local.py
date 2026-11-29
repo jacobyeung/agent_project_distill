@@ -218,16 +218,74 @@ class CaptureRecord:
     da3_pred_path: Optional[str] = None
 
 
+def resolve_manifest_gt_path(
+    raw_gt_path: str,
+    gt_root: Optional[str | Path] = None,
+    search_roots: Sequence[Path] = (),
+) -> Optional[str]:
+    """Resolve a manifest GT `.npz` path cleanly on Trinity or relocated Orchard `/tmp` directories.
+
+    - When `gt_root` is explicitly provided: strictly searches under `gt_root` (never falls back to
+      hardcoded Trinity `/scratch/...` paths), matching relative tails such as
+      `<dataset_gt>/gt/<file>.npz`, `gt/<file>.npz`, or `<file>.npz`.
+    - When `gt_root` is None: accepts an existing literal path first, then attempts auto-rebasing
+      under `search_roots` (e.g., `frames_root.parent`, `manifest_path.parent`, and their `gt/` subdirs).
+    """
+    raw = str(raw_gt_path or "").strip()
+    if not raw:
+        return None
+    raw_p = Path(raw)
+
+    # Candidate relative tails ordered from most-specific to filename-only
+    parts = [p for p in raw_p.parts if p not in ("", "/", os.sep)]
+    tails: List[Path] = []
+    if not raw_p.is_absolute():
+        tails.append(raw_p)
+    if "out" in parts:
+        out_idx = len(parts) - 1 - parts[::-1].index("out")
+        if out_idx + 1 < len(parts):
+            tails.append(Path(*parts[out_idx + 1 :]))
+    for k in (3, 2, 1):
+        if len(parts) >= k:
+            cand = Path(*parts[-k:])
+            if cand not in tails:
+                tails.append(cand)
+
+    if gt_root is not None and str(gt_root).strip() != "":
+        gr = Path(gt_root)
+        for tail in tails:
+            cand = gr / tail
+            if cand.is_file():
+                return str(cand)
+        return None
+
+    if raw_p.is_file():
+        return str(raw_p)
+
+    for root in search_roots:
+        for base in (root / "gt", root / "out", root):
+            if not base.is_dir():
+                continue
+            for tail in tails:
+                cand = base / tail
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
 def build_clean_k1_splits(
     manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
     frames_root: str | Path = DEFAULT_FRAMES_ROOT,
     excl_dir: str | Path = DEFAULT_EXCL_DIR,
     da3_pred_root: Optional[str | Path] = DEFAULT_DA3_PRED_ROOT,
+    gt_root: Optional[str | Path] = None,
 ) -> Tuple[List[CaptureRecord], List[CaptureRecord], RoomExclusionGuard, Dict[str, object]]:
     """Build strictly disjoint, leakage-verified K1 train & held-out val splits."""
     guard = RoomExclusionGuard(excl_dir)
-    manifest = json.loads(Path(manifest_path).read_text())
+    manifest_p = Path(manifest_path)
+    manifest = json.loads(manifest_p.read_text())
     frames_root_p = Path(frames_root)
+    search_roots = tuple(dict.fromkeys([frames_root_p.parent, manifest_p.parent]))
 
     # Optional DA3 precomputed index
     da3_by_cap: Dict[str, str] = {}
@@ -251,7 +309,16 @@ def build_clean_k1_splits(
         dataset = canonical.split("/", 1)[0]
         k1_split = cap.get("k1_split", cap.get("split", "unknown"))
         gt_info = cap.get("gt")
-        if not gt_info or not os.path.isfile(gt_info.get("path", "")):
+        resolved_gt = (
+            resolve_manifest_gt_path(
+                gt_info.get("path", ""),
+                gt_root=gt_root,
+                search_roots=search_roots,
+            )
+            if isinstance(gt_info, dict)
+            else None
+        )
+        if not resolved_gt:
             skipped_missing += 1
             continue
 
@@ -290,7 +357,7 @@ def build_clean_k1_splits(
             room=room,
             dataset=dataset,
             k1_split=k1_split,
-            gt_path=gt_info["path"],
+            gt_path=resolved_gt,
             anchor_frame_paths=tuple(anchor_paths),
             anchor_timestamps=ts_norm,
             da3_pred_path=da3_by_cap.get(canonical),
@@ -389,6 +456,7 @@ class LocalK1CaptureDataset(Dataset):
         manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
         frames_root: str | Path = DEFAULT_FRAMES_ROOT,
         excl_dir: str | Path = DEFAULT_EXCL_DIR,
+        gt_root: Optional[str | Path] = None,
         random_subsample: bool = False,
         seed: int = 42,
         load_qwen_rgb: bool = True,
@@ -402,7 +470,7 @@ class LocalK1CaptureDataset(Dataset):
             raise ValueError(f"num_views must be in [2, 32], got {num_views}")
 
         train_recs, val_recs, guard, summary = build_clean_k1_splits(
-            manifest_path=manifest_path, frames_root=frames_root, excl_dir=excl_dir
+            manifest_path=manifest_path, frames_root=frames_root, excl_dir=excl_dir, gt_root=gt_root
         )
         self.guard = guard
         self.split_summary = summary

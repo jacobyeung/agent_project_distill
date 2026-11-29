@@ -56,21 +56,29 @@ from .arm_c_loader import (
     ArmCTrunkOutput,
     TinyArmCTrunk,
 )
+from .causal_arm_c import ArmCAttentionMode
 from .config import (
+    ArmCV1Config,
     EpiAdapterConfig,
+    FastDeltaNetConfig,
     FlowExpertConfig,
     GeoControlSlotsConfig,
     GeoHeadsConfig,
     LossWeightsConfig,
+    MicroGrounderConfig,
     NativeDepthConfig,
+    NavV1Config,
+    ServingConfig,
     SpatialForcing2Config,
     SpatialV2Config,
     SpatialV2UnifiedConfig,
     VLAActionHeadConfig,
     ViewSetBatch,
+    VisionLoRAConfig,
     build_viewset_batch,
 )
 from .epi_adapter import EpiAdapter, EpiBlock, RMSNorm
+from .fast_deltanet import DeltaNetBackend, install_fast_deltanet_backend
 from .geo_heads import (
     GeoDepthHead,
     GeoDepthOutput,
@@ -80,12 +88,22 @@ from .geo_heads import (
     unproject_depth,
 )
 from .losses import DecoupledDepthLoss, PoseAnd4DLoss, SpatialForcing2Loss
+from .micro_grounder import QwenMicroGrounder, QwenMicroGrounderOutput
 from .native_depth import NativeGeometryOutput, NativeMetricDepthHead, NativePoseScaleGravityHead
 from .native_slots import (
     GatedSlotCrossAttention,
     GeoControlSlots,
     GeoControlSlotsOutput,
     GeoSlotStreamState,
+    PerViewLiftOutput,
+    QMGSE3BridgeOutput,
+    StructuredSE3ControlSlots,
+)
+from .nav_head import FactorizedNavActionHead
+from .qwen_vision_features import (
+    QwenVisionFeaturesOutput,
+    extract_qwen_vision_features,
+    install_qwen_vision_lora,
 )
 from .stage1a_model import (
     DEFAULT_DA3_CKPT,
@@ -93,6 +111,7 @@ from .stage1a_model import (
     DA3CorrespStemEncoder,
     _ensure_da3_importable,
 )
+from .stream_state import ArmCKVCache, StreamState, StructuredEntityState
 from .vla_expert import ActionDistributionOutput, FlowExpert, NavActionHead, QwenOFTHead
 
 FrontendType = Literal["arm_c_native", "corresp_stem", "da3_nested"]
@@ -220,6 +239,13 @@ def _register_fsdp2_pytree_dataclasses() -> None:
         NativeGeometryOutput,
         GeoSlotStreamState,
         GeoControlSlotsOutput,
+        PerViewLiftOutput,
+        QMGSE3BridgeOutput,
+        QwenMicroGrounderOutput,
+        QwenVisionFeaturesOutput,
+        StructuredEntityState,
+        ArmCKVCache,
+        StreamState,
         FrontendOutput,
         ActionDistributionOutput,
         Stage2ForwardOutput,
@@ -404,6 +430,16 @@ def apply_fsdp2_mixed_precision(
                         _shard(blk, bf16_mp, "bf16_groups")
         if any(True for _ in front.parameters()):
             _shard(front, bf16_nocast_mp, "bf16_groups")
+
+    # 2b. Optional QwenMicroGrounder (Spatial-V2 v1.0 L8 grounder) sharded cleanly in BF16 compute / FP32 master
+    mg = getattr(model, "micro_grounder", None)
+    if mg is not None and any(True for _ in mg.parameters()):
+        _shard(mg, bf16_nocast_mp, "bf16_groups")
+
+    # 2c. Optional scale_donor stays strict FP32 when enabled
+    sd_mod = getattr(model, "scale_donor", None)
+    if sd_mod is not None and any(True for _ in sd_mod.parameters()):
+        _shard(sd_mod, fp32_mp, "fp32_groups")
 
     # 3. Root model: all remaining unsharded params share uniform storage dtype (FP32 master or BF16)
     _shard(model, bf16_nocast_mp, "bf16_groups")
@@ -739,7 +775,6 @@ class DA3NestedBridge(nn.Module):
         self.patch_size = 14
         self.gradient_checkpointing = gradient_checkpointing
         self.tiny = tiny
-        self.optimizer_steps: int = 0
         self.lora_rank = lora_rank
         self.unfreeze_last_k = unfreeze_last_k
 
@@ -990,6 +1025,7 @@ class ArmCNativeFrontend(nn.Module):
         rope_max_coord: int = 27,
         lora_rank: int = 16,
         use_geo_slots: bool = True,
+        arm_c_attention_mode: ArmCAttentionMode = "legacy",
         skip_pretrained_load: bool = False,
         tiny: bool = False,
     ) -> None:
@@ -1001,6 +1037,7 @@ class ArmCNativeFrontend(nn.Module):
         self.d_geo = epi_cfg.d_model
         self.fine_dim = epi_cfg.fine_dim
         self.use_geo_slots = use_geo_slots
+        self.arm_c_attention_mode: ArmCAttentionMode = arm_c_attention_mode
         self.tiny = tiny
         self.load_manifest: Optional[ArmCLoadManifest] = None
 
@@ -1050,15 +1087,22 @@ class ArmCNativeFrontend(nn.Module):
         self.depth_head = NativeMetricDepthHead(depth_cfg)
         self.pose_head = NativePoseScaleGravityHead(depth_cfg)
 
-        self.geo_slots: Optional[GeoControlSlots] = (
-            GeoControlSlots(
-                cfg=geo_slots_cfg,
-                d_patch_in=d_in,
-                d_text_in=lm_hidden_size,
-            )
-            if use_geo_slots
-            else None
-        )
+        if use_geo_slots:
+            if getattr(geo_slots_cfg, "implementation", "legacy") == "structured_se3":
+                self.geo_slots: Optional[GeoControlSlots | StructuredSE3ControlSlots] = StructuredSE3ControlSlots(
+                    cfg=geo_slots_cfg,
+                    d_patch_in=d_in,
+                    d_text_in=lm_hidden_size,
+                    d_vis_semantic=lm_hidden_size,
+                )
+            else:
+                self.geo_slots = GeoControlSlots(
+                    cfg=geo_slots_cfg,
+                    d_patch_in=d_in,
+                    d_text_in=lm_hidden_size,
+                )
+        else:
+            self.geo_slots = None
 
         # Live geometry channels fused onto (H2, W2):
         # pmap_world(3) + log_depth(1) + conf(1) + floor_prob(1) + p_stat(1) + delta_p_obj(3*H) + plucker_fine(6)
@@ -1208,6 +1252,57 @@ class ArmCNativeFrontend(nn.Module):
         with torch.no_grad():
             self.fusion_gate.zero_()
 
+    def run_slots(
+        self,
+        rgb_da3: torch.Tensor,
+        trunk_out: ArmCTrunkOutput,
+        geo_out: NativeGeometryOutput,
+        viewset: ViewSetBatch,
+        text_embeds: Optional[torch.Tensor] = None,
+        text_attention_mask: Optional[torch.Tensor] = None,
+        world_to_base_T: Optional[torch.Tensor] = None,
+        base_transform_valid: Optional[torch.Tensor] = None,
+        prev_slot_state: Optional[GeoSlotStreamState] = None,
+        streaming_causal: bool = False,
+        *,
+        qmg_out: Optional[QwenMicroGrounderOutput] = None,
+        vis_semantic_2d: Optional[torch.Tensor] = None,
+        prev_entity_state: Optional[StructuredEntityState] = None,
+    ) -> Optional[GeoControlSlotsOutput]:
+        """Execute legacy `GeoControlSlots` or v1.0 `StructuredSE3ControlSlots` cleanly (supports L8 deferral)."""
+        if (not self.use_geo_slots) or self.geo_slots is None:
+            return None
+        if isinstance(self.geo_slots, StructuredSE3ControlSlots):
+            return self.geo_slots(
+                rgb=rgb_da3,
+                patch_tokens=trunk_out.patch_tokens,
+                geo_out=geo_out,
+                text_embeds=text_embeds,
+                text_attention_mask=text_attention_mask,
+                view_mask=viewset.view_mask,
+                timestamps=viewset.timestamps,
+                world_to_base_T=world_to_base_T,
+                base_transform_valid=base_transform_valid,
+                prev_state=prev_slot_state,
+                streaming_causal=streaming_causal,
+                qmg_out=qmg_out,
+                vis_semantic_2d=vis_semantic_2d,
+                prev_entity_state=prev_entity_state,
+            )
+        return self.geo_slots(
+            rgb=rgb_da3,
+            patch_tokens=trunk_out.patch_tokens,
+            geo_out=geo_out,
+            text_embeds=text_embeds,
+            text_attention_mask=text_attention_mask,
+            view_mask=viewset.view_mask,
+            timestamps=viewset.timestamps,
+            world_to_base_T=world_to_base_T,
+            base_transform_valid=base_transform_valid,
+            prev_state=prev_slot_state,
+            streaming_causal=streaming_causal,
+        )
+
     def forward(
         self,
         rgb_da3: torch.Tensor,
@@ -1222,16 +1317,31 @@ class ArmCNativeFrontend(nn.Module):
         base_transform_valid: Optional[torch.Tensor] = None,
         prev_slot_state: Optional[GeoSlotStreamState] = None,
         streaming_causal: bool = False,
+        *,
+        defer_slots: bool = False,
+        attention_mode: Optional[ArmCAttentionMode] = None,
+        kv_cache: Optional[ArmCKVCache] = None,
+        vis_semantic_2d: Optional[torch.Tensor] = None,
+        prev_entity_state: Optional[StructuredEntityState] = None,
     ) -> FrontendOutput:
         bsz, n_views = rgb_da3.shape[:2]
         vm = viewset.view_mask
+        eff_attn_mode: ArmCAttentionMode = attention_mode if attention_mode is not None else self.arm_c_attention_mode
+        eff_causal = bool(streaming_causal) or (eff_attn_mode == "timestamp_causal")
 
-        # 1. Exact Arm C trunk (calibrated RoPE + CameraDec + relative DualDPT + view_mask isolation)
-        trunk_out = self.trunk(rgb_da3, streaming_causal=streaming_causal, view_mask=vm)
+        # 1. Exact Arm C trunk (calibrated RoPE + CameraDec + relative DualDPT + view_mask + timestamp causal / KV)
+        trunk_out = self.trunk(
+            rgb_da3,
+            streaming_causal=streaming_causal,
+            view_mask=vm,
+            timestamps=viewset.timestamps if (eff_attn_mode != "legacy") else None,
+            attention_mode=eff_attn_mode,
+            kv_cache=kv_cache,
+        )
         h2, w2 = trunk_out.grid_hw
         hm, wm = h2 // 2, w2 // 2
 
-        # 2. Live fp32 native metric depth, pose residual, s_cam, +Z-up gravity, ScaleAnchor, P_world & Plucker rays
+        # 2. Live fp32 native metric depth (with z_hi 280x280), pose residual, s_cam, +Z-up gravity, ScaleAnchor, P_world & Plucker rays
         geo_out = self.pose_head(
             trunk_out=trunk_out,
             depth_head=self.depth_head,
@@ -1240,24 +1350,25 @@ class ArmCNativeFrontend(nn.Module):
             fk_baseline_m=fk_baseline_m,
             cam_height_m=cam_height_m,
             view_mask=vm,
-            streaming_causal=streaming_causal,
+            streaming_causal=eff_causal,
         )
 
-        # 3. Live end-to-end GeoControlSlots (K=32: 1 cam/scale + 31 entities; strictly prompt-only text!)
+        # 3. Live end-to-end GeoControlSlots (deferred to L8 grounding boundary when `defer_slots=True`!)
         slots_out: Optional[GeoControlSlotsOutput] = None
-        if self.use_geo_slots and self.geo_slots is not None:
-            slots_out = self.geo_slots(
-                rgb=rgb_da3,
-                patch_tokens=trunk_out.patch_tokens,
+        if (not defer_slots) and self.use_geo_slots and self.geo_slots is not None:
+            slots_out = self.run_slots(
+                rgb_da3=rgb_da3,
+                trunk_out=trunk_out,
                 geo_out=geo_out,
+                viewset=viewset,
                 text_embeds=text_embeds,
                 text_attention_mask=text_attention_mask,
-                view_mask=vm,
-                timestamps=viewset.timestamps,
                 world_to_base_T=world_to_base_T,
                 base_transform_valid=base_transform_valid,
-                prev_state=prev_slot_state,
-                streaming_causal=streaming_causal,
+                prev_slot_state=prev_slot_state,
+                streaming_causal=eff_causal,
+                vis_semantic_2d=vis_semantic_2d,
+                prev_entity_state=prev_entity_state,
             )
 
         # 4. Pack Arm C patch tokens + live geometric tensors into W(geometry) (ZERO .detach()!)
@@ -1420,6 +1531,8 @@ class Stage2ForwardOutput:
     action_distribution: Optional[ActionDistributionOutput] = None
     next_state: Optional[GeoSlotStreamState] = None
     last_hidden: Optional[torch.Tensor] = None
+    micro_grounder_out: Optional[QwenMicroGrounderOutput] = None
+    next_kv_cache: Optional[ArmCKVCache] = None
 
 
 def build_qwen35_config(tiny: bool = False) -> Qwen3_5Config:
@@ -1498,6 +1611,7 @@ class SpatialV2Stage2Model(nn.Module):
         slot_inject_layers: Tuple[int, ...] = (16, 24),
         freeze_scale_donor: bool = True,
         scale_donor_ckpt: Optional[str | Path] = None,
+        scale_donor_enabled: bool = False,
         freeze_qwen_vision: bool = False,
         lora_rank: int = 16,
         lora_alpha: float = 32.0,
@@ -1524,6 +1638,14 @@ class SpatialV2Stage2Model(nn.Module):
         gradient_checkpointing: bool = True,
         tiny: bool = False,
         param_dtype: Optional[torch.dtype] = None,
+        # Spatial-V2 v1.0 modular options (ALL default to legacy off -> 0 new params, 0 hooks, 0 overhead!)
+        micro_grounder_cfg: Optional[MicroGrounderConfig] = None,
+        vision_lora_cfg: Optional[VisionLoRAConfig] = None,
+        slots_implementation: Literal["legacy", "structured_se3"] = "legacy",
+        arm_c_v1_cfg: Optional[ArmCV1Config] = None,
+        fast_deltanet_cfg: Optional[FastDeltaNetConfig] = None,
+        nav_v1_cfg: Optional[NavV1Config] = None,
+        serving_cfg: Optional[ServingConfig] = None,
     ) -> None:
         super().__init__()
         if frontend not in ("arm_c_native", "corresp_stem", "da3_nested"):
@@ -1565,7 +1687,20 @@ class SpatialV2Stage2Model(nn.Module):
         self.vla_loss_weight = vla_loss_weight
         self.gradient_checkpointing = gradient_checkpointing
         self.tiny = tiny
+        self.micro_grounder_cfg = micro_grounder_cfg if micro_grounder_cfg is not None else MicroGrounderConfig(enabled=False)
+        self.vision_lora_cfg = vision_lora_cfg if vision_lora_cfg is not None else VisionLoRAConfig(enabled=False)
+        self.slots_implementation: Literal["legacy", "structured_se3"] = slots_implementation
+        self.arm_c_v1_cfg = arm_c_v1_cfg if arm_c_v1_cfg is not None else ArmCV1Config(attention_mode="legacy")
+        self.fast_deltanet_cfg = fast_deltanet_cfg if fast_deltanet_cfg is not None else FastDeltaNetConfig(backend="reference")
+        self.nav_v1_cfg = nav_v1_cfg if nav_v1_cfg is not None else NavV1Config(factorized_stop=False, native_spatial_conditioning=False)
+        self.serving_cfg = serving_cfg if serving_cfg is not None else ServingConfig(cuda_graph=False, action_exit_layer=None)
         self.optimizer_steps: int = 0
+        self.trained_subsystems: Dict[str, bool] = {
+            "lm": False,
+            "geometry": False,
+            "slots": False,
+            "vla": False,
+        }
 
         # 1. Build SpatialV2Config aligned to Qwen3.5-9B (or tiny 32L config)
         if tiny:
@@ -1595,11 +1730,12 @@ class SpatialV2Stage2Model(nn.Module):
                 num_slots=32,
                 slot_dim=64,
                 stem_dim=16,
-                mask_size=14,
+                mask_size=28 if self.slots_implementation == "structured_se3" else 14,
                 num_heads=4,
                 multiscale_grid_sizes=(2, 4),
                 flow_horizons=(-1, 1, 4, 16),
                 slot_inject_layers=self.slot_inject_layers,
+                implementation=self.slots_implementation,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -1672,6 +1808,7 @@ class SpatialV2Stage2Model(nn.Module):
                 multiscale_grid_sizes=(2, 4, 8),
                 flow_horizons=(-1, 1, 4, 16),
                 slot_inject_layers=self.slot_inject_layers,
+                implementation=self.slots_implementation,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -1743,16 +1880,38 @@ class SpatialV2Stage2Model(nn.Module):
         if freeze_qwen_vision:
             self.lm.model.visual.requires_grad_(False)
 
-        # 3. Optional verified scale donor lock (P1.9: zero dead stub when no explicit donor ckpt is supplied!)
+        # 2b. Optional Spatial-V2 v1.0 in-place Qwen vision tail LoRA (B=0 step-0 identity; installed BEFORE FSDP2!)
+        self.vision_lora_info: Dict[str, object] = (
+            install_qwen_vision_lora(self.lm.model.visual, self.vision_lora_cfg)
+            if self.vision_lora_cfg.enabled
+            else {"enabled": False, "wrapped_linears": 0, "block_indices": []}
+        )
+
+        # 2c. Optional Spatial-V2 v1.0 fast GatedDeltaNet backend dispatch (legacy default 'reference' = zero change)
+        self.fast_deltanet_layers_patched: int = (
+            install_fast_deltanet_backend(
+                self.lm,
+                backend=self.fast_deltanet_cfg.backend,
+                chunk_size=self.fast_deltanet_cfg.chunk_size,
+            )
+            if self.fast_deltanet_cfg.backend != "reference"
+            else 0
+        )
+
+        # 3. Optional verified scale donor lock (P1.9: zero dead stub when disabled; strict reload when enabled!)
         has_donor_ckpt = scale_donor_ckpt is not None and str(scale_donor_ckpt) != ""
+        donor_enabled = has_donor_ckpt or bool(scale_donor_enabled)
         self.scale_donor = ScaleDonorLock(
             hidden_dim=self.cfg.geo_heads.depth_hidden_dim,
             freeze=freeze_scale_donor,
-            enabled=has_donor_ckpt,
+            enabled=donor_enabled,
         )
         if has_donor_ckpt:
             assert scale_donor_ckpt is not None
             self.scale_donor.load_donor_checkpoint(scale_donor_ckpt)
+        elif scale_donor_enabled:
+            # Bundle cold-reload allocates `log_gamma_donor` parameter ready for strict state_dict loading
+            self.scale_donor.loaded = True
 
         # 4. Multi-View Correspondence Front-End (`arm_c_native`, `corresp_stem`, or `da3_nested`)
         d_lm = self.cfg.hidden_size
@@ -1772,6 +1931,7 @@ class SpatialV2Stage2Model(nn.Module):
                 rope_max_coord=rope_max_coord,
                 lora_rank=lora_rank,
                 use_geo_slots=self.use_geo_slots,
+                arm_c_attention_mode=self.arm_c_v1_cfg.attention_mode,
                 skip_pretrained_load=skip_pretrained_load,
                 tiny=tiny,
             )
@@ -1798,7 +1958,19 @@ class SpatialV2Stage2Model(nn.Module):
                 skip_pretrained_load=skip_pretrained_load,
             )
 
-        # 4b. Zero-init gated residual slot cross-attention at LLM layers 16 & 24 (`use_geo_slots`)
+        # 4b. Optional Spatial-V2 v1.0 QwenMicroGrounder at L8 grounding boundary (0 params when disabled!)
+        if self.micro_grounder_cfg.enabled:
+            vis_hidden_dim = int(getattr(self.lm.config.vision_config, "hidden_size", 64 if tiny else 1152))
+            self.micro_grounder: Optional[QwenMicroGrounder] = QwenMicroGrounder(
+                cfg=self.micro_grounder_cfg,
+                vis_dim=vis_hidden_dim,
+                merged_dim=d_lm,
+                text_dim=d_lm,
+            )
+        else:
+            self.micro_grounder = None
+
+        # 4c. Zero-init gated residual slot cross-attention at LLM layers 16 & 24 (`use_geo_slots`)
         self.slot_cross_attns = nn.ModuleDict()
         if self.use_geo_slots:
             n_heads_slot = 4 if tiny else 8
@@ -1855,9 +2027,18 @@ class SpatialV2Stage2Model(nn.Module):
         self.qwen_oft_head: Optional[QwenOFTHead] = (
             QwenOFTHead(self.vla_head_cfg, lm_hidden_size=d_lm) if self.vla_head_mode == "qwen_oft" else None
         )
-        self.nav_action_head: Optional[NavActionHead] = (
-            NavActionHead(self.vla_head_cfg, lm_hidden_size=d_lm) if self.vla_head_mode == "nav_head" else None
-        )
+        if self.vla_head_mode == "nav_head":
+            if self.nav_v1_cfg.factorized_stop or self.nav_v1_cfg.native_spatial_conditioning:
+                self.nav_action_head: Optional[NavActionHead | FactorizedNavActionHead] = FactorizedNavActionHead(
+                    self.vla_head_cfg,
+                    lm_hidden_size=d_lm,
+                    nav_cfg=self.nav_v1_cfg,
+                    slot_dim=self.geo_slots_cfg.slot_dim,
+                )
+            else:
+                self.nav_action_head = NavActionHead(self.vla_head_cfg, lm_hidden_size=d_lm)
+        else:
+            self.nav_action_head = None
 
         # P0.2: Fail closed if explicit stage1a_ckpt path does not exist!
         if stage1a_ckpt is not None and str(stage1a_ckpt) != "":
@@ -2133,32 +2314,13 @@ class SpatialV2Stage2Model(nn.Module):
         Returns:
             `(vis_base [B, N, Hm*Wm, D_lm], Hm, Wm)`.
         """
-        bsz, n_views, c, h_q, w_q = rgb_qwen.shape
-        visual = self.lm.model.visual
-        p_size = int(getattr(visual.config, "patch_size", 16))
-        t_size = int(getattr(visual.config, "temporal_patch_size", 2))
-        m_size = int(getattr(visual.config, "spatial_merge_size", 2))
-        h2, w2 = h_q // p_size, w_q // p_size
-        hm, wm = h2 // m_size, w2 // m_size
-
-        # Duplicate each frame across temporal_patch_size=2 for cross-camera isolation, then reshape
-        # into Qwen3_5VisionModel's expected block-merged patch ordering [B*N*Hm*Wm*m*m, C*t*p*p]
-        x_pair = rgb_qwen.unsqueeze(3).expand(bsz, n_views, c, t_size, h_q, w_q)
-        x_blocks = (
-            x_pair.reshape(bsz * n_views, c, t_size, hm, m_size, p_size, wm, m_size, p_size)
-            .permute(0, 3, 6, 4, 7, 1, 2, 5, 8)
-            .contiguous()
-            .reshape(-1, c * t_size * p_size * p_size)
+        v_out = extract_qwen_vision_features(
+            self.lm.model.visual,
+            rgb_qwen,
+            self.cfg.hidden_size,
+            capture_taps=False,
         )
-        grid_thw = torch.tensor(
-            [[1, h2, w2]] * (bsz * n_views), device=rgb_qwen.device, dtype=torch.long
-        )
-        if hasattr(visual, "patch_embed") and hasattr(visual.patch_embed, "proj"):
-            x_blocks = x_blocks.to(dtype=visual.patch_embed.proj.weight.dtype)
-        vis_out = visual(x_blocks, grid_thw=grid_thw)
-        merged = vis_out.pooler_output if hasattr(vis_out, "pooler_output") else vis_out
-        vis_base = merged.reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
-        return vis_base, hm, wm
+        return v_out.vis_base, v_out.merged_hw[0], v_out.merged_hw[1]
 
     def _run_geo_heads_at_tap(
         self,
@@ -2225,11 +2387,14 @@ class SpatialV2Stage2Model(nn.Module):
         if prompt_attention_mask is not None:
             return prompt_attention_mask.to(device=device).bool() & base_mask
 
-        if is_training and not allow_full_prompt_slots:
+        # P0.5: Fail closed in BOTH training AND eval() whenever both `labels` and
+        # `prompt_attention_mask` are absent, unless `allow_full_prompt_slots=True` is passed explicitly!
+        if not allow_full_prompt_slots:
             raise ValueError(
-                "Refusing to admit all text tokens into GeoControlSlots during training when both "
-                "`labels` and `prompt_attention_mask` are None (P0.5 gold-answer leakage guard). "
-                "Supply `labels`, `prompt_attention_mask`, or pass `allow_full_prompt_slots=True` explicitly."
+                "Refusing to admit all text tokens into GeoControlSlots/MicroGrounder when both "
+                "`labels` and `prompt_attention_mask` are None (P0.5 gold-answer leakage guard in train & eval). "
+                "Supply `labels`, `prompt_attention_mask`, or pass `allow_full_prompt_slots=True` explicitly "
+                "for prompt-only inference."
             )
         return base_mask
 
@@ -2244,6 +2409,7 @@ class SpatialV2Stage2Model(nn.Module):
         timestamps: Optional[torch.Tensor] = None,
         stream_ids: Optional[torch.Tensor] = None,
         view_mask: Optional[torch.Tensor] = None,
+        frame_ids: Optional[torch.Tensor] = None,
         batch: Optional[Dict[str, torch.Tensor]] = None,
         teacher_feats: Optional[torch.Tensor] = None,
         return_logits: Optional[bool] = None,
@@ -2259,6 +2425,12 @@ class SpatialV2Stage2Model(nn.Module):
         streaming_causal: bool = False,
         return_action_distribution: bool = False,
         allow_full_prompt_slots: bool = False,
+        # Spatial-V2 v1.0 optional streaming / serving controls (all default None -> legacy identical)
+        kv_cache: Optional[ArmCKVCache] = None,
+        prev_entity_state: Optional[StructuredEntityState] = None,
+        attention_mode: Optional[ArmCAttentionMode] = None,
+        action_exit_layer: Optional[int] = None,
+        run_aux_tap_heads: Optional[bool] = None,
     ) -> Stage2ForwardOutput | Tuple[Stage2ForwardOutput, torch.Tensor, Dict[str, torch.Tensor]]:
         bsz, n_views = rgb_qwen.shape[:2]
         device = rgb_qwen.device
@@ -2292,22 +2464,32 @@ class SpatialV2Stage2Model(nn.Module):
                 t_goal = batch["t_goal"]
             if prompt_attention_mask is None and "prompt_attention_mask" in batch:
                 prompt_attention_mask = batch["prompt_attention_mask"]
+            if frame_ids is None and "frame_ids" in batch:
+                frame_ids = batch["frame_ids"]
+
+        if frame_ids is not None:
+            f_ids_t = torch.as_tensor(frame_ids, device=device, dtype=torch.long)
+            if f_ids_t.ndim == 1:
+                f_ids_t = f_ids_t.unsqueeze(0).expand(bsz, -1)
+            viewset.mrope_time_ids = f_ids_t.clone()
+        else:
+            f_ids_t = None
 
         effective_labels = labels if labels is not None else (batch.get("labels") if batch is not None else None)
 
-        # 1. Text embeddings & P0.5 strict prompt-only mask (ZERO assistant/answer leakage into GeoControlSlots!)
+        # 1. Text embeddings & P0.5 strict prompt-only mask (ZERO assistant/answer leakage into GeoControlSlots/QMG!)
         text_embeds = self.lm.model.language_model.embed_tokens(input_ids)
         slot_text_mask = self._resolve_prompt_only_mask(
             input_ids=input_ids,
             attention_mask=attention_mask,
             labels=effective_labels,
             prompt_attention_mask=prompt_attention_mask,
-            is_training=bool(self.training and self.use_geo_slots),
+            is_training=bool(self.training and (self.use_geo_slots or self.micro_grounder is not None)),
             allow_full_prompt_slots=allow_full_prompt_slots,
         )
         slot_text_embeds = text_embeds * slot_text_mask.unsqueeze(-1).to(text_embeds.dtype)
 
-        # 2. Base Qwen3.5 visual stream + multi-view correspondence/native front-end (P1.5 invalid view isolation)
+        # 2. Shared single-pass Qwen3.5 visual stream + multi-view correspondence/native front-end (P1.5 invalid view isolation)
         vm_bool = viewset.view_mask
         rgb_qwen_in = rgb_qwen
         rgb_da3_in = rgb_da3
@@ -2315,10 +2497,21 @@ class SpatialV2Stage2Model(nn.Module):
             rgb_qwen_in = rgb_qwen * vm_bool[:, :, None, None, None].to(rgb_qwen.dtype)
             rgb_da3_in = rgb_da3 * vm_bool[:, :, None, None, None].to(rgb_da3.dtype)
 
-        vis_base, hm, wm = self.encode_qwen_visual_base(rgb_qwen_in)
+        capture_v_taps = self.micro_grounder is not None
+        vis_feats = extract_qwen_vision_features(
+            self.lm.model.visual,
+            rgb_qwen_in,
+            self.cfg.hidden_size,
+            capture_taps=capture_v_taps,
+            mid_block_idx=self.micro_grounder_cfg.mid_vision_block,
+        )
+        vis_base = vis_feats.vis_base
+        hm, wm = vis_feats.merged_hw
         if not bool(vm_bool.all().item()):
             vis_base = vis_base * vm_bool[:, :, None, None].to(vis_base.dtype)
+        vis_base_2d = vis_base.reshape(bsz, n_views, hm, wm, self.cfg.hidden_size)
 
+        defer_slots = bool(self.micro_grounder is not None and self.use_geo_slots)
         if isinstance(self.frontend, ArmCNativeFrontend):
             front_out = self.frontend(
                 rgb_da3_in,
@@ -2333,12 +2526,35 @@ class SpatialV2Stage2Model(nn.Module):
                 base_transform_valid=base_transform_valid,
                 prev_slot_state=prev_state,
                 streaming_causal=streaming_causal,
+                defer_slots=defer_slots,
+                attention_mode=attention_mode,
+                kv_cache=kv_cache,
+                vis_semantic_2d=vis_base_2d,
+                prev_entity_state=prev_entity_state,
             )
         else:
             front_out = self.frontend(rgb_da3_in, viewset=viewset)
 
+        # Multi-resolution geometry bridge interpolation: align Arm C `vis_delta` to Qwen `(hm, wm)`
+        # WITHOUT ever downsampling or compressing Qwen visual tokens (`vis_base`).
+        hm_geo, wm_geo = front_out.h_vis_front.shape[2], front_out.h_vis_front.shape[3]
+        if (hm_geo, wm_geo) == (hm, wm):
+            vis_delta_aligned = front_out.vis_delta.to(vis_base.dtype)
+        else:
+            vis_delta_2d = (
+                front_out.vis_delta.reshape(bsz * n_views, hm_geo, wm_geo, self.cfg.hidden_size)
+                .permute(0, 3, 1, 2)
+                .float()
+            )
+            vis_delta_aligned = (
+                F.interpolate(vis_delta_2d, size=(hm, wm), mode="bilinear", align_corners=False)
+                .permute(0, 2, 3, 1)
+                .reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
+                .to(vis_base.dtype)
+            )
+
         # Zero-init gated fusion: when fusion_gate == 0.0, vis_delta == 0.0 and vis_fused == vis_base
-        vis_fused = vis_base + front_out.vis_delta.to(vis_base.dtype)
+        vis_fused = vis_base + vis_delta_aligned
         if not bool(vm_bool.all().item()):
             vis_fused = vis_fused * vm_bool[:, :, None, None].to(vis_fused.dtype)
         l_vis = n_views * hm * wm
@@ -2368,8 +2584,23 @@ class SpatialV2Stage2Model(nn.Module):
             vla_base_mask = vla_base_mask.clone()
             vla_base_mask[:, 0:1] = vla_base_mask[:, 0:1] | empty_vla_row
 
-        # 4. Run Qwen3.5 LM layers with checkpoint-safe slot cross-attention injection (layers 16 & 24)
-        #    and tap capture directly OUTSIDE each GradientCheckpointingLayer call (zero hook mismatch!).
+        want_logits = (not self.training) if return_logits is None else return_logits
+        lm_text = self.lm.model.language_model
+        n_total_layers = int(lm_text.config.num_hidden_layers)
+        eff_action_exit = action_exit_layer if action_exit_layer is not None else self.serving_cfg.action_exit_layer
+        can_early_exit = (
+            eff_action_exit is not None
+            and (not self.training)
+            and (not want_logits)
+            and self.vla_head_mode != "none"
+            and batch is None
+            and labels is None
+            and int(eff_action_exit) < n_total_layers
+        )
+        n_active_layers = int(eff_action_exit) if can_early_exit else n_total_layers
+
+        # 4. Run Qwen3.5 LM layers with exact L8 grounding boundary (QwenMicroGrounder -> StructuredSE3ControlSlots),
+        #    checkpoint-safe slot cross-attention injection (layers 16 & 24), and tap capture outside each layer.
         active_tap_ids = set(self.tap_layers)
         if self.use_vla_aux:
             if self.flow_expert is not None:
@@ -2378,22 +2609,34 @@ class SpatialV2Stage2Model(nn.Module):
                 active_tap_ids.update(self.vla_head_cfg.tap_layers)
         slot_layer_ids = (
             set(self.slot_inject_layers)
-            if (self.use_geo_slots and front_out.slots_out is not None and len(self.slot_cross_attns) > 0)
+            if (self.use_geo_slots and len(self.slot_cross_attns) > 0)
             else set()
         )
 
         captured_taps: Dict[int, torch.Tensor] = {}
         slots_out = front_out.slots_out
+        qmg_out: Optional[QwenMicroGrounderOutput] = None
+        grounding_lid = int(self.micro_grounder_cfg.grounding_lm_layer)
         vis_per_view = hm * wm
 
         # P1.6: Flat 1D position_ids matches Qwen3_5TextModel.forward(inputs_embeds=...) (decoder-level
-        # parent parity), distinct from HF processor 2D/3D grid `get_rope_index` multimodal MRoPE.
-        lm_text = self.lm.model.language_model
+        # parent parity) when `frame_ids is None`. When original `frame_ids` are supplied (multi-view
+        # anchor sampling), encode original frame indices onto MRoPE temporal axis `mrope_position_ids[0]`
+        # so anchor-frame references reach the language backbone directly!
         seq_total = inputs_embeds.shape[1]
         pos_1d = torch.arange(seq_total, device=inputs_embeds.device)
         position_ids_4 = pos_1d.view(1, 1, -1).expand(4, bsz, -1)
         text_position_ids = position_ids_4[0]
-        mrope_position_ids = position_ids_4[1:]
+        if f_ids_t is not None and f_ids_t.shape == (bsz, n_views):
+            mrope_position_ids = position_ids_4[1:].clone()
+            vis_frame_t = (
+                f_ids_t.clamp_min(0).unsqueeze(-1).expand(bsz, n_views, vis_per_view).reshape(bsz, l_vis)
+            )
+            mrope_position_ids[0, :, :l_vis] = pos_1d[:l_vis].unsqueeze(0) + vis_frame_t
+            max_f = f_ids_t.clamp_min(0).max(dim=1, keepdim=True).values
+            mrope_position_ids[0, :, l_vis:] = pos_1d[l_vis:].unsqueeze(0) + max_f
+        else:
+            mrope_position_ids = position_ids_4[1:]
 
         causal_mask = create_causal_mask(
             config=lm_text.config,
@@ -2407,7 +2650,7 @@ class SpatialV2Stage2Model(nn.Module):
         hidden_states = inputs_embeds
         position_embeddings = lm_text.rotary_emb(hidden_states, mrope_position_ids)
 
-        for i, decoder_layer in enumerate(lm_text.layers[: lm_text.config.num_hidden_layers]):
+        for i, decoder_layer in enumerate(lm_text.layers[:n_active_layers]):
             layer_mask = linear_attn_mask if lm_text.config.layer_types[i] == "linear_attention" else causal_mask
             hidden_states = decoder_layer(
                 hidden_states,
@@ -2418,6 +2661,43 @@ class SpatialV2Stage2Model(nn.Module):
                 use_cache=False,
             )
             lid = i + 1
+            if self.micro_grounder is not None and lid == grounding_lid:
+                # Exact L8 grounding boundary: strictly P0.5 prompt-only L0 + L8 text tokens -> QMG -> SE(3) slots
+                l8_prompt_tokens = hidden_states[:, l_vis:, :] * slot_text_mask.unsqueeze(-1).to(hidden_states.dtype)
+                assert vis_feats.x26norm is not None
+                qmg_out = self.micro_grounder(
+                    vis_pre=vis_feats.x26norm,
+                    text_tokens=slot_text_embeds,
+                    text_mask=slot_text_mask,
+                    vis_mid=vis_feats.x17,
+                    vis_merged=vis_base_2d,
+                    rgb_hr=rgb_qwen_in,
+                    text_tokens_aux=l8_prompt_tokens,
+                    view_mask=vm_bool,
+                    use_checkpoint=bool(self.gradient_checkpointing and self.training),
+                )
+                if isinstance(self.frontend, ArmCNativeFrontend) and defer_slots:
+                    assert front_out.trunk_out is not None and front_out.native_geo is not None
+                    eff_attn_mode = (
+                        attention_mode if attention_mode is not None else self.frontend.arm_c_attention_mode
+                    )
+                    eff_causal = bool(streaming_causal) or (eff_attn_mode == "timestamp_causal")
+                    slots_out = self.frontend.run_slots(
+                        rgb_da3=rgb_da3_in,
+                        trunk_out=front_out.trunk_out,
+                        geo_out=front_out.native_geo,
+                        viewset=viewset,
+                        text_embeds=slot_text_embeds,
+                        text_attention_mask=slot_text_mask,
+                        world_to_base_T=world_to_base_T,
+                        base_transform_valid=base_transform_valid,
+                        prev_slot_state=prev_state,
+                        streaming_causal=eff_causal,
+                        qmg_out=qmg_out,
+                        vis_semantic_2d=vis_base_2d,
+                        prev_entity_state=prev_entity_state,
+                    )
+                    front_out.slots_out = slots_out
             if lid in slot_layer_ids and slots_out is not None:
                 hidden_states = self.slot_cross_attns[str(lid)](
                     hidden_states,
@@ -2430,7 +2710,7 @@ class SpatialV2Stage2Model(nn.Module):
             if lid in active_tap_ids:
                 captured_taps[lid] = hidden_states
 
-        last_hidden = lm_text.norm(hidden_states)
+        last_hidden = lm_text.norm(hidden_states) if (not can_early_exit or want_logits) else hidden_states
 
         # 5. Collect front-end geometry + run intermediate LLM tap {16, 24} GeoHeads
         tap_outputs: Dict[str, Stage2TapOutputs] = {}
@@ -2452,25 +2732,49 @@ class SpatialV2Stage2Model(nn.Module):
                 streaming_causal=streaming_causal,
             )
 
+        do_aux_taps = (
+            (not can_early_exit or self.vla_head_mode == "flow_expert")
+            if run_aux_tap_heads is None
+            else bool(run_aux_tap_heads)
+        )
         llm_taps_vis: Dict[int, torch.Tensor] = {}
-        for lid in self.tap_layers:
-            k = str(lid)
-            h_tap_seq = captured_taps[lid]
-            h_tap_vis_flat = h_tap_seq[:, :l_vis, :].reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
-            if not bool(vm_bool.all().item()):
-                h_tap_vis_flat = h_tap_vis_flat * vm_bool[:, :, None, None].to(h_tap_vis_flat.dtype)
-            llm_taps_vis[lid] = h_tap_vis_flat
-            h_tap_vis = h_tap_vis_flat.reshape(bsz, n_views, hm, wm, self.cfg.hidden_size)
-            h_tap_cam = h_tap_vis.mean(dim=(2, 3)) + self.tap_cam_projs[k](front_out.h_cam_front)
-            tap_outputs[k] = self._run_geo_heads_at_tap(
-                self.tap_pose_heads[k],
-                self.tap_depth_heads[k],
-                h_tap_cam,
-                h_tap_vis,
-                front_out.fine_geo,
-                viewset.view_mask,
-                streaming_causal=streaming_causal,
-            )
+        if do_aux_taps:
+            for lid in self.tap_layers:
+                if lid not in captured_taps:
+                    continue
+                k = str(lid)
+                h_tap_seq = captured_taps[lid]
+                h_tap_vis_flat = h_tap_seq[:, :l_vis, :].reshape(bsz, n_views, hm * wm, self.cfg.hidden_size)
+                if not bool(vm_bool.all().item()):
+                    h_tap_vis_flat = h_tap_vis_flat * vm_bool[:, :, None, None].to(h_tap_vis_flat.dtype)
+                llm_taps_vis[lid] = h_tap_vis_flat
+                h_tap_vis = h_tap_vis_flat.reshape(bsz, n_views, hm, wm, self.cfg.hidden_size)
+                if (hm, wm) != (hm_geo, wm_geo):
+                    h_tap_vis_geo = (
+                        F.interpolate(
+                            h_tap_vis.reshape(bsz * n_views, hm, wm, self.cfg.hidden_size)
+                            .permute(0, 3, 1, 2)
+                            .float(),
+                            size=(hm_geo, wm_geo),
+                            mode="bilinear",
+                            align_corners=False,
+                        )
+                        .permute(0, 2, 3, 1)
+                        .reshape(bsz, n_views, hm_geo, wm_geo, self.cfg.hidden_size)
+                        .to(h_tap_vis.dtype)
+                    )
+                else:
+                    h_tap_vis_geo = h_tap_vis
+                h_tap_cam = h_tap_vis_geo.mean(dim=(2, 3)) + self.tap_cam_projs[k](front_out.h_cam_front)
+                tap_outputs[k] = self._run_geo_heads_at_tap(
+                    self.tap_pose_heads[k],
+                    self.tap_depth_heads[k],
+                    h_tap_cam,
+                    h_tap_vis_geo,
+                    front_out.fine_geo,
+                    viewset.view_mask,
+                    streaming_causal=streaming_causal,
+                )
 
         # 6. Optional VLA action distribution inference readout (zero external tool calls!)
         action_dist: Optional[ActionDistributionOutput] = None
@@ -2487,11 +2791,25 @@ class SpatialV2Stage2Model(nn.Module):
             elif self.nav_action_head is not None:
                 vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
                 vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps))
-                action_dist = self.nav_action_head(
-                    backbone_taps=vla_taps,
-                    memory_mask=vla_mem_mask,
-                    detach_backbone=self.detach_vla_backbone,
-                )
+                if isinstance(self.nav_action_head, FactorizedNavActionHead):
+                    pmap_cam_latest = (
+                        front_out.native_geo.pmap_cam[:, -1]
+                        if (front_out.native_geo is not None and front_out.native_geo.pmap_cam is not None)
+                        else None
+                    )
+                    action_dist = self.nav_action_head(
+                        backbone_taps=vla_taps,
+                        memory_mask=vla_mem_mask,
+                        detach_backbone=self.detach_vla_backbone,
+                        pmap_cam_latest=pmap_cam_latest,
+                        slot_tokens=slots_out.slot_tokens if slots_out is not None else None,
+                    )
+                else:
+                    action_dist = self.nav_action_head(
+                        backbone_taps=vla_taps,
+                        memory_mask=vla_mem_mask,
+                        detach_backbone=self.detach_vla_backbone,
+                    )
             elif self.flow_expert is not None and proprio is not None:
                 vla_taps, geo_toks, flow_t_goal, flow_mem_mask = self._build_flow_expert_conditioning(
                     tap_outputs=tap_outputs,
@@ -2512,7 +2830,6 @@ class SpatialV2Stage2Model(nn.Module):
                 )
                 action_dist = ActionDistributionOutput(mode="flow_expert", actions_mean=sampled)
 
-        want_logits = (not self.training) if return_logits is None else return_logits
         logits = self.lm.lm_head(last_hidden) if want_logits else None
 
         out = Stage2ForwardOutput(
@@ -2527,6 +2844,8 @@ class SpatialV2Stage2Model(nn.Module):
             action_distribution=action_dist,
             next_state=slots_out.next_state if slots_out is not None else None,
             last_hidden=last_hidden if not want_logits else None,
+            micro_grounder_out=qmg_out,
+            next_kv_cache=front_out.trunk_out.next_kv_cache if front_out.trunk_out is not None else None,
         )
 
         if batch is not None or labels is not None:
@@ -2842,32 +3161,58 @@ class SpatialV2Stage2Model(nn.Module):
                         raise ValueError(f"nav_head nav_action_gt shape {tuple(nav_gt.shape)} != expected {(bsz_vla,)}")
                     vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
                     vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps)) if vla_base_mask is not None else None
+                    is_fact_nav = isinstance(self.nav_action_head, FactorizedNavActionHead)
+                    pmap_cam_latest = (
+                        out.geometry.pmap_cam[:, -1]
+                        if (is_fact_nav and out.geometry is not None and out.geometry.pmap_cam is not None)
+                        else None
+                    )
+                    slot_toks_nav = (
+                        out.slots.slot_tokens
+                        if (is_fact_nav and out.slots is not None)
+                        else None
+                    )
                     if has_any_vla_valid:
                         if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
                             sel = vla_keep_mask
                             sub_taps = {k: v[sel] for k, v in vla_taps.items()}
                             pgt = batch.get("polar_subgoal_gt")
+                            nav_kw: Dict[str, Any] = {}
+                            if is_fact_nav:
+                                nav_kw["pmap_cam_latest"] = pmap_cam_latest[sel] if pmap_cam_latest is not None else None
+                                nav_kw["slot_tokens"] = slot_toks_nav[sel] if slot_toks_nav is not None else None
                             l_vla, dist_out = self.nav_action_head.compute_loss(
                                 nav_action_gt=nav_gt[sel],
                                 backbone_taps=sub_taps,
                                 polar_subgoal_gt=pgt[sel] if pgt is not None else None,
                                 memory_mask=vla_mem_mask[sel] if vla_mem_mask is not None else None,
                                 detach_backbone=self.detach_vla_backbone,
+                                **nav_kw,
                             )
                         else:
+                            nav_kw = {}
+                            if is_fact_nav:
+                                nav_kw["pmap_cam_latest"] = pmap_cam_latest
+                                nav_kw["slot_tokens"] = slot_toks_nav
                             l_vla, dist_out = self.nav_action_head.compute_loss(
                                 nav_action_gt=nav_gt,
                                 backbone_taps=vla_taps,
                                 polar_subgoal_gt=batch.get("polar_subgoal_gt"),
                                 memory_mask=vla_mem_mask,
                                 detach_backbone=self.detach_vla_backbone,
+                                **nav_kw,
                             )
                         out.action_distribution = dist_out
                     else:
+                        nav_kw = {}
+                        if is_fact_nav:
+                            nav_kw["pmap_cam_latest"] = pmap_cam_latest
+                            nav_kw["slot_tokens"] = slot_toks_nav
                         dist_out = self.nav_action_head(
                             backbone_taps=vla_taps,
                             memory_mask=vla_mem_mask,
                             detach_backbone=self.detach_vla_backbone,
+                            **nav_kw,
                         )
                         assert dist_out.nav_logits is not None and dist_out.nav_polar_subgoal is not None
                         l_vla = (dist_out.nav_logits.float().sum() + dist_out.nav_polar_subgoal.float().sum()) * 0.0
@@ -3033,6 +3378,8 @@ class SpatialV2Stage2Model(nn.Module):
             "qwen35_lm_head_total": _cnt(self.lm.lm_head),
             "frontend_total": _cnt(self.frontend),
             "frontend_trainable": _cnt(self.frontend, True),
+            "micro_grounder_total": _cnt(self.micro_grounder),
+            "micro_grounder_trainable": _cnt(self.micro_grounder, True),
             "slot_cross_attn_total": _cnt(self.slot_cross_attns),
             "geo_heads_total": (
                 _cnt(self.front_pose_head)
@@ -3048,12 +3395,71 @@ class SpatialV2Stage2Model(nn.Module):
             "total_trainable": _cnt(self, True),
         }
 
+    @staticmethod
+    def classify_parameter_subsystem(param_name: str) -> str:
+        """Map a parameter name to its subsystem (`lm`, `geometry`, `slots`, `vla`, or `aux`)."""
+        if param_name.startswith(("flow_expert.", "qwen_oft_head.", "nav_action_head.")):
+            return "vla"
+        if param_name.startswith(("frontend.geo_slots.", "slot_cross_attns.", "micro_grounder.")):
+            return "slots"
+        if param_name.startswith(
+            ("frontend.", "front_pose_head.", "front_depth_head.", "tap_pose_heads.", "tap_depth_heads.", "tap_cam_projs.")
+        ):
+            return "geometry"
+        if param_name.startswith("lm."):
+            return "lm"
+        return "aux"
+
+    @torch.no_grad()
+    def snapshot_subsystem_checksums(self) -> Dict[str, Tuple[float, float]]:
+        """Lightweight per-subsystem local-shard checksum `(sum, sum_sq)` for tracking actual weight updates."""
+        sums: Dict[str, float] = {"lm": 0.0, "geometry": 0.0, "slots": 0.0, "vla": 0.0}
+        sqs: Dict[str, float] = {"lm": 0.0, "geometry": 0.0, "slots": 0.0, "vla": 0.0}
+        for name, p in self.named_parameters():
+            if not p.requires_grad:
+                continue
+            sub = self.classify_parameter_subsystem(name)
+            if sub not in sums:
+                continue
+            loc = p.to_local() if hasattr(p, "to_local") else p
+            if loc.numel() == 0:
+                continue
+            lf = loc.detach().float()
+            sums[sub] += float(lf.sum().item())
+            sqs[sub] += float((lf * lf).sum().item())
+        return {k: (sums[k], sqs[k]) for k in sums}
+
+    @torch.no_grad()
+    def record_trained_subsystems_delta(
+        self,
+        before: Dict[str, Tuple[float, float]],
+        is_dist: bool = False,
+        device: Optional[torch.device] = None,
+    ) -> Dict[str, bool]:
+        """Update `self.trained_subsystems` strictly for subsystems whose weights actually changed."""
+        after = self.snapshot_subsystem_checksums()
+        keys = ("lm", "geometry", "slots", "vla")
+        moved_local = [
+            1.0 if (abs(after[k][0] - before[k][0]) > 0.0 or abs(after[k][1] - before[k][1]) > 0.0) else 0.0
+            for k in keys
+        ]
+        if is_dist and torch.distributed.is_available() and torch.distributed.is_initialized():
+            dev = device if device is not None else next(self.parameters()).device
+            t = torch.tensor(moved_local, dtype=torch.float32, device=dev)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MAX)
+            moved_local = t.tolist()
+        for k, flag in zip(keys, moved_local):
+            if flag > 0.5:
+                self.trained_subsystems[k] = True
+        return dict(self.trained_subsystems)
+
     def forward_unified(
         self,
         rgb: torch.Tensor,
         input_ids: torch.Tensor,
         timestamps: Optional[torch.Tensor] = None,
         view_ids: Optional[torch.Tensor] = None,
+        frame_ids: Optional[torch.Tensor] = None,
         valid: Optional[torch.Tensor] = None,
         attention_mask: Optional[torch.Tensor] = None,
         prompt_attention_mask: Optional[torch.Tensor] = None,
@@ -3069,6 +3475,12 @@ class SpatialV2Stage2Model(nn.Module):
         streaming_causal: bool = False,
         return_logits: bool = True,
         rgb_space: Literal["auto", "unit", "qwen_norm", "pre_normalized"] = "auto",
+        allow_full_prompt_slots: bool = True,
+        da3_size_hw: Optional[Tuple[int, int]] = None,
+        kv_cache: Optional[ArmCKVCache] = None,
+        prev_entity_state: Optional[StructuredEntityState] = None,
+        attention_mode: Optional[ArmCAttentionMode] = None,
+        action_exit_layer: Optional[int] = None,
     ) -> Stage2ForwardOutput:
         """Single-checkpoint unified SpatialV2 contract (ZERO external tool calls!).
 
@@ -3156,9 +3568,13 @@ class SpatialV2Stage2Model(nn.Module):
                 size=(grid_h * 16, grid_w * 16),
                 mode="bilinear",
                 align_corners=False,
+                antialias=True,
             ).reshape(bsz, n_views, c, grid_h * 16, grid_w * 16).to(out_dtype)
 
-        da3_h, da3_w = grid_h * 14, grid_w * 14
+        if da3_size_hw is not None:
+            da3_h, da3_w = int(da3_size_hw[0]), int(da3_size_hw[1])
+        else:
+            da3_h, da3_w = grid_h * 14, grid_w * 14
         if h == da3_h and w == da3_w:
             rgb_da3 = rgb_d_src
         else:
@@ -3167,6 +3583,7 @@ class SpatialV2Stage2Model(nn.Module):
                 size=(da3_h, da3_w),
                 mode="bilinear",
                 align_corners=False,
+                antialias=True,
             ).reshape(bsz, n_views, c, da3_h, da3_w).to(out_dtype)
 
         # When image was resized from (h, w) to (da3_h, da3_w), scale K proportionally if K was defined at (h, w)
@@ -3189,6 +3606,7 @@ class SpatialV2Stage2Model(nn.Module):
             timestamps=timestamps,
             stream_ids=stream_ids_t,
             view_mask=valid,
+            frame_ids=frame_ids,
             K_supplied=eff_K,
             K_ref_hw=eff_K_ref_hw,
             fk_baseline_m=fk_baseline_m,
@@ -3201,6 +3619,11 @@ class SpatialV2Stage2Model(nn.Module):
             streaming_causal=streaming_causal,
             return_logits=return_logits,
             return_action_distribution=(self.vla_head_mode != "none"),
+            allow_full_prompt_slots=allow_full_prompt_slots,
+            kv_cache=kv_cache,
+            prev_entity_state=prev_entity_state,
+            attention_mode=attention_mode,
+            action_exit_layer=action_exit_layer,
         )
         assert isinstance(out, Stage2ForwardOutput)
         return out
@@ -3250,7 +3673,21 @@ class SpatialV2Stage2Model(nn.Module):
             "native_depth_cfg": asdict(self.native_depth_cfg),
             "geo_slots_cfg": asdict(self.geo_slots_cfg),
             "vla_head_cfg": asdict(self.vla_head_cfg),
+            "slots_implementation": str(self.slots_implementation),
+            "micro_grounder_cfg": asdict(self.micro_grounder_cfg),
+            "vision_lora_cfg": asdict(self.vision_lora_cfg),
+            "arm_c_v1_cfg": asdict(self.arm_c_v1_cfg),
+            "fast_deltanet_cfg": asdict(self.fast_deltanet_cfg),
+            "nav_v1_cfg": asdict(self.nav_v1_cfg),
+            "serving_cfg": asdict(self.serving_cfg),
             "optimizer_steps": int(getattr(self, "optimizer_steps", 0)),
+            "trained_subsystems": dict(
+                getattr(
+                    self,
+                    "trained_subsystems",
+                    {"lm": False, "geometry": False, "slots": False, "vla": False},
+                )
+            ),
             "scale_donor_loaded": bool(getattr(self.scale_donor, "loaded", False)),
             "requires_teacher_files": False,
         }
@@ -3317,6 +3754,19 @@ class SpatialV2Stage2Model(nn.Module):
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         qwen_cfg = Qwen3_5Config.from_dict(cfg["qwen_config"])
 
+        mg_cfg = MicroGrounderConfig(**cfg["micro_grounder_cfg"]) if isinstance(cfg.get("micro_grounder_cfg"), dict) else None
+        vl_cfg = VisionLoRAConfig(**cfg["vision_lora_cfg"]) if isinstance(cfg.get("vision_lora_cfg"), dict) else None
+        ac_cfg = ArmCV1Config(**cfg["arm_c_v1_cfg"]) if isinstance(cfg.get("arm_c_v1_cfg"), dict) else None
+        fd_cfg = FastDeltaNetConfig(**cfg["fast_deltanet_cfg"]) if isinstance(cfg.get("fast_deltanet_cfg"), dict) else None
+        nv_cfg = NavV1Config(**cfg["nav_v1_cfg"]) if isinstance(cfg.get("nav_v1_cfg"), dict) else None
+        sv_cfg = ServingConfig(**cfg["serving_cfg"]) if isinstance(cfg.get("serving_cfg"), dict) else None
+        slots_impl = cfg.get(
+            "slots_implementation",
+            cfg.get("geo_slots_cfg", {}).get("implementation", "legacy")
+            if isinstance(cfg.get("geo_slots_cfg"), dict)
+            else "legacy",
+        )
+
         model = cls(
             frontend=cfg["frontend"],
             init_ckpt=None,
@@ -3330,6 +3780,7 @@ class SpatialV2Stage2Model(nn.Module):
             tap_layers=tuple(int(x) for x in cfg.get("tap_layers", (16, 24))),
             slot_inject_layers=tuple(int(x) for x in cfg.get("slot_inject_layers", (16, 24))),
             freeze_scale_donor=bool(cfg.get("freeze_scale_donor", True)),
+            scale_donor_enabled=bool(cfg.get("scale_donor_loaded", False)),
             freeze_qwen_vision=bool(cfg.get("freeze_qwen_vision", False)),
             lora_rank=int(cfg.get("lora_rank", 16)),
             lora_alpha=float(cfg.get("lora_alpha", 32.0)),
@@ -3352,16 +3803,28 @@ class SpatialV2Stage2Model(nn.Module):
             gradient_checkpointing=gradient_checkpointing,
             tiny=bool(cfg.get("tiny", False)),
             param_dtype=param_dtype,
+            micro_grounder_cfg=mg_cfg,
+            vision_lora_cfg=vl_cfg,
+            slots_implementation=slots_impl,
+            arm_c_v1_cfg=ac_cfg,
+            fast_deltanet_cfg=fd_cfg,
+            nav_v1_cfg=nv_cfg,
+            serving_cfg=sv_cfg,
         )
 
         # Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
         model.enforce_gated_deltanet_fp32()
         sd = safetensors_load_file(str(weights_path), device="cpu")
         model.load_state_dict(sd, strict=strict)
+        model.optimizer_steps = int(cfg.get("optimizer_steps", 0))
+        if isinstance(cfg.get("trained_subsystems"), dict):
+            model.trained_subsystems = {k: bool(v) for k, v in cfg["trained_subsystems"].items()}
         if param_dtype is not None:
             model.to(device=device, dtype=param_dtype)
         else:
             model.to(device=device)
+        if model.scale_donor.log_gamma_donor is not None:
+            model.scale_donor.log_gamma_donor.data = model.scale_donor.log_gamma_donor.data.float()
         model.enforce_gated_deltanet_fp32()
         return model
 
@@ -3388,6 +3851,13 @@ class SpatialV2Stage2Model(nn.Module):
             detach_vla_backbone=cfg.vla_head.detach_backbone,
             allow_compact_fallback=cfg.allow_compact_fallback,
             tiny=cfg.tiny,
+            micro_grounder_cfg=cfg.micro_grounder,
+            vision_lora_cfg=cfg.vision_lora,
+            slots_implementation=cfg.geo_slots.implementation,
+            arm_c_v1_cfg=cfg.arm_c,
+            fast_deltanet_cfg=cfg.fast_deltanet,
+            nav_v1_cfg=cfg.nav,
+            serving_cfg=cfg.serving,
         )
         kwargs.update(overrides)
         return cls(**kwargs)  # type: ignore[arg-type]

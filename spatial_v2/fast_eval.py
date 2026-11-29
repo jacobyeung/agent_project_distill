@@ -51,7 +51,7 @@ def _norm_rgb_imagenet(rgb_u8: np.ndarray, size_hw: Tuple[int, int]) -> torch.Te
     """Convert `[N, H, W, 3]` uint8 RGB into ImageNet-normalized `[1, N, 3, H_out, W_out]` float32."""
     x = torch.from_numpy(rgb_u8).permute(0, 3, 1, 2).float() / 255.0
     if x.shape[-2:] != size_hw:
-        x = F.interpolate(x, size=size_hw, mode="bilinear", align_corners=False)
+        x = F.interpolate(x, size=size_hw, mode="bilinear", align_corners=False, antialias=True)
     mean = torch.tensor(DEFAULT_IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
     std = torch.tensor(DEFAULT_IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1)
     return ((x - mean) / std).unsqueeze(0)
@@ -88,6 +88,9 @@ def _compare_to_reference(
     ref_json_path: Optional[str | Path],
     rot_tol_deg: float = 0.1,
     delta1_tol_pp: float = 0.2,
+    per_clip: Optional[Sequence[Dict[str, object]]] = None,
+    per_clip_rot_tol_deg: float = 0.25,
+    per_clip_delta1_tol_pp: float = 0.5,
 ) -> Optional[Dict[str, object]]:
     if ref_json_path is None or str(ref_json_path) == "":
         return None
@@ -105,7 +108,47 @@ def _compare_to_reference(
     d1_ref = float(ref_overall["delta1"])
     d1_diff_pp = abs(d1_pred - d1_ref) * 100.0
 
-    passed = (rot_diff <= rot_tol_deg) and (d1_diff_pp <= delta1_tol_pp)
+    aggregate_passed = (rot_diff <= rot_tol_deg) and (d1_diff_pp <= delta1_tol_pp)
+    per_clip_passed = True
+    per_clip_summary: Optional[Dict[str, object]] = None
+
+    ref_per_clip = ref_payload.get("per_clip")
+    if per_clip is not None and isinstance(ref_per_clip, list) and len(ref_per_clip) > 0:
+        ref_by_cap = {str(r["capture_id"]): r for r in ref_per_clip if isinstance(r, dict) and "capture_id" in r}
+        pred_by_cap = {str(r["capture_id"]): r for r in per_clip if isinstance(r, dict) and "capture_id" in r}
+        shared_caps = sorted(set(ref_by_cap.keys()) & set(pred_by_cap.keys()))
+        max_rot_diff = 0.0
+        max_d1_diff_pp = 0.0
+        worst_rot_cap = ""
+        worst_d1_cap = ""
+        for cid in shared_caps:
+            pr = pred_by_cap[cid]
+            rr = ref_by_cap[cid]
+            r_d = abs(float(pr.get("rot_med_deg", 0.0)) - float(rr.get("rot_med_deg", 0.0)))
+            d1_d = abs(float(pr.get("delta1", 0.0)) - float(rr.get("delta1", 0.0))) * 100.0
+            if r_d >= max_rot_diff:
+                max_rot_diff = r_d
+                worst_rot_cap = cid
+            if d1_d >= max_d1_diff_pp:
+                max_d1_diff_pp = d1_d
+                worst_d1_cap = cid
+        per_clip_passed = (
+            len(shared_caps) > 0
+            and max_rot_diff <= per_clip_rot_tol_deg
+            and max_d1_diff_pp <= per_clip_delta1_tol_pp
+        )
+        per_clip_summary = {
+            "matched_captures": len(shared_caps),
+            "max_rot_diff_deg": round(max_rot_diff, 5),
+            "worst_rot_capture": worst_rot_cap,
+            "per_clip_rot_tol_deg": per_clip_rot_tol_deg,
+            "max_delta1_diff_pp": round(max_d1_diff_pp, 5),
+            "worst_delta1_capture": worst_d1_cap,
+            "per_clip_delta1_tol_pp": per_clip_delta1_tol_pp,
+            "per_clip_passed": per_clip_passed,
+        }
+
+    passed = aggregate_passed and per_clip_passed
     return {
         "reference_json": str(rp),
         "rot_med_deg_pred": rot_pred,
@@ -122,8 +165,23 @@ def _compare_to_reference(
         "si_absrel_ref": float(ref_overall.get("si_absrel", float("nan"))),
         "gravity_err_deg_pred": float(overall.get("gravity_err_deg", float("nan"))),
         "gravity_err_deg_ref": float(ref_overall.get("gravity_err_deg", float("nan"))),
+        "aggregate_passed": aggregate_passed,
+        "per_clip_check": per_clip_summary,
         "parity_passed": passed,
     }
+
+
+def _resolve_geometry_heads_trained(model_cfg: object) -> Tuple[bool, int, Dict[str, bool]]:
+    """Require actual geometry-subsystem training provenance for `heads_trained=True` (reject LM-only steps!)."""
+    if not isinstance(model_cfg, dict):
+        return False, 0, {"lm": False, "geometry": False, "slots": False, "vla": False}
+    opt_steps = int(model_cfg.get("optimizer_steps", 0))
+    ts = model_cfg.get("trained_subsystems")
+    if isinstance(ts, dict):
+        ts_clean = {k: bool(v) for k, v in ts.items()}
+        return bool(ts_clean.get("geometry", False)), opt_steps, ts_clean
+    # Legacy pre-v4 bundle without per-subsystem provenance: require optimizer_steps > 0
+    return bool(opt_steps > 0), opt_steps, {"lm": False, "geometry": bool(opt_steps > 0), "slots": False, "vla": False}
 
 
 @torch.no_grad()
@@ -136,6 +194,7 @@ def eval_k1_arm_c_parity(
     manifest_path: str = DEFAULT_MANIFEST_PATH,
     frames_root: str = DEFAULT_FRAMES_ROOT,
     excl_dir: str = DEFAULT_EXCL_DIR,
+    gt_root: Optional[str | Path] = None,
     num_views: int = 16,
     grid_size: int = 20,
     max_clips: Optional[int] = None,
@@ -178,6 +237,7 @@ def eval_k1_arm_c_parity(
         manifest_path=manifest_path,
         frames_root=frames_root,
         excl_dir=excl_dir,
+        gt_root=gt_root,
         random_subsample=False,
     )
     loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, collate_fn=collate_k1_batch)
@@ -257,7 +317,7 @@ def eval_k1_arm_c_parity(
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
     )
-    comparison = _compare_to_reference(overall, ref_json)
+    comparison = _compare_to_reference(overall, ref_json, per_clip=per_clip)
 
     return {
         "eval_mode": "arm_c_parity",
@@ -272,6 +332,7 @@ def eval_k1_arm_c_parity(
         "load_manifest": trunk.load_manifest.to_dict(),
         "overall": overall,
         "by_dataset": by_ds_agg,
+        "per_clip": per_clip,
         "parity_check": comparison,
     }
 
@@ -283,6 +344,7 @@ def eval_k1_native_bundle(
     manifest_path: str = DEFAULT_MANIFEST_PATH,
     frames_root: str = DEFAULT_FRAMES_ROOT,
     excl_dir: str = DEFAULT_EXCL_DIR,
+    gt_root: Optional[str | Path] = None,
     num_views: int = 16,
     grid_size: int = 20,
     max_clips: Optional[int] = None,
@@ -313,6 +375,7 @@ def eval_k1_native_bundle(
         manifest_path=manifest_path,
         frames_root=frames_root,
         excl_dir=excl_dir,
+        gt_root=gt_root,
         random_subsample=False,
     )
     loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, collate_fn=collate_k1_batch)
@@ -374,15 +437,16 @@ def eval_k1_native_bundle(
     peak_vram_gib = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0**3) if device.type == "cuda" else 0.0
     )
-    comparison = _compare_to_reference(overall, ref_json)
+    comparison = _compare_to_reference(overall, ref_json, per_clip=per_clip)
 
     model_cfg = meta.get("model_config", {})
-    opt_steps = int(model_cfg.get("optimizer_steps", 0)) if isinstance(model_cfg, dict) else 0
+    geom_trained, opt_steps, trained_subsystems = _resolve_geometry_heads_trained(model_cfg)
     return {
         "eval_mode": "native_k1",
         "bundle_dir": str(bundle_dir),
-        "heads_trained": bool(opt_steps > 0),
+        "heads_trained": geom_trained,
         "optimizer_steps": opt_steps,
+        "trained_subsystems": trained_subsystems,
         "da3_metric_exported": False,
         "verified_fp32_count": meta.get("verified_fp32_count"),
         "num_clips": len(per_clip),
@@ -395,6 +459,7 @@ def eval_k1_native_bundle(
         "peak_vram_gib": round(peak_vram_gib, 3),
         "overall": overall,
         "by_dataset": by_ds_agg,
+        "per_clip": per_clip,
         "parity_check": comparison,
     }
 
@@ -435,6 +500,7 @@ def eval_habitat_e0_fov(
     img_hw = (grid_size * 14, grid_size * 14)
     heads_trained = False
     optimizer_steps = 0
+    trained_subsystems: Dict[str, bool] = {"lm": False, "geometry": False, "slots": False, "vla": False}
     weights_source = "random_init_native_heads"
 
     if bundle_dir is not None and str(bundle_dir) != "":
@@ -452,8 +518,7 @@ def eval_habitat_e0_fov(
         native_depth = bundle_model.frontend.depth_head
         native_pose = bundle_model.frontend.pose_head
         b_cfg = meta.get("model_config", {})
-        optimizer_steps = int(b_cfg.get("optimizer_steps", 0)) if isinstance(b_cfg, dict) else 0
-        heads_trained = bool(optimizer_steps > 0)
+        heads_trained, optimizer_steps, trained_subsystems = _resolve_geometry_heads_trained(b_cfg)
         weights_source = str(bundle_dir)
     elif tiny:
         trunk = TinyArmCTrunk(hidden_size=64, num_heads=4).to(device).eval()
@@ -573,6 +638,7 @@ def eval_habitat_e0_fov(
         "da3_metric_exported": False,
         "heads_trained": heads_trained,
         "optimizer_steps": optimizer_steps,
+        "trained_subsystems": trained_subsystems,
         "weights_source": weights_source,
         "raw": _agg(raw_rows),
         "fovfix": _agg(fovfix_rows),
@@ -599,6 +665,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--rope-max-coord", type=int, default=27)
     ap.add_argument("--manifest", type=str, default=DEFAULT_MANIFEST_PATH)
     ap.add_argument("--frames-root", type=str, default=DEFAULT_FRAMES_ROOT)
+    ap.add_argument("--gt-root", type=str, default=None, help="Optional relocated GT .npz root for Orchard staging")
     ap.add_argument("--excl-dir", type=str, default=DEFAULT_EXCL_DIR)
     ap.add_argument("--habitat-npz", type=str, default=DEFAULT_HABITAT_E0_NPZ)
     ap.add_argument("--num-views", type=int, default=16)
@@ -629,6 +696,7 @@ def main() -> None:
             manifest_path=args.manifest,
             frames_root=args.frames_root,
             excl_dir=args.excl_dir,
+            gt_root=args.gt_root,
             num_views=args.num_views,
             grid_size=args.grid_size,
             max_clips=args.max_clips,
@@ -645,6 +713,7 @@ def main() -> None:
             manifest_path=args.manifest,
             frames_root=args.frames_root,
             excl_dir=args.excl_dir,
+            gt_root=args.gt_root,
             num_views=args.num_views,
             grid_size=args.grid_size,
             max_clips=args.max_clips,

@@ -42,7 +42,15 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGe
 from nav_dataset import AUX_POLAR_DIM, NUM_ACTIONS, PROPRIO_DIM, select_causal_history_indices
 
 DEFAULT_TAP_LAYERS: Tuple[int, ...] = (16, 24)
-EXPECTED_DELTANET_FP32_COUNT: int = 48  # 24 GatedDeltaNet layers x {A_log, norm.weight}
+EXPECTED_DELTANET_FP32_COUNT: int = 72  # 24 GatedDeltaNet layers x {A_log, dt_bias, norm.weight}
+
+
+def _is_deltanet_fp32_param_name(name: str) -> bool:
+    return (
+        "linear_attn.A_log" in name
+        or "linear_attn.dt_bias" in name
+        or "linear_attn.norm.weight" in name
+    )
 
 
 class RMSNorm(nn.Module):
@@ -58,10 +66,10 @@ class RMSNorm(nn.Module):
 
 
 def collect_fp32_dtype_manifest(model: nn.Module) -> Dict[str, str]:
-    """Collect dtype strings for all GatedDeltaNet `linear_attn.{A_log, norm.weight}` parameters."""
+    """Collect dtype strings for all GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}` parameters."""
     manifest: Dict[str, str] = {}
     for name, param in model.named_parameters():
-        if "linear_attn.A_log" in name or "linear_attn.norm.weight" in name:
+        if _is_deltanet_fp32_param_name(name):
             manifest[name] = str(param.dtype)
     return manifest
 
@@ -70,14 +78,14 @@ def verify_gated_deltanet_fp32(
     model: nn.Module,
     expected_count: Optional[int] = EXPECTED_DELTANET_FP32_COUNT,
 ) -> Tuple[int, List[str]]:
-    """Verify every Qwen3.5 GatedDeltaNet `linear_attn.{A_log, norm.weight}` tensor is strict fp32."""
+    """Verify every Qwen3.5 GatedDeltaNet `linear_attn.{A_log, dt_bias, norm.weight}` tensor is strict fp32."""
     manifest = collect_fp32_dtype_manifest(model)
     bad = [k for k, dt in manifest.items() if dt != "torch.float32"]
     if bad:
         raise RuntimeError(f"GatedDeltaNet fp32 invariant violated on {len(bad)} tensors: {bad[:8]}")
     if expected_count is not None and len(manifest) != expected_count:
         raise RuntimeError(
-            f"Expected {expected_count} GatedDeltaNet fp32 tensors (`linear_attn.A_log` & "
+            f"Expected {expected_count} GatedDeltaNet fp32 tensors (`linear_attn.A_log`, `linear_attn.dt_bias` & "
             f"`linear_attn.norm.weight`), found {len(manifest)}."
         )
     return len(manifest), sorted(manifest.keys())
@@ -218,9 +226,15 @@ class NavPolicyConfig:
     aux_polar_weight: float = 0.25
     image_size: int = 256
     history_frames: int = 8
+    history_mode: str = "uniform"  # "uniform" | "hybrid_4g4r"
     max_text_tokens: int = 96
     detach_backbone: bool = False
     stop_at_max_tap: bool = True
+    drop_prev_action: bool = False
+    proprio_mode: str = "full"  # "none" | "heading_only" | "full" (default "full" preserves old bundle compat)
+    factorized_stop_head: bool = False
+    subgoal_cond_move: bool = False
+    stop_threshold: float = 0.5
     tiny: bool = False
     requires_teacher_files: bool = False
     # Set automatically from loaded LM config
@@ -250,12 +264,16 @@ class NavActionHead(nn.Module):
         aux_polar_dim: int = AUX_POLAR_DIM,
         use_aux_polar: bool = True,
         detach_backbone: bool = False,
+        factorized_stop_head: bool = False,
+        subgoal_cond_move: bool = False,
     ) -> None:
         super().__init__()
         self.tap_layers = tuple(int(x) for x in tap_layers)
         self.d_model = int(d_model)
         self.use_aux_polar = bool(use_aux_polar)
         self.detach_backbone = bool(detach_backbone)
+        self.factorized_stop_head = bool(factorized_stop_head)
+        self.subgoal_cond_move = bool(subgoal_cond_move)
 
         self.tap_projs = nn.ModuleDict(
             {
@@ -276,8 +294,29 @@ class NavActionHead(nn.Module):
 
         self.blocks = nn.ModuleList([_CrossAttentionBlock(d_model, num_heads) for _ in range(num_layers)])
         self.out_norm = RMSNorm(d_model)
-        self.action_cls_head = nn.Linear(d_model, num_actions)
         self.polar_subgoal_head = nn.Linear(d_model, aux_polar_dim) if use_aux_polar else None
+
+        if self.subgoal_cond_move:
+            if not self.use_aux_polar:
+                raise ValueError("subgoal_cond_move=True requires use_aux_polar=True")
+            self.polar_cond_mlp: Optional[nn.Module] = nn.Sequential(
+                nn.Linear(aux_polar_dim, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+            self.polar_cond_gate: Optional[nn.Parameter] = nn.Parameter(torch.full((d_model,), 0.2))
+        else:
+            self.polar_cond_mlp = None
+            self.polar_cond_gate = None
+
+        if self.factorized_stop_head:
+            self.action_cls_head: Optional[nn.Linear] = None
+            self.stop_head: Optional[nn.Linear] = nn.Linear(d_model, 1)
+            self.move_head: Optional[nn.Linear] = nn.Linear(d_model, num_actions - 1)
+        else:
+            self.action_cls_head = nn.Linear(d_model, num_actions)
+            self.stop_head = None
+            self.move_head = None
 
     def forward(
         self,
@@ -312,10 +351,33 @@ class NavActionHead(nn.Module):
             q = blk(q, memory, memory_mask=mem_mask)
         h = self.out_norm(q).squeeze(1)
 
-        action_logits = self.action_cls_head(h)
         aux_polar = self.polar_subgoal_head(h) if self.polar_subgoal_head is not None else None
+        h_dec = h
+        if self.polar_cond_mlp is not None and self.polar_cond_gate is not None and aux_polar is not None:
+            h_dec = h + self.polar_cond_gate.to(h.dtype) * self.polar_cond_mlp(aux_polar.to(h.dtype))
+
+        if self.factorized_stop_head:
+            assert self.stop_head is not None and self.move_head is not None
+            stop_logit = self.stop_head(h_dec).squeeze(-1)  # [B]
+            move_logits = self.move_head(h_dec)  # [B, 3]
+            log_p_stop = F.logsigmoid(stop_logit.float()).unsqueeze(-1)
+            log_p_not_stop = F.logsigmoid(-stop_logit.float()).unsqueeze(-1)
+            log_p_move = log_p_not_stop + F.log_softmax(move_logits.float(), dim=-1)
+            action_logits = torch.cat([log_p_stop, log_p_move], dim=-1)
+            return {
+                "action_logits": action_logits,
+                "stop_logit": stop_logit,
+                "move_logits": move_logits,
+                "aux_polar": aux_polar,
+                "nav_hidden": h,
+            }
+
+        assert self.action_cls_head is not None
+        action_logits = self.action_cls_head(h_dec)
         return {
             "action_logits": action_logits,
+            "stop_logit": None,
+            "move_logits": None,
             "aux_polar": aux_polar,
             "nav_hidden": h,
         }
@@ -385,6 +447,8 @@ class Qwen35NavPolicy(nn.Module):
             aux_polar_dim=cfg.aux_polar_dim,
             use_aux_polar=cfg.use_aux_polar,
             detach_backbone=cfg.detach_backbone,
+            factorized_stop_head=cfg.factorized_stop_head,
+            subgoal_cond_move=cfg.subgoal_cond_move,
         )
         self.enforce_gated_deltanet_fp32()
 
@@ -465,26 +529,28 @@ class Qwen35NavPolicy(nn.Module):
             lin = getattr(layer, "linear_attn", None)
             if lin is None:
                 continue
-            for attr in ("A_log", "norm"):
-                if attr == "A_log" and hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter):
-                    saved.append((lin, "A_log", lin.A_log.data.float().clone()))
-                elif attr == "norm" and hasattr(lin, "norm") and hasattr(lin.norm, "weight"):
-                    if isinstance(lin.norm.weight, nn.Parameter):
-                        saved.append((lin.norm, "weight", lin.norm.weight.data.float().clone()))
+            for attr in ("A_log", "dt_bias"):
+                if hasattr(lin, attr) and isinstance(getattr(lin, attr), nn.Parameter):
+                    saved.append((lin, attr, getattr(lin, attr).data.float().clone()))
+            if hasattr(lin, "norm") and hasattr(lin.norm, "weight"):
+                if isinstance(lin.norm.weight, nn.Parameter):
+                    saved.append((lin.norm, "weight", lin.norm.weight.data.float().clone()))
         return saved
 
     def enforce_gated_deltanet_fp32(self) -> int:
-        """Keep all 48 Qwen3.5 `linear_attn.{A_log, norm.weight}` parameters strictly in float32."""
+        """Keep all 72 Qwen3.5 `linear_attn.{A_log, dt_bias, norm.weight}` parameters strictly in float32."""
         count = 0
         text_model = self.lm.model.language_model
         for layer in text_model.layers:
             lin = getattr(layer, "linear_attn", None)
             if lin is None:
                 continue
-            if hasattr(lin, "A_log") and isinstance(lin.A_log, nn.Parameter):
-                if lin.A_log.dtype != torch.float32:
-                    lin.A_log.data = lin.A_log.data.float()
-                count += 1
+            for attr in ("A_log", "dt_bias"):
+                if hasattr(lin, attr) and isinstance(getattr(lin, attr), nn.Parameter):
+                    p = getattr(lin, attr)
+                    if p.dtype != torch.float32:
+                        p.data = p.data.float()
+                    count += 1
             if hasattr(lin, "norm") and hasattr(lin.norm, "weight") and isinstance(lin.norm.weight, nn.Parameter):
                 if lin.norm.weight.dtype != torch.float32:
                     lin.norm.weight.data = lin.norm.weight.data.float()
@@ -642,6 +708,7 @@ class Qwen35NavPolicy(nn.Module):
         aux_polar_gt: Optional[torch.Tensor] = None,
         polar_valid: Optional[torch.Tensor] = None,
         aux_polar_weight: Optional[float] = None,
+        action_class_weights: Optional[torch.Tensor] = None,
         return_taps: bool = False,
         precomputed_vis_embeds: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
@@ -713,6 +780,21 @@ class Qwen35NavPolicy(nn.Module):
         proprio_cur: Optional[torch.Tensor] = None
         if proprio is not None:
             proprio_dev = proprio.to(device=device, dtype=lm_dtype)
+            pmode = str(getattr(self.cfg, "proprio_mode", "full"))
+            if pmode == "none":
+                proprio_dev = torch.zeros_like(proprio_dev)
+            elif pmode == "heading_only":
+                proprio_dev = proprio_dev.clone()
+                if proprio_dev.shape[-1] >= 2:
+                    proprio_dev[..., 0:2] = 0.0
+                if self.cfg.drop_prev_action and proprio_dev.shape[-1] >= 8:
+                    proprio_dev[..., 4:8] = 0.0
+            elif pmode == "full":
+                if self.cfg.drop_prev_action and proprio_dev.shape[-1] >= 8:
+                    proprio_dev = proprio_dev.clone()
+                    proprio_dev[..., 4:8] = 0.0
+            else:
+                raise ValueError(f"Unknown proprio_mode: {pmode!r} (expected 'none', 'heading_only', or 'full')")
             if proprio_dev.ndim == 3:
                 # Pick last True index per batch item
                 idx_grid = torch.arange(k_frames, device=device).unsqueeze(0).expand(bsz, -1)
@@ -725,11 +807,15 @@ class Qwen35NavPolicy(nn.Module):
         # 6. Native end-to-end discrete action + auxiliary polar subgoal head
         head_out = self.nav_head(backbone_taps=taps, proprio_cur=proprio_cur, token_mask=seq_mask)
         action_logits = head_out["action_logits"]
+        stop_logit = head_out.get("stop_logit")
+        move_logits = head_out.get("move_logits")
         aux_polar = head_out["aux_polar"]
         assert action_logits is not None
 
         result: Dict[str, object] = {
             "action_logits": action_logits,
+            "stop_logit": stop_logit,
+            "move_logits": move_logits,
             "aux_polar": aux_polar,
             "text_len": int(text_ids.shape[1]),
             "tok_per_frame": int(tok_per_frame),
@@ -739,7 +825,32 @@ class Qwen35NavPolicy(nn.Module):
 
         # 7. Compute training losses if targets provided
         if action_gt is not None:
-            action_loss = F.cross_entropy(action_logits.float(), action_gt.to(device=device, dtype=torch.long))
+            action_gt_dev = action_gt.to(device=device, dtype=torch.long)
+            if self.cfg.factorized_stop_head:
+                assert stop_logit is not None and move_logits is not None
+                is_stop_gt = (action_gt_dev == 0).float()
+                stop_loss = F.binary_cross_entropy_with_logits(stop_logit.float(), is_stop_gt)
+                non_stop = action_gt_dev != 0
+                if bool(non_stop.any().item()):
+                    move_loss = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1)
+                else:
+                    move_loss = torch.zeros((), device=device, dtype=torch.float32)
+                action_loss = stop_loss + move_loss
+                result["stop_loss"] = stop_loss
+                result["move_loss"] = move_loss
+            else:
+                per_sample_ce = F.cross_entropy(
+                    action_logits.float(),
+                    action_gt_dev,
+                    reduction="none",
+                )
+                if action_class_weights is not None:
+                    # Multiply per-sample CE directly (NOT F.cross_entropy(weight=..., reduction="mean"))
+                    # so weights never cancel out under micro-batch size 1 + grad accumulation!
+                    w_dev = action_class_weights.to(device=device, dtype=torch.float32)
+                    action_loss = (per_sample_ce * w_dev[action_gt_dev]).mean()
+                else:
+                    action_loss = per_sample_ce.mean()
             w_polar = self.cfg.aux_polar_weight if aux_polar_weight is None else float(aux_polar_weight)
             if self.cfg.use_aux_polar and aux_polar is not None and aux_polar_gt is not None and w_polar > 0.0:
                 per_elem = F.smooth_l1_loss(
@@ -792,7 +903,7 @@ class Qwen35NavPolicy(nn.Module):
             rgb_list.append(rgb_t[0].cpu())
 
         step_t = len(vis_list) - 1
-        hist_idxs = select_causal_history_indices(step_t, self.cfg.history_frames)
+        hist_idxs = select_causal_history_indices(step_t, self.cfg.history_frames, mode=self.cfg.history_mode)
         k_valid = len(hist_idxs)
         n_vis = v_cur.shape[1]
 
@@ -818,15 +929,33 @@ class Qwen35NavPolicy(nn.Module):
             precomputed_vis_embeds=vis_hist,
         )
         logits = out["action_logits"].float()[0]  # type: ignore[index]
-        probs = F.softmax(logits, dim=-1)
-        if temperature > 0.0:
-            action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
+        if self.cfg.factorized_stop_head and out.get("stop_logit") is not None and out.get("move_logits") is not None:
+            stop_prob = float(torch.sigmoid(out["stop_logit"].float()[0]).item())  # type: ignore[union-attr]
+            move_logits_0 = out["move_logits"].float()[0]  # type: ignore[union-attr]
+            move_probs = F.softmax(move_logits_0, dim=-1)
+            probs = torch.cat(
+                [torch.tensor([stop_prob], device=move_probs.device, dtype=torch.float32), (1.0 - stop_prob) * move_probs],
+                dim=0,
+            )
+            if temperature > 0.0:
+                action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
+            else:
+                if stop_prob >= float(self.cfg.stop_threshold):
+                    action_id = 0
+                else:
+                    action_id = 1 + int(torch.argmax(move_logits_0).item())
         else:
-            action_id = int(torch.argmax(logits).item())
+            probs = F.softmax(logits, dim=-1)
+            stop_prob = float(probs[0].item())
+            if temperature > 0.0:
+                action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
+            else:
+                action_id = int(torch.argmax(logits).item())
         aux_polar = out["aux_polar"]
         polar_list = aux_polar.float()[0].cpu().tolist() if aux_polar is not None else None  # type: ignore[union-attr]
         return {
             "action_id": action_id,
+            "stop_prob": stop_prob,
             "action_probs": probs.cpu().tolist(),
             "action_logits": logits.cpu().tolist(),
             "aux_polar": polar_list,
@@ -847,11 +976,11 @@ def save_nav_policy_bundle(
     fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
     fp32_manifest = collect_fp32_dtype_manifest(policy)
 
-    # Save consolidated weights as safetensors (all 48 GatedDeltaNet tensors kept in strict fp32!)
+    # Save consolidated weights as safetensors (all 72 GatedDeltaNet tensors kept in strict fp32!)
     state_dict: Dict[str, torch.Tensor] = {}
     for k, v in policy.state_dict().items():
         t = v.detach().cpu().contiguous().clone()
-        if "linear_attn.A_log" in k or "linear_attn.norm.weight" in k:
+        if _is_deltanet_fp32_param_name(k):
             t = t.float()
         state_dict[k] = t
 
@@ -935,9 +1064,10 @@ def load_nav_policy_bundle(
 
     policy.to(device=device)
     policy.enforce_gated_deltanet_fp32()
-    actual_count, _ = policy.verify_fp32_deltanet(expected_count=int(manifest["gated_deltanet_fp32_count"]))
+    actual_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
     loaded_manifest = collect_fp32_dtype_manifest(policy)
-    if loaded_manifest != manifest["gated_deltanet_fp32_tensors"]:
-        raise RuntimeError("Reloaded GatedDeltaNet fp32 tensor manifest does not match exported manifest.")
+    for k, dt in manifest["gated_deltanet_fp32_tensors"].items():
+        if loaded_manifest.get(k) != dt:
+            raise RuntimeError(f"Reloaded GatedDeltaNet fp32 tensor mismatch on {k}: {loaded_manifest.get(k)} != {dt}")
 
     return policy, {"config": cfg_raw, "dtype_manifest": manifest, "verified_fp32_count": actual_count}

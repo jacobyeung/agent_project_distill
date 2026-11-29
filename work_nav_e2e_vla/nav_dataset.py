@@ -41,8 +41,19 @@ def wrap_angle_rad(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def select_causal_history_indices(step_idx: int, history_frames: int = 8) -> List[int]:
+def select_causal_history_indices(
+    step_idx: int,
+    history_frames: int = 8,
+    mode: str = "uniform",
+) -> List[int]:
     """Select strictly causal frame indices <= step_idx, always ending with step_idx.
+
+    Modes:
+      - `uniform`: uniformly spans `[0, step_idx]`.
+      - `hybrid_4g4r`: keeps the `n_recent = history_frames // 2` most recent consecutive
+        frames (`[step_idx - n_recent + 1 .. step_idx]`) so wall-contact optical-flow stalls
+        and turn increments are immediately visible, plus `history_frames - n_recent` uniformly
+        spaced global anchors across `[0, step_idx - n_recent]`.
 
     Guarantees:
       - All returned indices satisfy `0 <= idx <= step_idx` (strict temporal causality).
@@ -57,6 +68,35 @@ def select_causal_history_indices(step_idx: int, history_frames: int = 8) -> Lis
     n_avail = step_idx + 1
     if n_avail <= history_frames:
         return list(range(n_avail))
+
+    if mode == "hybrid_4g4r" and history_frames >= 2:
+        n_recent = max(1, history_frames // 2)
+        n_global = history_frames - n_recent
+        recent_start = step_idx - n_recent + 1
+        recent = list(range(recent_start, step_idx + 1))
+        if n_global == 1:
+            glob = [0]
+        else:
+            raw_g = np.linspace(0, recent_start - 1, num=n_global)
+            glob = [int(round(float(v))) for v in raw_g]
+            glob[0] = 0
+            glob[-1] = min(glob[-1], recent_start - 1)
+            for i in range(1, len(glob)):
+                if glob[i] <= glob[i - 1]:
+                    glob[i] = glob[i - 1] + 1
+            for i in range(len(glob) - 2, -1, -1):
+                if glob[i] >= glob[i + 1]:
+                    glob[i] = glob[i + 1] - 1
+            if glob[-1] >= recent_start:
+                glob = list(range(0, n_global))
+        idxs = glob + recent
+        assert len(idxs) == history_frames and idxs[-1] == step_idx
+        assert all(0 <= x <= step_idx for x in idxs)
+        assert all(idxs[i] < idxs[i + 1] for i in range(len(idxs) - 1))
+        return idxs
+    if mode != "uniform":
+        raise ValueError(f"Unknown history mode: {mode!r} (expected 'uniform' or 'hybrid_4g4r')")
+
     # Uniformly span [0, step_idx] with integer rounding, guaranteeing strictly increasing unique indices
     raw = np.linspace(0, step_idx, num=history_frames)
     idxs = [int(round(float(v))) for v in raw]
@@ -359,9 +399,12 @@ def _build_torch_datasets():
             shard_dir: str | Path,
             history_frames: int = 8,
             image_size: int = 256,
+            history_mode: str = "uniform",
             max_samples: Optional[int] = None,
             allowed_scenes: Optional[Sequence[str]] = None,
             blocked_scenes: Optional[Sequence[str]] = None,
+            extra_shard_dirs: Optional[Sequence[str | Path]] = None,
+            load_action_labels: bool = False,
         ) -> None:
             self.shard_dir = Path(shard_dir)
             self.index_path = self.shard_dir / "index.json"
@@ -370,22 +413,56 @@ def _build_torch_datasets():
             self.index = json.loads(self.index_path.read_text(encoding="utf-8"))
             self.history_frames = int(history_frames)
             self.image_size = int(image_size)
+            self.history_mode = str(history_mode)
 
             allowed_set = {s.casefold() for s in allowed_scenes} if allowed_scenes is not None else None
             blocked_set = {s.casefold() for s in blocked_scenes} if blocked_scenes is not None else set()
 
             self.episodes: List[dict] = []
             self.samples: List[Tuple[int, int]] = []
-            for ep in self.index["episodes"]:
-                sc_norm = str(ep["scene"]).casefold()
-                if sc_norm in blocked_set:
-                    raise RuntimeError(f"Scene leakage blocked in R2RCETrajectoryDataset: {ep['scene']}")
-                if allowed_set is not None and sc_norm not in allowed_set:
-                    continue
-                ep_local_idx = len(self.episodes)
-                self.episodes.append(ep)
-                for t in range(int(ep["num_steps"])):
-                    self.samples.append((ep_local_idx, t))
+            self.sample_actions: List[int] = []
+            self.sample_is_recovery: List[bool] = []
+
+            sources: List[Tuple[Path, dict, bool]] = [(self.shard_dir, self.index, False)]
+            if extra_shard_dirs:
+                for edir in extra_shard_dirs:
+                    epath = Path(edir)
+                    eidx_p = epath / "index.json"
+                    if not eidx_p.is_file():
+                        raise FileNotFoundError(f"Missing extra shard index: {eidx_p}")
+                    sources.append((epath, json.loads(eidx_p.read_text(encoding="utf-8")), True))
+
+            for root_dir, idx_obj, is_rec in sources:
+                for ep in idx_obj["episodes"]:
+                    sc_norm = str(ep["scene"]).casefold()
+                    if sc_norm in blocked_set:
+                        raise RuntimeError(f"Scene leakage blocked in R2RCETrajectoryDataset: {ep['scene']}")
+                    if allowed_set is not None and sc_norm not in allowed_set:
+                        continue
+                    ep_rec = dict(ep)
+                    ep_rec["_shard_abspath"] = str(root_dir / ep["shard_relpath"])
+                    ep_rec["_is_recovery"] = bool(is_rec)
+                    ep_local_idx = len(self.episodes)
+                    self.episodes.append(ep_rec)
+
+                    if is_rec or load_action_labels:
+                        data = _load_episode_npz(Path(ep_rec["_shard_abspath"]))
+                        acts = data["actions"]
+                        tmask = data["train_mask"] if "train_mask" in data else np.ones((len(acts),), dtype=np.bool_)
+                        for t in range(len(acts)):
+                            if not bool(tmask[t]):
+                                continue
+                            self.samples.append((ep_local_idx, t))
+                            self.sample_actions.append(int(acts[t]))
+                            self.sample_is_recovery.append(bool(is_rec))
+                            if max_samples is not None and len(self.samples) >= int(max_samples):
+                                break
+                    else:
+                        for t in range(int(ep["num_steps"])):
+                            self.samples.append((ep_local_idx, t))
+                            self.sample_is_recovery.append(False)
+                            if max_samples is not None and len(self.samples) >= int(max_samples):
+                                break
                     if max_samples is not None and len(self.samples) >= int(max_samples):
                         break
                 if max_samples is not None and len(self.samples) >= int(max_samples):
@@ -393,7 +470,7 @@ def _build_torch_datasets():
 
             self._ep_cache: Dict[int, Dict[str, np.ndarray]] = {}
             self._ep_cache_order: List[int] = []
-            self._max_cached_eps = 32
+            self._max_cached_eps = 48
 
         def __len__(self) -> int:
             return len(self.samples)
@@ -401,7 +478,8 @@ def _build_torch_datasets():
         def _get_ep_data(self, ep_local_idx: int) -> Dict[str, np.ndarray]:
             if ep_local_idx not in self._ep_cache:
                 ep = self.episodes[ep_local_idx]
-                data = _load_episode_npz(self.shard_dir / ep["shard_relpath"])
+                shard_path = Path(ep.get("_shard_abspath", str(self.shard_dir / ep["shard_relpath"])))
+                data = _load_episode_npz(shard_path)
                 self._ep_cache[ep_local_idx] = data
                 self._ep_cache_order.append(ep_local_idx)
                 if len(self._ep_cache_order) > self._max_cached_eps:
@@ -414,7 +492,7 @@ def _build_torch_datasets():
             ep = self.episodes[ep_local_idx]
             data = self._get_ep_data(ep_local_idx)
 
-            hist_idxs = select_causal_history_indices(step_t, self.history_frames)
+            hist_idxs = select_causal_history_indices(step_t, self.history_frames, mode=self.history_mode)
             # Hard causality assertion: NO index > step_t may ever be touched
             assert max(hist_idxs) == step_t, f"Causality breach: {hist_idxs} vs step_t={step_t}"
 

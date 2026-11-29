@@ -123,8 +123,19 @@ _PRIVILEGED_KV_RE = re.compile(
 )
 
 
+CANONICAL_K1_EXCL_DIR_SHA256 = "0285de23c752026222724bf8c61a356a33ef55054ab0d91a7e5b10d83fd305b8"
+CANONICAL_E05_V2_EXCLUSION_SHA256 = "a86f177cc34fa9eea0eab2de80a4b80dea719fa55d8c79ef2f1da8dea71e111b"
+_EXCL_REQUIRED_FILES = (
+    "R0_ROOMS.txt",
+    "dev_scene_exclusions.json",
+    "benchmark_scene_exclusions.json",
+    "WITHHELD_ROOMS_80.json",
+    "K1_SPLIT.json",
+)
+
+
 class Stage2RoomExclusionGuard(RoomExclusionGuard):
-    """Extends RoomExclusionGuard with ReSTI ScanNet 0000..0149 blocklist & hard train assertion."""
+    """Extends RoomExclusionGuard with ReSTI ScanNet 0000..0149 blocklist, sealed digest & hard train assertion."""
 
     def __init__(self, excl_dir: str | Path = DEFAULT_EXCL_DIR) -> None:
         self.resti_scannet: set[str] = {f"scannet/scene{i:04d}" for i in range(150)}
@@ -134,6 +145,26 @@ class Stage2RoomExclusionGuard(RoomExclusionGuard):
         # Verify ReSTI ScanNet canary with synthetic rescan suffix
         if "ReSTI_ScanNet" not in self.hits_for_capture("scannet/scene0042_99", "scannet/scene0042"):
             raise RuntimeError("ReSTI_ScanNet canary check failed for scannet/scene0042_99")
+        self.excl_dir_sha256: str = self._compute_excl_dir_sha256()
+        self.expected_e05_exclusion_sha256: str = self._resolve_expected_e05_exclusion_sha256()
+
+    def _compute_excl_dir_sha256(self) -> str:
+        h = hashlib.sha256()
+        for fname in _EXCL_REQUIRED_FILES:
+            raw = (self.excl_dir / fname).read_bytes()
+            fh = hashlib.sha256(raw).hexdigest()
+            h.update(f"{fname}:{fh}\n".encode("utf-8"))
+        return h.hexdigest()
+
+    def _resolve_expected_e05_exclusion_sha256(self) -> str:
+        pin_file = self.excl_dir / "EXCLUSION_SHA256.txt"
+        if pin_file.is_file():
+            val = pin_file.read_text(encoding="utf-8").strip().lower()
+            if _HEX64_RE.match(val):
+                return val
+        if self.excl_dir_sha256 == CANONICAL_K1_EXCL_DIR_SHA256:
+            return CANONICAL_E05_V2_EXCLUSION_SHA256
+        return self.excl_dir_sha256
 
     def assert_room_allowed_for_train(
         self, canonical: str, room: Optional[str] = None, k1_split: Optional[str] = None
@@ -421,6 +452,16 @@ _TOOL_TELEMETRY_RE = re.compile(
     re.IGNORECASE,
 )
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
+
+def format_frame_index_prompt(prompt: str, frame_ids_0idx: Sequence[int]) -> str:
+    """Embed compact 1-indexed anchor frame mapping into multi-view student prompts so frame references are grounded."""
+    p = str(prompt).strip()
+    if not frame_ids_0idx or "Frame indices (1-indexed):" in p:
+        return p
+    idx_1 = ", ".join(str(int(f) + 1) for f in frame_ids_0idx)
+    return f"Frame indices (1-indexed): [{idx_1}]\n{p}"
 
 
 def assert_no_privileged_tokens(wire_text: str) -> None:
@@ -452,27 +493,39 @@ def is_e05_v2_row(row: Dict[str, object]) -> bool:
     )
 
 
+def _normalize_room_identity(room: str) -> str:
+    return str(room).strip().replace("::", "/")
+
+
 def verify_e05_v2_capture_join(
     row: Dict[str, object],
     rec: CaptureRecord,
     guard: Stage2RoomExclusionGuard,
     num_views: int,
     expected_exclusion_sha256: Optional[str] = None,
+    expected_crop_k_hash: Optional[str] = None,
+    expected_timestamps: Optional[Sequence[float]] = None,
+    ts_tol: float = 1e-2,
+    allow_deferred_crop_k_hash: bool = False,
 ) -> Tuple[int, ...]:
     """Fail-closed exact capture-level join for real E05 v2 schema (P0.6 & P0.7).
 
     Validates:
-      1. Exact `(canonical_scene / canonical_room, dataset)` match against leak-checked K1 train capture.
+      1. Exact `(canonical_scene, canonical_room, dataset)` match against leak-checked K1 train capture
+         (comparing `canonical_room` strictly against `rec.room` without mixing in `canonical_scene`!).
       2. Hard `Stage2RoomExclusionGuard` check on BOTH row and capture.
-      3. Valid 64-hex `exclusion_sha256` (matching `expected_exclusion_sha256` if specified).
-      4. Non-empty in-bounds `contact_frames_1idx` (`1 <= f <= len(rec.anchor_frame_paths)`), with
-         unique contact frame count `<= num_views`, converted `1-idx -> 0-idx` `cf0`.
-      5. Capture-level vs instance-grounded separation: explicitly instance-grounded rows fail closed
-         without a capture instance target.
-      6. Non-empty clean `prompt` and `gt_solver['canonical_answer']` passing `assert_no_tool_telemetry`.
+      3. Valid 64-hex `exclusion_sha256` matching the canonical expected exclusion digest from `guard`
+         (or explicit `expected_exclusion_sha256`) — NEVER accepts arbitrary 64-hex digests!
+      4. Strict validation of BOTH `contact_frames_1idx` AND `frame_ids` (whenever present): every entry
+         must be integer & in bounds `[0, len(rec.anchor_frame_paths))`, `contact_frames_1idx` must be a
+         subset of `frame_ids` when both are present, and unique required frame count `<= num_views`.
+      5. Fail-closed validation of `crop_k_hash` and `timestamps`/`timestamp` whenever present in `row`
+         (rejecting malformed/mismatched hashes and non-finite or mismatched timestamps!).
+      6. Capture-level vs instance-grounded separation: explicitly instance-grounded rows fail closed.
+      7. Non-empty clean `prompt` and `gt_solver['canonical_answer']` passing `assert_no_tool_telemetry`.
     """
     row_scene = str(row.get("canonical_capture", row.get("canonical_scene", row.get("canonical", "")))).strip()
-    row_room = str(row.get("canonical_room", row.get("room", row_scene))).strip()
+    row_room = str(row.get("canonical_room", row.get("room", ""))).strip()
     if not row_scene or row_scene != rec.canonical:
         raise ValueError(f"Mismatched canonical_scene in E05 v2 join: row={row_scene!r} != capture={rec.canonical!r}")
 
@@ -480,25 +533,33 @@ def verify_e05_v2_capture_join(
     if row_ds is not None and str(row_ds).strip() != "" and str(row_ds).strip() != rec.dataset:
         raise ValueError(f"Mismatched dataset in E05 v2 join for {rec.canonical!r}: row={row_ds!r} != {rec.dataset!r}")
 
-    if row_room:
-        cap_room_keys = canonical_room_keys(rec.canonical, rec.room)
-        row_room_keys = canonical_room_keys(row_scene, row_room)
-        if not (cap_room_keys & row_room_keys):
-            raise ValueError(
-                f"Mismatched canonical_room in E05 v2 join for {rec.canonical!r}: row={row_room!r} != capture={rec.room!r}"
-            )
+    if not row_room:
+        raise ValueError(f"Missing canonical_room in E05 v2 join for {rec.canonical!r}; failing closed.")
+    if _normalize_room_identity(row_room) != _normalize_room_identity(rec.room):
+        raise ValueError(
+            f"Mismatched canonical_room in E05 v2 join for {rec.canonical!r}: row={row_room!r} != capture={rec.room!r}"
+        )
 
     guard.assert_room_allowed_for_train(rec.canonical, rec.room, k1_split=rec.k1_split)
     guard.assert_room_allowed_for_train(row_scene, row_room)
 
-    # Validate exclusion_sha256
+    # Validate exclusion_sha256 strictly against expected canonical digest (NEVER format-only!)
     excl_sha = str(row.get("exclusion_sha256", "")).strip()
     if not _HEX64_RE.match(excl_sha):
         raise ValueError(f"Missing or malformed exclusion_sha256 in E05 v2 join for {rec.canonical!r}: {excl_sha!r}")
-    if expected_exclusion_sha256 is not None and excl_sha.lower() != expected_exclusion_sha256.lower():
+    exp_excl = (
+        str(expected_exclusion_sha256).strip()
+        if expected_exclusion_sha256 is not None
+        else str(getattr(guard, "expected_e05_exclusion_sha256", "")).strip()
+    )
+    if not exp_excl or not _HEX64_RE.match(exp_excl):
+        raise ValueError(
+            f"Missing canonical expected_exclusion_sha256 for E05 v2 join on {rec.canonical!r}; failing closed."
+        )
+    if excl_sha.lower() != exp_excl.lower():
         raise ValueError(
             f"Mismatched exclusion_sha256 in E05 v2 join for {rec.canonical!r}: "
-            f"row={excl_sha!r} != expected={expected_exclusion_sha256!r}"
+            f"row={excl_sha!r} != expected={exp_excl!r}"
         )
 
     # Separate capture-level QA rows from explicitly instance-grounded rows (still fail closed on instance mismatch!)
@@ -508,21 +569,84 @@ def verify_e05_v2_capture_join(
             f"Instance-grounded E05 v2 row (instance_id={row_inst!r}) cannot join capture-level K1 record {rec.canonical!r}; failing closed."
         )
 
-    # Validate 1-indexed contact_frames_1idx strictly within capture frame count and num_views budget
-    cf0_raw = _extract_row_frame_ids_0idx(row, rec.canonical)
+    # Validate BOTH contact_frames_1idx AND frame_ids (whenever present) strictly within capture frame count!
     n_cap_frames = len(rec.anchor_frame_paths)
     if n_cap_frames <= 0:
         raise ValueError(f"Capture {rec.canonical!r} has 0 anchor frames.")
+
+    cf0_raw = _parse_contact_frames_0idx(row, rec.canonical)
     for f0 in cf0_raw:
         if f0 < 0 or f0 >= n_cap_frames:
             raise ValueError(
                 f"Out-of-bounds contact_frames_1idx entry ({f0 + 1}) for capture {rec.canonical!r} (n_frames={n_cap_frames})"
             )
+    all_frames_0 = _extract_row_frame_ids_0idx(row, rec.canonical)
+    for f0 in all_frames_0:
+        if f0 < 0 or f0 >= n_cap_frames:
+            raise ValueError(
+                f"Out-of-bounds frame_ids entry ({f0}) for capture {rec.canonical!r} (n_frames={n_cap_frames})"
+            )
+
     cf0 = tuple(sorted(set(cf0_raw)))
     if len(cf0) > num_views:
         raise ValueError(
             f"contact_frames_exceed_num_views: row requires {len(cf0)} contact frames > num_views={num_views} for {rec.canonical!r}"
         )
+
+    # Validate optional crop_k_hash strictly whenever present (NEVER silently ignored!)
+    if "crop_k_hash" in row and row["crop_k_hash"] is not None:
+        row_crop_hash = str(row["crop_k_hash"]).strip()
+        if not _HEX16_RE.match(row_crop_hash):
+            raise ValueError(
+                f"Malformed crop_k_hash in E05 v2 join for {rec.canonical!r}: {row_crop_hash!r}"
+            )
+        if expected_crop_k_hash is not None:
+            if row_crop_hash.lower() != str(expected_crop_k_hash).strip().lower():
+                raise ValueError(
+                    f"Mismatched crop_k_hash in E05 v2 join for {rec.canonical!r}: "
+                    f"row={row_crop_hash!r} != capture={expected_crop_k_hash!r}"
+                )
+        elif not allow_deferred_crop_k_hash:
+            raise ValueError(
+                f"Unverified crop_k_hash={row_crop_hash!r} supplied in E05 v2 join for {rec.canonical!r} "
+                "without expected_crop_k_hash; failing closed."
+            )
+
+    # Validate optional timestamps / timestamp strictly whenever present (reject NaN/Inf and mismatches!)
+    ref_ts = (
+        tuple(float(t) for t in expected_timestamps)
+        if expected_timestamps is not None
+        else tuple(float(rec.anchor_timestamps[f]) for f in all_frames_0)
+    )
+    if any(not math.isfinite(t) for t in ref_ts):
+        raise ValueError(f"Non-finite capture timestamps for {rec.canonical!r}: {ref_ts}")
+
+    if "timestamp" in row and row["timestamp"] is not None:
+        try:
+            ts_val = float(row["timestamp"])  # type: ignore[arg-type]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid scalar timestamp in E05 v2 join for {rec.canonical!r}: {row['timestamp']!r}") from exc
+        if not math.isfinite(ts_val):
+            raise ValueError(f"Non-finite timestamp in E05 v2 join for {rec.canonical!r}: {ts_val}")
+        if not any(abs(ts_val - t) <= ts_tol for t in ref_ts):
+            raise ValueError(
+                f"Mismatched timestamp in E05 v2 join for {rec.canonical!r}: row={ts_val} not in capture timestamps {ref_ts}"
+            )
+
+    if "timestamps" in row and row["timestamps"] is not None:
+        raw_ts = row["timestamps"]
+        if not isinstance(raw_ts, (list, tuple)) or len(raw_ts) == 0:
+            raise ValueError(f"Empty/invalid timestamps sequence in E05 v2 join for {rec.canonical!r}: {raw_ts!r}")
+        try:
+            row_ts = tuple(float(x) for x in raw_ts)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Non-numeric timestamps in E05 v2 join for {rec.canonical!r}: {raw_ts!r}") from exc
+        if any(not math.isfinite(x) for x in row_ts):
+            raise ValueError(f"Non-finite timestamps in E05 v2 join for {rec.canonical!r}: {row_ts}")
+        if len(row_ts) != len(ref_ts) or any(abs(a - b) > ts_tol for a, b in zip(row_ts, ref_ts)):
+            raise ValueError(
+                f"Mismatched timestamps sequence in E05 v2 join for {rec.canonical!r}: row={row_ts} != capture={ref_ts}"
+            )
 
     # Validate zero-tool prompt and gt_solver.canonical_answer (NEVER reads teacher trace_turns prose!)
     gt_solver = row.get("gt_solver")
@@ -679,35 +803,55 @@ def compute_crop_k_hash(K: torch.Tensor | np.ndarray, grid_hw: Tuple[int, int]) 
     return h.hexdigest()[:16]
 
 
+def _parse_contact_frames_0idx(row: Dict[str, object], canonical: str) -> Tuple[int, ...]:
+    """Parse and strictly validate 1-indexed `contact_frames_1idx` -> 0-indexed tuple."""
+    raw = row.get("contact_frames_1idx")
+    if not isinstance(raw, (list, tuple)) or len(raw) == 0:
+        raise ValueError(f"Empty or invalid contact_frames_1idx in trace join for {canonical!r}: {raw!r}")
+    out: List[int] = []
+    for x in raw:
+        if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+            raise ValueError(f"Non-integer contact_frames_1idx entry {x!r} in trace join for {canonical!r}")
+        ix = int(x)
+        if ix < 1:
+            raise ValueError(f"1-indexed contact_frames_1idx entry must be >= 1, got {ix} for {canonical!r}")
+        out.append(ix - 1)
+    return tuple(out)
+
+
 def _extract_row_frame_ids_0idx(row: Dict[str, object], canonical: str) -> Tuple[int, ...]:
-    """Extract 0-indexed frame IDs from `frame_ids` OR E05 v2 `contact_frames_1idx` (fail closed if absent)."""
-    if "frame_ids" in row and row["frame_ids"] is not None:
+    """Extract 0-indexed frame IDs validating BOTH `frame_ids` and `contact_frames_1idx` whenever present."""
+    has_fids = ("frame_ids" in row) and (row["frame_ids"] is not None)
+    has_cf = ("contact_frames_1idx" in row) and (row["contact_frames_1idx"] is not None)
+
+    fids_0: Optional[Tuple[int, ...]] = None
+    if has_fids:
         raw = row["frame_ids"]
         if not isinstance(raw, (list, tuple)) or len(raw) == 0:
             raise ValueError(f"Empty or invalid frame_ids in trace join for {canonical!r}: {raw!r}")
-        out = []
+        out_f: List[int] = []
         for x in raw:
             if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
                 raise ValueError(f"Non-integer frame_id {x!r} in trace join for {canonical!r}")
             ix = int(x)
             if ix < 0:
                 raise ValueError(f"Negative frame_id {ix} in trace join for {canonical!r}")
-            out.append(ix)
-        return tuple(out)
+            out_f.append(ix)
+        fids_0 = tuple(out_f)
 
-    if "contact_frames_1idx" in row and row["contact_frames_1idx"] is not None:
-        raw = row["contact_frames_1idx"]
-        if not isinstance(raw, (list, tuple)) or len(raw) == 0:
-            raise ValueError(f"Empty or invalid contact_frames_1idx in trace join for {canonical!r}: {raw!r}")
-        out = []
-        for x in raw:
-            if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
-                raise ValueError(f"Non-integer contact_frames_1idx entry {x!r} in trace join for {canonical!r}")
-            ix = int(x)
-            if ix < 1:
-                raise ValueError(f"1-indexed contact_frames_1idx entry must be >= 1, got {ix} for {canonical!r}")
-            out.append(ix - 1)
-        return tuple(out)
+    cf_0: Optional[Tuple[int, ...]] = _parse_contact_frames_0idx(row, canonical) if has_cf else None
+
+    if fids_0 is not None and cf_0 is not None:
+        if not set(cf_0).issubset(set(fids_0)):
+            raise ValueError(
+                f"Contradictory frame_ids and contact_frames_1idx in trace join for {canonical!r}: "
+                f"contact_frames_0idx={cf_0} not subset of frame_ids={fids_0}"
+            )
+        return fids_0
+    if fids_0 is not None:
+        return fids_0
+    if cf_0 is not None:
+        return cf_0
 
     raise ValueError(
         f"Missing required frame_ids (or contact_frames_1idx) in trace join for {canonical!r}; failing closed."
@@ -1165,6 +1309,7 @@ class Stage2SpatialDataset(Dataset):
         manifest_path: str | Path = DEFAULT_MANIFEST_PATH,
         frames_root: str | Path = DEFAULT_FRAMES_ROOT,
         excl_dir: str | Path = DEFAULT_EXCL_DIR,
+        gt_root: Optional[str | Path] = None,
         e05_jsonl: Optional[str | Path] = DEFAULT_E05_JSONL,
         records_override: Optional[Sequence[CaptureRecord]] = None,
         random_subsample: bool = False,
@@ -1177,6 +1322,7 @@ class Stage2SpatialDataset(Dataset):
         strict_exact_joins: bool = True,
         use_gauge_twins: bool = False,
         gauge_twin_modes: Tuple[str, ...] = ("intrinsics", "mirror", "reversal", "reference_change"),
+        return_gauge_twin_pair: bool = False,
     ) -> None:
         super().__init__()
         if grid_h % 2 != 0 or grid_w % 2 != 0:
@@ -1200,6 +1346,7 @@ class Stage2SpatialDataset(Dataset):
         self.allow_surrogate_tokenizer_flag = bool(allow_surrogate_tokenizer)
         self.use_gauge_twins = bool(use_gauge_twins)
         self.gauge_twin_modes = tuple(gauge_twin_modes)
+        self.return_gauge_twin_pair = bool(return_gauge_twin_pair)
         self.join_stats: Dict[str, Any] = {
             "matched": 0,
             "rejected": 0,
@@ -1226,6 +1373,7 @@ class Stage2SpatialDataset(Dataset):
                 manifest_path=manifest_path,
                 frames_root=frames_root,
                 excl_dir=excl_dir,
+                gt_root=gt_root,
             )
             self.split_summary = summary
             recs = train_recs if split == "train" else val_recs
@@ -1276,6 +1424,8 @@ class Stage2SpatialDataset(Dataset):
                         rec=rec,
                         guard=self.guard,
                         num_views=self.num_views,
+                        expected_exclusion_sha256=self.guard.expected_e05_exclusion_sha256,
+                        allow_deferred_crop_k_hash=True,
                     )
                 except ValueError as exc:
                     rejected_rows += 1
@@ -1552,10 +1702,21 @@ class Stage2SpatialDataset(Dataset):
                 raise RuntimeError(
                     f"Contact frames {selected_v2_cf0} missing from sampled frame_ids {sorted(sampled_set)} for {rec.canonical!r}"
                 )
+            # Re-verify optional crop_k_hash / timestamps strictly against sampled view geometry
+            verify_e05_v2_capture_join(
+                row=selected_v2_row,
+                rec=rec,
+                guard=self.guard,
+                num_views=self.num_views,
+                expected_exclusion_sha256=self.guard.expected_e05_exclusion_sha256,
+                expected_crop_k_hash=crop_k_hash,
+                expected_timestamps=tuple(float(t) for t in timestamps.tolist()),
+            )
             gt_solver = selected_v2_row["gt_solver"]
             assert isinstance(gt_solver, dict)
+            grounded_prompt = format_frame_index_prompt(str(selected_v2_row["prompt"]), sel.tolist())
             trace = encode_e05_student_qa(
-                prompt=str(selected_v2_row["prompt"]),
+                prompt=grounded_prompt,
                 canonical_answer=str(gt_solver["canonical_answer"]),
                 tokenizer=self.tokenizer,
                 max_seq_len=self.max_seq_len,
@@ -1613,22 +1774,33 @@ class Stage2SpatialDataset(Dataset):
             key_str = f"gauge_twin::{rec.canonical}::seed={self.seed}::epoch={self.epoch}::idx={idx}"
             h_val = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:4], "little")
             mode = self.gauge_twin_modes[h_val % len(self.gauge_twin_modes)]
-            sample = apply_gauge_twin(
+            twin = apply_gauge_twin(
                 sample,
                 mode=mode,  # type: ignore[arg-type]
                 flow_horizons=self.flow_horizons,
             )
+            if self.return_gauge_twin_pair:
+                sample["gauge_twin_mode"] = "original"
+                return {"__gauge_twin_pair__": True, "original": sample, "twin": twin}
+            sample = twin
         return sample
 
 
 def collate_stage2_batch(items: Sequence[Dict[str, object]]) -> Dict[str, object]:
-    out: Dict[str, object] = {}
-    for k in items[0].keys():
-        v0 = items[0][k]
-        if torch.is_tensor(v0):
-            out[k] = torch.stack([it[k] for it in items], dim=0)
+    flat_items: List[Dict[str, object]] = []
+    for it in items:
+        if isinstance(it, dict) and it.get("__gauge_twin_pair__") is True:
+            flat_items.append(it["original"])  # type: ignore[arg-type]
+            flat_items.append(it["twin"])  # type: ignore[arg-type]
         else:
-            out[k] = [it[k] for it in items]
+            flat_items.append(it)
+    out: Dict[str, object] = {}
+    for k in flat_items[0].keys():
+        v0 = flat_items[0][k]
+        if torch.is_tensor(v0):
+            out[k] = torch.stack([it[k] for it in flat_items], dim=0)
+        else:
+            out[k] = [it[k] for it in flat_items]
     return out
 
 

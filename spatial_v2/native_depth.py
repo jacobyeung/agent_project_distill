@@ -168,6 +168,8 @@ class NativeGeometryOutput:
     plucker_fine: torch.Tensor        # [B, N, H2, W2, 6] live fp32 Plucker rays on (H2, W2)
     plucker_merged: torch.Tensor      # [B, N, Hm, Wm, 6] live fp32 Plucker rays on (Hm, Wm)
     floor_prob: torch.Tensor          # [B, N, H2, W2] predicted floor support probability
+    z_hi: Optional[torch.Tensor] = None       # [B, N, H_full, W_full] DualDPT-guided native metric depth (280x280, da3_metric_exported=False)
+    z_hi_conf: Optional[torch.Tensor] = None  # [B, N, H_full, W_full] DualDPT full-res depth confidence
 
 
 class NativeMetricDepthHead(nn.Module):
@@ -960,6 +962,32 @@ class NativePoseScaleGravityHead(nn.Module):
             z_final = (zK * s_anchor[:, None, None, None]).clamp(min=self.cfg.min_depth, max=self.cfg.max_depth)
             trans_final = trans_canon_unanchored * s_anchor[:, None, None]
 
+        # 6b. DualDPT-guided native high-res metric depth `z_hi` (280x280, ZERO extra FLOPs, da3_metric_exported=False!)
+        z_hi: Optional[torch.Tensor] = None
+        z_hi_conf: Optional[torch.Tensor] = None
+        if trunk_out.rel_depth_full is not None:
+            hi_hw = trunk_out.rel_depth_full.shape[-2:]
+            scale_ratio_grid = (z_final / trunk_out.z_rel.float().clamp_min(1e-4)).clamp(0.05, 50.0)
+            scale_ratio_hi = F.interpolate(
+                scale_ratio_grid.reshape(bsz * n_views, 1, h2, w2),
+                size=hi_hw,
+                mode="bilinear",
+                align_corners=False,
+            ).reshape(bsz, n_views, hi_hw[0], hi_hw[1])
+            z_hi = (trunk_out.rel_depth_full.float() * scale_ratio_hi).clamp(
+                min=self.cfg.min_depth, max=self.cfg.max_depth
+            )
+            z_hi_conf = (
+                trunk_out.rel_conf_full.float()
+                if trunk_out.rel_conf_full is not None
+                else F.interpolate(
+                    trunk_out.z_rel_conf.float().reshape(bsz * n_views, 1, h2, w2),
+                    size=hi_hw,
+                    mode="bilinear",
+                    align_corners=False,
+                ).reshape(bsz, n_views, hi_hw[0], hi_hw[1])
+            )
+
         # 7. Live fp32 world & camera pointmaps and Plucker raymaps (ZERO .detach()!)
         pmap_world = unproject_depth(z_final, K_eff_fine, rot_canon, trans_final)
         eye_r = torch.eye(3, device=device, dtype=torch.float32).view(1, 1, 3, 3).expand(bsz, n_views, 3, 3)
@@ -1035,4 +1063,6 @@ class NativePoseScaleGravityHead(nn.Module):
             plucker_fine=plucker_fine,
             plucker_merged=plucker_merged,
             floor_prob=floor_prob,
+            z_hi=z_hi,
+            z_hi_conf=z_hi_conf,
         )
