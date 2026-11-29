@@ -60,7 +60,7 @@ PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
 NUM_SHARDS="${NUM_SHARDS:-4}"
 BENCHMARKS="${BENCHMARKS:-vsi5130,revsi999,vsti450,dsi}"
 DTYPE="${DTYPE:-bf16}"
-if [ -n "${HF_BASELINE_DIR:-}" ]; then
+if [ -n "${HF_BASELINE_DIR:-}" ] || [ -n "${HF_BASELINE_TAR:-}" ]; then
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"  # vanilla chat VLM: room for an answer after any preamble
 else
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"   # SFT bundle emits <answer>..</answer> in <10 tokens
@@ -81,6 +81,9 @@ GCS_K1_TAR="${GCS_K1_TAR:-${GCS_DATA_BASE}/k1_stage2_bundle.tar}"
 GCS_BUNDLE_URI="${GCS_BUNDLE_URI:-}"
 EXPECTED_BUNDLE_SHA256="${EXPECTED_BUNDLE_SHA256:-}"
 HF_BASELINE_DIR="${HF_BASELINE_DIR:-}"
+HF_BASELINE_TAR="${HF_BASELINE_TAR:-}"
+HF_BASELINE_TAR_SUBDIR="${HF_BASELINE_TAR_SUBDIR:-}"
+HF_BASELINE_CONFIG_DIR="${HF_BASELINE_CONFIG_DIR:-}"
 HF_MODEL_ID="${HF_MODEL_ID:-}"
 EXPECTED_HF_BASELINE_ID="${EXPECTED_HF_BASELINE_ID:-}"
 HF_BASELINE_COPY="${HF_BASELINE_COPY:-1}"
@@ -178,11 +181,19 @@ trap orch_log_exit EXIT
 trap 'exit 143' TERM INT
 # Fail-closed argument guards run after the EXIT trap so every FATAL reaches GCS_LIVE_LOG_URI.
 MODEL_MODE="bundle"
-if [ -n "${HF_BASELINE_DIR}" ]; then
-  [ -z "${GCS_BUNDLE_URI}" ] || fatal "Set exactly one of GCS_BUNDLE_URI (sealed bundle) or HF_BASELINE_DIR (HF baseline)"
-  [ -z "${EXPECTED_BUNDLE_SHA256}" ] || fatal "EXPECTED_BUNDLE_SHA256 applies to sealed bundles only; unset it in HF_BASELINE_DIR mode"
+if [ -n "${HF_BASELINE_DIR}" ] || [ -n "${HF_BASELINE_TAR}" ]; then
+  [ -z "${GCS_BUNDLE_URI}" ] || fatal "Set exactly one of GCS_BUNDLE_URI (sealed bundle), HF_BASELINE_DIR or HF_BASELINE_TAR (HF baseline)"
+  [ -z "${EXPECTED_BUNDLE_SHA256}" ] || fatal "EXPECTED_BUNDLE_SHA256 applies to sealed bundles only; unset it in HF baseline modes"
   MODEL_MODE="hf_baseline"
-  [ -f "${HF_BASELINE_DIR}/config.json" ] || fatal "HF_BASELINE_DIR has no config.json: ${HF_BASELINE_DIR}"
+  if [ -n "${HF_BASELINE_TAR}" ]; then
+    [ -z "${HF_BASELINE_DIR}" ] || fatal "Set exactly one of HF_BASELINE_DIR or HF_BASELINE_TAR"
+    [ -f "${HF_BASELINE_TAR}" ] || fatal "HF_BASELINE_TAR not a file: ${HF_BASELINE_TAR}"
+    [ -n "${HF_BASELINE_CONFIG_DIR}" ] && [ -f "${HF_BASELINE_CONFIG_DIR}/config.json" ] || fatal "HF_BASELINE_TAR needs HF_BASELINE_CONFIG_DIR with config.json"
+    [ -n "${HF_MODEL_ID}" ] || fatal "HF_BASELINE_TAR needs HF_MODEL_ID (e.g. B1/m544_spatial_sft)"
+    [ "${HF_BASELINE_COPY}" = "1" ] || fatal "HF_BASELINE_TAR always stages to /tmp; leave HF_BASELINE_COPY=1"
+  else
+    [ -f "${HF_BASELINE_DIR}/config.json" ] || fatal "HF_BASELINE_DIR has no config.json: ${HF_BASELINE_DIR}"
+  fi
   [[ "${HF_BASELINE_COPY}" =~ ^[01]$ ]] || fatal "HF_BASELINE_COPY must be 0 or 1"
   case "${HF_THINK_MODE}" in nothink|strip) ;; *) fatal "HF_THINK_MODE must be nothink or strip" ;; esac
   case "${HF_FORMAT_INSTRUCTION}" in 0|1) ;; *) fatal "HF_FORMAT_INSTRUCTION must be 0 or 1" ;; esac
@@ -322,7 +333,36 @@ if [ "${MODEL_MODE}" = "bundle" ]; then
   MODEL_ARGS=(--bundle-dir "${BUNDLE_DIR}" --expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}" --input-builder "${INPUT_BUILDER}")
   MERGE_MODEL_ARGS=(--expected-bundle-sha256 "${EXPECTED_BUNDLE_SHA256}")
   MODEL_LABEL="bundle ${EXPECTED_BUNDLE_SHA256}"
-else
+elif [ -n "${HF_BASELINE_TAR}" ]; then
+  # Tarred weights: extract to node-local /tmp only (the tar is only read), then borrow missing metadata (never weights/index).
+  TAR_X="${STAGE_ROOT}/hf_baseline_tar"
+  HF_DIR="${STAGE_ROOT}/hf_baseline/$(basename "${HF_MODEL_ID}")"
+  [ ! -e "${TAR_X}" ] && [ ! -e "${HF_DIR}" ] || fatal "HF tar staging dir already exists: ${TAR_X} or ${HF_DIR}"
+  mkdir -p "${TAR_X}" "${HF_DIR}"
+  log "Extracting ${HF_BASELINE_TAR}${HF_BASELINE_TAR_SUBDIR:+ (member ${HF_BASELINE_TAR_SUBDIR})} -> ${TAR_X}"
+  if [ -n "${HF_BASELINE_TAR_SUBDIR}" ]; then
+    tar -xf "${HF_BASELINE_TAR}" -C "${TAR_X}" "${HF_BASELINE_TAR_SUBDIR%/}" || fatal "tar extract of ${HF_BASELINE_TAR_SUBDIR} failed"
+  else
+    tar -xf "${HF_BASELINE_TAR}" -C "${TAR_X}" || fatal "tar extract of ${HF_BASELINE_TAR} failed"
+  fi
+  TAR_IDX=$(find "${TAR_X}" -name model.safetensors.index.json | head -n 1 || true)
+  [ -n "${TAR_IDX}" ] || fatal "no model.safetensors.index.json inside ${HF_BASELINE_TAR}"
+  TAR_WDIR="$(dirname "${TAR_IDX}")"
+  mv "${TAR_IDX}" "${HF_DIR}/model.safetensors.index.json"
+  find "${TAR_WDIR}" -maxdepth 1 -name 'model-*.safetensors' -exec mv -t "${HF_DIR}/" {} +
+  for f in config.json generation_config.json preprocessor_config.json video_preprocessor_config.json chat_template.jinja \
+           tokenizer.json tokenizer_config.json vocab.json merges.txt special_tokens_map.json added_tokens.json; do
+    if [ -e "${HF_BASELINE_CONFIG_DIR}/${f}" ]; then cp -nL "${HF_BASELINE_CONFIG_DIR}/${f}" "${HF_DIR}/${f}"; fi
+  done
+  for f in config.json tokenizer.json model.safetensors.index.json; do
+    [ -f "${HF_DIR}/${f}" ] || fatal "HF tar staging lacks ${f}: ${HF_DIR}"
+  done
+  find "${HF_DIR}/" -maxdepth 1 -name 'model-*.safetensors' | grep -q . || fatal "HF tar staging has no model-*.safetensors in ${HF_DIR}"
+  log "Staged HF tar weights: $(find "${HF_DIR}/" -maxdepth 1 -name 'model-*.safetensors' | wc -l) shards in ${HF_DIR}"
+  HF_STAGE_DIR="${HF_DIR}"
+fi
+if [ "${MODEL_MODE}" = "hf_baseline" ]; then
+  if [ -z "${HF_BASELINE_TAR}" ]; then
   HF_SRC="${HF_BASELINE_DIR%/}"
   HF_REPO_DIR="$(basename "$(dirname "$(dirname "${HF_SRC}")")")"   # models--Org--Name for a hub snapshot
   if [ -z "${HF_MODEL_ID}" ] && [[ "${HF_REPO_DIR}" == models--* ]]; then
@@ -340,6 +380,7 @@ else
   else
     HF_DIR="${HF_SRC}"
     log "Loading HF baseline in place (read-only, HF_HUB_OFFLINE=1): ${HF_DIR}"
+  fi
   fi
   [ -f "${HF_DIR}/config.json" ] || fatal "HF baseline copy lacks config.json: ${HF_DIR}"
   find "${HF_DIR}/" -maxdepth 1 -name '*.safetensors' | grep -q . || fatal "HF baseline has no *.safetensors in ${HF_DIR}"
