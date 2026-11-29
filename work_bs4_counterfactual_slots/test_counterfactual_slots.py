@@ -251,3 +251,140 @@ def test_mra_scoring_exact() -> None:
     assert compute_mra(2.0, 10.0) == 0.0  # 80% error > 50%
     # 12% rel error: passes 0.50..0.85 (8/10 thresholds), fails 0.90 (10%) and 0.95 (5%)
     assert abs(compute_mra(1.12, 1.0) - 0.8) < 1e-9
+
+
+def test_relational_readout_se3_invariance_param_budget_and_grad_flow() -> None:
+    """Verify Arm R2's QueryConditionedSE3RelationalSlots:
+    1. Parameter budget strictly < 2M params.
+    2. Exact gravity-preserving SE(3) invariance (`< 1e-5` max abs diff under arbitrary R_z(theta) + t_0!).
+    3. Exact O(3) mirror antisymmetry on `sin_chiral` and `sin_dyaw` (`cos_chiral` invariant).
+    4. Full scalar-loss gradient flow to all relational module parameters AND slot inputs (`obj_mu`, `obj_ext`, `cam_slots`).
+    5. Strict ZERO visual masking in eval mode (`_last_whole_masked_examples == 0`).
+    """
+    from probe_relational_readout import (
+        QueryConditionedSE3RelationalSlots,
+        RelationalDecoderConfig,
+        UpgradedGatedDualStreamDecoder,
+    )
+
+    torch.manual_seed(23)
+    rel_mod = QueryConditionedSE3RelationalSlots(d_model=256, slot_dim=256, n_heads=4).eval()
+    n_params = sum(p.numel() for p in rel_mod.parameters())
+    assert n_params < 2_000_000, f"Rel slot module too large: {n_params} >= 2M!"
+
+    B, L = 4, 16
+    q_txt = torch.randn(B, L, 256)
+    p_toks = torch.randn(B, L, 4096)
+    p_lens = torch.tensor([16, 12, 10, 8])
+    obj_valid = torch.ones(B, MAX_OBJ_SLOTS, dtype=torch.bool)
+    obj_valid[:, 30:] = False
+    obj_mu = torch.randn(B, MAX_OBJ_SLOTS, 3) * 2.0
+    obj_cov_inv = torch.randn(B, MAX_OBJ_SLOTS, 4)
+    obj_ext = torch.rand(B, MAX_OBJ_SLOTS, 3) + 0.1
+    obj_temp = torch.rand(B, MAX_OBJ_SLOTS, 5)
+    obj_txt = torch.randn(B, MAX_OBJ_SLOTS, 4096)
+    cam_slots = torch.randn(B, N_CAM_SLOTS, 16)
+    # Normalize camera forward axis xy and set exact sin/cos yaw
+    fwd_xy = cam_slots[..., 3:5]
+    fwd_xy = fwd_xy / fwd_xy.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    cam_slots[..., 3:5] = fwd_xy
+    cam_slots[..., 12] = fwd_xy[..., 1]
+    cam_slots[..., 13] = fwd_xy[..., 0]
+    cam_contact = torch.zeros(B, N_CAM_SLOTS, 2)
+    for bi in range(B):
+        for r_i, f_i in enumerate([1, 6, 11, 16, 21, 26]):
+            cam_contact[bi, f_i, 0] = 1.0
+            cam_contact[bi, f_i, 1] = r_i / 5.0
+
+    # 1. Exact gravity-preserving SE(3) invariance under arbitrary yaw rotation R_z(theta) + 3D translation t_0!
+    # Apply exact rigid SE(3) in fp64 to verify mathematical invariance free of fp32 input quantization noise
+    mu64 = obj_mu.double()
+    cam64 = cam_slots.double()
+    out1 = rel_mod(q_txt, p_toks, p_lens, obj_valid, mu64, obj_cov_inv, obj_ext, obj_temp, obj_txt, cam64, cam_contact)
+    angles = torch.tensor([0.73, -1.91, 2.45, -0.44], dtype=torch.float64)
+    t0 = torch.randn(B, 1, 3, dtype=torch.float64) * 15.0
+    c, s = torch.cos(angles).view(B, 1), torch.sin(angles).view(B, 1)
+    def _rot64(v):
+        return torch.stack([c * v[..., 0] - s * v[..., 1], s * v[..., 0] + c * v[..., 1], v[..., 2]], dim=-1)
+    mu_se3 = _rot64(mu64) + t0
+    cam_se3 = cam64.clone()
+    cam_se3[..., 0:3] = _rot64(cam64[..., 0:3]) + t0
+    cam_se3[..., 3:6] = _rot64(cam64[..., 3:6])
+    cam_se3[..., 6:9] = _rot64(cam64[..., 6:9])
+    cam_se3[..., 9:12] = _rot64(cam64[..., 9:12])
+    out2 = rel_mod(q_txt, p_toks, p_lens, obj_valid, mu_se3, obj_cov_inv, obj_ext, obj_temp, obj_txt, cam_se3, cam_contact)
+
+    for key in ("rel_tokens", "cos_chiral", "sin_chiral", "cos_dyaw", "sin_dyaw", "d12", "cam_dist", "log_size_ratio"):
+        diff = torch.max(torch.abs(out1[key] - out2[key])).item()
+        assert diff < 1e-5, f"SE(3) invariance violated on {key}: max_abs_diff={diff:.2e} >= 1e-5"
+
+    # 2. Exact O(3) mirror antisymmetry: sin_chiral and sin_dyaw negate; cos_chiral and cos_dyaw invariant!
+    mu_mir, cam_mir = apply_o3_gravity_mirror_slots(obj_mu, cam_slots)
+    out_m = rel_mod(q_txt, p_toks, p_lens, obj_valid, mu_mir, obj_cov_inv, obj_ext, obj_temp, obj_txt, cam_mir, cam_contact)
+    assert torch.max(torch.abs(out_m["cos_chiral"] - out1["cos_chiral"])).item() < 1e-5
+    assert torch.max(torch.abs(out_m["sin_chiral"] + out1["sin_chiral"])).item() < 1e-5
+    assert torch.max(torch.abs(out_m["cos_dyaw"] - out1["cos_dyaw"])).item() < 1e-5
+    assert torch.max(torch.abs(out_m["sin_dyaw"] + out1["sin_dyaw"])).item() < 1e-5
+
+    # 3. Full scalar-loss end-to-end gradient flow through UpgradedGatedDualStreamDecoder (Arm R2)
+    cfg = RelationalDecoderConfig(
+        d_model=64, slot_dim=64, n_heads=4, n_layers=4, n_slot_rel_layers=1,
+        d_txt_in=32, d_vis_in=16, init_slot_gate=0.25, use_relational_slots=True,
+    )
+    dec = UpgradedGatedDualStreamDecoder(cfg).train()
+    mu_g = torch.randn(2, MAX_OBJ_SLOTS, 3, requires_grad=True)
+    ext_g = (torch.rand(2, MAX_OBJ_SLOTS, 3) + 0.2).detach().requires_grad_(True)
+    cam_g = torch.randn(2, N_CAM_SLOTS, 16, requires_grad=True)
+    res = dec(
+        prompt_toks=torch.randn(2, 10, 32),
+        prompt_lens=torch.tensor([10, 7]),
+        vis_feats=torch.randn(2, 6, 16, 16),
+        obj_valid=torch.ones(2, MAX_OBJ_SLOTS, dtype=torch.bool),
+        obj_mu=mu_g,
+        obj_cov_inv=torch.randn(2, MAX_OBJ_SLOTS, 4),
+        obj_ext=ext_g,
+        obj_temp=torch.rand(2, MAX_OBJ_SLOTS, 5),
+        obj_vis=torch.randn(2, MAX_OBJ_SLOTS, 16),
+        obj_txt=torch.randn(2, MAX_OBJ_SLOTS, 32),
+        cam_slots=cam_g,
+        cam_contact=cam_contact[:2],
+        whole_vis_mask_prob=0.5,
+        return_aux=True,
+    )
+    loss = (
+        res["chiral_4way"].sum()
+        + res["motion_yaw_2way"].sum()
+        + res["rel_size_2way"].sum()
+        + res["reg_distance_m"].sum()
+        + res["reg_size_m"].sum()
+        + res["reg_count"].sum()
+    )
+    loss.backward()
+    assert mu_g.grad is not None and mu_g.grad.abs().sum().item() > 0.0
+    assert ext_g.grad is not None and ext_g.grad.abs().sum().item() > 0.0
+    assert cam_g.grad is not None and cam_g.grad.abs().sum().item() > 0.0
+    assert dec.rel_slot_module is not None
+    n_with_grad = sum(1 for p in dec.rel_slot_module.parameters() if p.grad is not None and p.grad.abs().sum().item() > 0.0)
+    n_tot_rel = sum(1 for _ in dec.rel_slot_module.parameters())
+    assert n_with_grad == n_tot_rel, f"Only {n_with_grad}/{n_tot_rel} rel_slot_module params received nonzero gradients!"
+
+    # 4. Strict ZERO whole-visual masking at eval mode even when whole_vis_mask_prob=1.0 is passed!
+    dec.eval()
+    with torch.no_grad():
+        ea = dec(
+            prompt_toks=torch.randn(2, 10, 32),
+            prompt_lens=torch.tensor([10, 7]),
+            vis_feats=torch.randn(2, 6, 16, 16),
+            obj_valid=torch.ones(2, MAX_OBJ_SLOTS, dtype=torch.bool),
+            obj_mu=mu_g.detach(),
+            obj_cov_inv=torch.randn(2, MAX_OBJ_SLOTS, 4),
+            obj_ext=ext_g.detach(),
+            obj_temp=torch.rand(2, MAX_OBJ_SLOTS, 5),
+            obj_vis=torch.randn(2, MAX_OBJ_SLOTS, 16),
+            obj_txt=torch.randn(2, MAX_OBJ_SLOTS, 32),
+            cam_slots=cam_g.detach(),
+            cam_contact=cam_contact[:2],
+            whole_vis_mask_prob=1.0,
+        )
+        assert dec._last_whole_masked_examples == 0 and dec._last_dropped_vis_tokens == 0
+

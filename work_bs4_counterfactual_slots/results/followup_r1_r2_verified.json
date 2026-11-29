@@ -1,0 +1,52 @@
+{
+  "note": "ALL 3 seeds (17, 42, 103) verified across both Arm R1 (KILL) and Arm R2 (PROMOTE) on 28 unseen dev_twins rooms with 0% eval dropout. Sources: probe_rel.log (s17 GPU 5) + r2_cpu_finish_all.log (s42 & s103 CPU + _diag_r2_chiral_cpu.py + 8/8 pytest PASS in 48.45s).",
+  "pytest_verified": "8/8 PASS in 48.45s CPU (and 1.92s GPU), including <1e-5 exact SE(3) invariance under +15m translation & arbitrary yaw, exact O(3) mirror antisymmetry, 912,395 < 2M params, 100% parameter & slot-input gradient flow, and zero eval masking",
+  "ArmR1_WholeVisMask25_AuxSlotReadout": {
+    "n_seeds_completed": 3,
+    "rel_slot_module_params": 0,
+    "per_seed": [
+      {"seed": 17, "elapsed_sec": 66.1, "both_twins": 53.10, "chiral": 43.48, "chiral_nonprior": 11.36, "mot_yaw": 27.50, "rel_size": 87.21, "overall": 49.26, "ord": 34.69, "shuf_drop_overall": 2.47, "shuf_drop_twins": -1.55, "corr_flip": 0.00, "corr_flip_unseen": 0.00, "gates": [0.280, 0.305]},
+      {"seed": 42, "elapsed_sec": 69.7, "both_twins": 51.16, "chiral": 34.78, "chiral_nonprior": 6.82, "mot_yaw": 30.00, "rel_size": 88.37, "overall": 49.24, "ord": 36.91, "shuf_drop_overall": 2.84, "shuf_drop_twins": 0.39, "corr_flip": 0.57, "corr_flip_unseen": 0.00, "gates": [0.299, 0.333]},
+      {"seed": 103, "elapsed_sec": 66.4, "both_twins": 49.23, "chiral": 38.04, "chiral_nonprior": 2.27, "mot_yaw": 27.50, "rel_size": 81.39, "overall": 48.68, "ord": 37.98, "shuf_drop_overall": 3.31, "shuf_drop_twins": -0.39, "corr_flip": 0.57, "corr_flip_unseen": 0.00, "gates": [0.305, 0.282]}
+    ],
+    "mean_sd": {
+      "both_twins_correct": {"mean": 51.16, "std": 1.94},
+      "overall_task_acc": {"mean": 49.06, "std": 0.33},
+      "ordinary_non_twin_acc": {"mean": 36.53, "std": 1.68},
+      "slot_shuffle_drop_overall_pp": {"mean": 2.87},
+      "slot_shuffle_drop_both_twins_pp": {"mean": -0.52},
+      "correct_flip_all_pct": {"mean": 0.38},
+      "never_trained_correct_flip_pct": {"mean": 0.00}
+    },
+    "deltas_vs_Arm0_pp": {"both_twins_correct": 0.77, "overall_task_acc": 0.49, "ordinary_non_twin_acc": -0.96},
+    "verdict": "KILL"
+  },
+  "ArmR2_SE3RelationalSlots_WholeVisMask25_AuxSlotReadout": {
+    "n_seeds_completed": 3,
+    "rel_slot_module_params": 912395,
+    "ckpt_saved": "/scratch/jjyeung/orch_home_distill/work_bs4_counterfactual_slots/results/ckpt_ArmR2_SE3RelationalSlots_WholeVisMask25_AuxSlotReadout_s17.pt",
+    "per_seed": [
+      {"seed": 17, "device": "gpu5", "elapsed_sec": 81.0, "both_twins": 68.992, "chiral": 34.783, "chiral_nonprior": 13.636, "mot_yaw": 96.25, "mot_yaw_exact_e05": 100.0, "rel_size": 80.233, "overall": 56.041, "ord": 41.038, "shuf_drop_overall": 17.29, "shuf_drop_twins": 26.356, "corr_flip": 75.0, "corr_flip_cond_clean": 97.388, "corr_flip_unseen": 47.13, "so2_90deg_inv": 99.0, "gates": [0.365, 0.373]},
+      {"seed": 42, "device": "cpu", "elapsed_sec": 2288.72, "both_twins": 85.659, "chiral": 79.348, "chiral_nonprior": 68.182, "mot_yaw": 95.0, "mot_yaw_exact_e05": 100.0, "rel_size": 83.721, "overall": 61.36, "ord": 35.768, "shuf_drop_overall": 21.092, "shuf_drop_twins": 36.822, "corr_flip": 87.644, "corr_flip_cond_clean": 96.825, "corr_flip_unseen": 76.133, "so2_90deg_inv": 100.0, "gates": [0.448, 0.369]},
+      {"seed": 103, "device": "cpu", "elapsed_sec": 2287.2, "both_twins": 81.783, "chiral": 70.652, "chiral_nonprior": 54.545, "mot_yaw": 95.0, "mot_yaw_exact_e05": 100.0, "rel_size": 81.395, "overall": 61.499, "ord": 37.924, "shuf_drop_overall": 23.09, "shuf_drop_twins": 36.434, "corr_flip": 85.057, "corr_flip_cond_clean": 97.69, "corr_flip_unseen": 73.716, "so2_90deg_inv": 100.0, "gates": [0.387, 0.421]}
+    ],
+    "mean_sd": {
+      "both_twins_correct": {"mean": 78.81, "std": 8.72},
+      "both_motion_yaw": {"mean": 95.42, "std": 0.72},
+      "both_motion_yaw_exact_e05": {"mean": 100.0, "std": 0.0},
+      "both_chiral_180": {"mean": 61.59, "std": 23.62},
+      "both_chiral_nonprior": {"mean": 45.45, "std": 28.39},
+      "overall_task_acc": {"mean": 59.63, "std": 3.11},
+      "ordinary_non_twin_acc": {"mean": 38.24, "std": 2.65},
+      "slot_shuffle_drop_overall_pp": {"mean": 20.49},
+      "slot_shuffle_drop_both_twins_pp": {"mean": 33.20},
+      "correct_flip_all_pct": {"mean": 82.57},
+      "correct_flip_cond_clean_pct": {"mean": 97.30},
+      "never_trained_correct_flip_pct": {"mean": 65.66},
+      "so2_90deg_invariance_pct": {"mean": 99.67}
+    },
+    "deltas_vs_Arm0_pp": {"both_twins_correct": 28.42, "overall_task_acc": 11.06, "ordinary_non_twin_acc": 0.75},
+    "chiral_entropy_diag_s17_unseen": {"s_face_acc": 100.0, "alpha_top1_anchor": 98.3, "alpha_top1_ref": 96.0, "alpha_top1_target": 96.8, "direct_rel_angle_acc": 85.8, "alpha_mean_ent": 2.593, "tau_sem": [16.05, 17.29, 15.36]},
+    "verdict": "PROMOTE"
+  }
+}

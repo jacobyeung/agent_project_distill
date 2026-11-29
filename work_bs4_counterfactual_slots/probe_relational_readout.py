@@ -221,36 +221,43 @@ class QueryConditionedSE3RelationalSlots(nn.Module):
         beta = F.softmax(beta_logits, dim=-1)      # [B, 2, 32]
         beta_a, beta_b = beta[:, 0, :], beta[:, 1, :]
 
-        # 4. Exact Differentiable SE(3)-Invariant Geometric Tensor Ops (all fp32 for <1e-5 SE(3) parity!)
-        mu_f = obj_mu.float()
+        # 4. Exact Differentiable SE(3)-Invariant Geometric Tensor Ops (fp64 internal -> <1e-6 SE(3) parity!)
+        mu_d = obj_mu.to(torch.float64)
         ext_f = obj_ext.float()
-        cam_f = cam_slots.float()
+        cam_d = cam_slots.to(torch.float64)
+        alpha_d = alpha.to(torch.float64)
+        alpha_d = alpha_d / alpha_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        beta_a_d = beta_a.to(torch.float64)
+        beta_a_d = beta_a_d / beta_a_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        beta_b_d = beta_b.to(torch.float64)
+        beta_b_d = beta_b_d / beta_b_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        s_face_d = s_face.to(torch.float64)
 
-        mu_roles = torch.einsum("brk,bkd->brd", alpha, mu_f)      # [B, 3, 3]
-        ext_roles = torch.einsum("brk,bkd->brd", alpha, ext_f)    # [B, 3, 3]
+        mu_roles = torch.einsum("brk,bkd->brd", alpha_d, mu_d)    # [B, 3, 3] fp64
+        ext_roles = torch.einsum("brk,bkd->brd", alpha, ext_f)    # [B, 3, 3] fp32
         mu1, mu2, mu3 = mu_roles[:, 0], mu_roles[:, 1], mu_roles[:, 2]
         ext1, ext2, ext3 = ext_roles[:, 0], ext_roles[:, 1], ext_roles[:, 2]
 
         # (a) Signed gravity-aligned chiral projection (+Z gravity g_hat = (0, 0, 1))
         # Verified E05 convention: right = +90 deg -> u_right = (u_y, -u_x) = - (g_hat x u_ab)!
-        h_xy = s_face * (mu2[:, :2] - mu1[:, :2])                                     # [B, 2]
+        h_xy = s_face_d * (mu2[:, :2] - mu1[:, :2])                                   # [B, 2]
         h_norm = torch.sqrt((h_xy * h_xy).sum(dim=-1, keepdim=True) + 1e-6)
         u_ab = h_xy / h_norm                                                          # [B, 2]
         u_right = torch.stack([u_ab[:, 1], -u_ab[:, 0]], dim=-1)                      # [B, 2]
         d_ac = mu3[:, :2] - mu1[:, :2]                                                # [B, 2]
         d_ac_norm = torch.sqrt((d_ac * d_ac).sum(dim=-1, keepdim=True) + 1e-6)
         d_ac_hat = d_ac / d_ac_norm
-        proj_fwd = (d_ac * u_ab).sum(dim=-1)                                          # [B]
-        proj_right = (d_ac * u_right).sum(dim=-1)                                     # [B]
-        cos_chiral = (d_ac_hat * u_ab).sum(dim=-1)                                    # [B]
-        sin_chiral = (d_ac_hat * u_right).sum(dim=-1)                                 # [B]
+        proj_fwd = (d_ac * u_ab).sum(dim=-1).float()                                  # [B]
+        proj_right = (d_ac * u_right).sum(dim=-1).float()                             # [B]
+        cos_chiral = (d_ac_hat * u_ab).sum(dim=-1).float()                            # [B]
+        sin_chiral = (d_ac_hat * u_right).sum(dim=-1).float()                         # [B]
 
         # (b) Pairwise 3D distances & metric OBB extents
-        d12 = torch.sqrt(((mu2 - mu1) ** 2).sum(dim=-1) + 1e-6)
-        d13 = torch.sqrt(((mu3 - mu1) ** 2).sum(dim=-1) + 1e-6)
-        d23 = torch.sqrt(((mu3 - mu2) ** 2).sum(dim=-1) + 1e-6)
-        dz12 = mu2[:, 2] - mu1[:, 2]
-        dz13 = mu3[:, 2] - mu1[:, 2]
+        d12 = torch.sqrt(((mu2 - mu1) ** 2).sum(dim=-1) + 1e-6).float()
+        d13 = torch.sqrt(((mu3 - mu1) ** 2).sum(dim=-1) + 1e-6).float()
+        d23 = torch.sqrt(((mu3 - mu2) ** 2).sum(dim=-1) + 1e-6).float()
+        dz12 = (mu2[:, 2] - mu1[:, 2]).float()
+        dz13 = (mu3[:, 2] - mu1[:, 2]).float()
         gap12 = F.softplus(d12 - 0.5 * (ext1[:, 1] + ext2[:, 1]))
         e1_max = ext1[:, 2].clamp(min=1e-3)
         e2_max = ext2[:, 2].clamp(min=1e-3)
@@ -258,26 +265,27 @@ class QueryConditionedSE3RelationalSlots(nn.Module):
         size_diff = e2_max - e1_max
 
         # (c) Relative camera ΔSE(3) displacement & gravity-leveled Δyaw
-        t_a = torch.einsum("bv,bvd->bd", beta_a, cam_f[..., 0:3])                     # [B, 3]
-        t_b = torch.einsum("bv,bvd->bd", beta_b, cam_f[..., 0:3])                     # [B, 3]
+        t_a = torch.einsum("bv,bvd->bd", beta_a_d, cam_d[..., 0:3])                   # [B, 3]
+        t_b = torch.einsum("bv,bvd->bd", beta_b_d, cam_d[..., 0:3])                   # [B, 3]
         dt_cam = t_b - t_a                                                            # [B, 3]
-        cam_dist = torch.sqrt((dt_cam * dt_cam).sum(dim=-1) + 1e-6)                   # [B]
-        cam_horiz = torch.sqrt((dt_cam[:, :2] ** 2).sum(dim=-1) + 1e-6)
-        cam_dz = dt_cam[:, 2]
+        cam_dist = torch.sqrt((dt_cam * dt_cam).sum(dim=-1) + 1e-6).float()           # [B]
+        cam_horiz = torch.sqrt((dt_cam[:, :2] ** 2).sum(dim=-1) + 1e-6).float()
+        cam_dz = dt_cam[:, 2].float()
 
-        fa_xy_raw = torch.einsum("bv,bvd->bd", beta_a, cam_f[..., 3:5])               # [B, 2]
-        fb_xy_raw = torch.einsum("bv,bvd->bd", beta_b, cam_f[..., 3:5])               # [B, 2]
+        fa_xy_raw = torch.einsum("bv,bvd->bd", beta_a_d, cam_d[..., 3:5])             # [B, 2]
+        fb_xy_raw = torch.einsum("bv,bvd->bd", beta_b_d, cam_d[..., 3:5])             # [B, 2]
         fa_xy = fa_xy_raw / torch.sqrt((fa_xy_raw * fa_xy_raw).sum(dim=-1, keepdim=True) + 1e-6)
         fb_xy = fb_xy_raw / torch.sqrt((fb_xy_raw * fb_xy_raw).sum(dim=-1, keepdim=True) + 1e-6)
-        cos_dyaw = (fa_xy * fb_xy).sum(dim=-1)                                        # [B]
-        sin_dyaw = fa_xy[:, 0] * fb_xy[:, 1] - fa_xy[:, 1] * fb_xy[:, 0]              # [B] (verified 4.53 deg parity!)
+        cos_dyaw = (fa_xy * fb_xy).sum(dim=-1).float()                                # [B]
+        sin_dyaw = (fa_xy[:, 0] * fb_xy[:, 1] - fa_xy[:, 1] * fb_xy[:, 0]).float()    # [B]
         # Camera translation in cam_a gravity-leveled frame (exact SE(3) invariant!)
-        dt_fwd_a = (dt_cam[:, :2] * fa_xy).sum(dim=-1)
-        dt_left_a = dt_cam[:, 0] * (-fa_xy[:, 1]) + dt_cam[:, 1] * fa_xy[:, 0]
+        dt_fwd_a = (dt_cam[:, :2] * fa_xy).sum(dim=-1).float()
+        dt_left_a = (dt_cam[:, 0] * (-fa_xy[:, 1]) + dt_cam[:, 1] * fa_xy[:, 0]).float()
         # Camera-to-Role1 horizontal range & vertical offset (for ego_polar_out_of_view_cam_k!)
         c_to_o1 = mu1 - t_a
-        c_to_o1_horiz = torch.sqrt((c_to_o1[:, :2] ** 2).sum(dim=-1) + 1e-6)
-        c_to_o1_dz = c_to_o1[:, 2]
+        c_to_o1_horiz = torch.sqrt((c_to_o1[:, :2] ** 2).sum(dim=-1) + 1e-6).float()
+        c_to_o1_dz = c_to_o1[:, 2].float()
+        h_norm = h_norm.float()
 
         # (d) Differentiable soft matching slot count & confidence summary
         match_probs = torch.sigmoid(self.count_gamma.float().clamp(min=1.0, max=30.0) * (sem_score[:, 0, :] - self.count_thresh.float()))
