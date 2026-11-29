@@ -8,12 +8,14 @@ fast-kernel, navigation, FSDP2, and cold-reload invariant from:
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import tempfile
 from pathlib import Path
 from typing import Dict, Tuple
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -44,6 +46,7 @@ from spatial_v2.native_slots import (
     DifferentiableMasklet3DLifter,
     QMGSE3BridgeConfig,
     QMGToSE3SlotBridge,
+    QueryConditionedSE3RelationalSlots,
     StructuredSE3ControlSlots,
 )
 from spatial_v2.nav_head import FactorizedNavActionHead
@@ -1050,4 +1053,703 @@ def test_v1_canonical_contact_paired_consistency_aux_loss_and_cold_reload() -> N
             assert (ro.action_distribution.p_target_base - ref.action_distribution.p_target_base).abs().max().item() < 1e-5
             assert (ro.action_distribution.r_target - ref.action_distribution.r_target).abs().max().item() < 1e-5
             assert (ro.action_distribution.r_ref - ref.action_distribution.r_ref).abs().max().item() < 1e-5
+
+
+# ===========================================================================
+# Spatial-V2 v1.1 Full-Stack Verification Suites (CPU-Only + 2-Rank FSDP2)
+# ===========================================================================
+
+
+def test_v11_relational_slots_budget_se3_mirror_p05_and_topk_entropy() -> None:
+    """QueryConditionedSE3RelationalSlots: <1M params, 1D FSDP2 params, <1e-5 SE(3), exact O(3) mirror, P0.5=0.0, sharp top-k."""
+    torch.manual_seed(1101)
+    rel_full = QueryConditionedSE3RelationalSlots(
+        slot_dim=256,
+        d_prompt_in=256,
+        d_sem_in=256,
+        d_model=128,
+        n_heads=4,
+        relational_topk_slots=4,
+        relational_tau_max=64.0,
+    ).eval()
+
+    n_params = sum(p.numel() for p in rel_full.parameters())
+    assert n_params < 1_000_000, f"Expected < 1M params at full 9B scale, got {n_params:,}"
+    for name, p in rel_full.named_parameters():
+        assert p.ndim >= 1, f"0-D scalar parameter {name!r} is unsafe under FSDP2!"
+
+    bsz, seq_l, k_ent, n_views = 2, 12, 31, 4
+    prompt_tokens = torch.randn(bsz, seq_l, 256)
+    prompt_mask = torch.zeros((bsz, seq_l), dtype=torch.bool)
+    prompt_mask[:, :8] = True  # [0..7] prompt, [8..11] masked gold-answer / pad
+    obj_pos = torch.randn(bsz, k_ent, 3) * 2.0
+    obj_extent = torch.rand(bsz, k_ent, 3) * 0.8 + 0.15
+    obj_cov_inv = torch.randn(bsz, k_ent, 4)
+    obj_temp = torch.rand(bsz, k_ent, 5)
+    obj_sem = torch.randn(bsz, k_ent, 256)
+    obj_valid = torch.ones((bsz, k_ent), dtype=torch.bool)
+    cam_pos = torch.randn(bsz, n_views, 3) * 1.5
+    raw_fwd = torch.randn(bsz, n_views, 2)
+    cam_fwd_xy = raw_fwd / raw_fwd.norm(dim=-1, keepdim=True).clamp(min=1e-5)
+    cam_meta = torch.rand(bsz, n_views, 5)
+    cam_meta[..., 0] = 1.0
+    cam_valid = torch.ones((bsz, n_views), dtype=torch.bool)
+
+    # Arbitrary gravity-preserving rigid world transform (R_z(theta), t_0)
+    theta = 1.2345
+    c_th, s_th = math.cos(theta), math.sin(theta)
+    Rz = torch.tensor([[c_th, -s_th, 0.0], [s_th, c_th, 0.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+    t0 = torch.tensor([3.7, -2.1, 1.4], dtype=torch.float32)
+
+    obj_pos_rot = torch.einsum("ij,bkj->bki", Rz, obj_pos) + t0.view(1, 1, 3)
+    cam_pos_rot = torch.einsum("ij,bnj->bni", Rz, cam_pos) + t0.view(1, 1, 3)
+    cam_fwd_rot = torch.einsum("ij,bnj->bni", Rz[:2, :2], cam_fwd_xy)
+
+    # Gravity-preserving O(3) reflection (x, y, z) -> (-x, y, z)
+    obj_pos_mir = obj_pos.clone()
+    obj_pos_mir[..., 0] = -obj_pos_mir[..., 0]
+    cam_pos_mir = cam_pos.clone()
+    cam_pos_mir[..., 0] = -cam_pos_mir[..., 0]
+    cam_fwd_mir = cam_fwd_xy.clone()
+    cam_fwd_mir[..., 0] = -cam_fwd_mir[..., 0]
+
+    # P0.5 mutated masked tokens (answer + padding)
+    prompt_mut = prompt_tokens.clone()
+    prompt_mut[:, 8:, :] = prompt_mut[:, 8:, :] + 50.0
+
+    with torch.no_grad():
+        oa = rel_full(
+            prompt_tokens, prompt_mask, obj_pos, obj_extent, obj_cov_inv, obj_temp, obj_sem, obj_valid,
+            cam_pos, cam_fwd_xy, cam_meta, cam_valid,
+        )
+        ob = rel_full(
+            prompt_tokens, prompt_mask, obj_pos_rot, obj_extent, obj_cov_inv, obj_temp, obj_sem, obj_valid,
+            cam_pos_rot, cam_fwd_rot, cam_meta, cam_valid,
+        )
+        om = rel_full(
+            prompt_tokens, prompt_mask, obj_pos_mir, obj_extent, obj_cov_inv, obj_temp, obj_sem, obj_valid,
+            cam_pos_mir, cam_fwd_mir, cam_meta, cam_valid,
+        )
+        op = rel_full(
+            prompt_mut, prompt_mask, obj_pos, obj_extent, obj_cov_inv, obj_temp, obj_sem, obj_valid,
+            cam_pos, cam_fwd_xy, cam_meta, cam_valid,
+        )
+
+    assert tuple(oa["rel_tokens"].shape) == (bsz, 4, 256)
+    assert (oa["rel_tokens"] - ob["rel_tokens"]).abs().max().item() < 1e-5
+    assert (oa["cos_chiral"] - ob["cos_chiral"]).abs().max().item() < 1e-5
+    assert (oa["sin_chiral"] - ob["sin_chiral"]).abs().max().item() < 1e-5
+
+    # Exact O(3) mirror antisymmetry on sin_chiral and invariance on cos_chiral
+    assert oa["sin_chiral"].abs().max().item() > 1e-3
+    assert (om["sin_chiral"] + oa["sin_chiral"]).abs().max().item() < 1e-5
+    assert (om["cos_chiral"] - oa["cos_chiral"]).abs().max().item() < 1e-5
+
+    # Strict P0.5 zero leakage (exact 0.0)
+    assert (op["rel_tokens"] - oa["rel_tokens"]).abs().max().item() == 0.0
+
+    # Sharp top-k entropy reduction (`topk=4` strictly lower than `topk=0` over 31 entities, <= log(4))
+    rel_notopk = QueryConditionedSE3RelationalSlots(
+        slot_dim=256, d_prompt_in=256, d_sem_in=256, d_model=128, n_heads=4,
+        relational_topk_slots=0, relational_tau_max=64.0,
+    ).eval()
+    rel_notopk.load_state_dict(rel_full.state_dict(), strict=True)
+    with torch.no_grad():
+        on = rel_notopk(
+            prompt_tokens, prompt_mask, obj_pos, obj_extent, obj_cov_inv, obj_temp, obj_sem, obj_valid,
+            cam_pos, cam_fwd_xy, cam_meta, cam_valid,
+        )
+    assert float(oa["ent_alpha"].max().item()) <= math.log(4.0) + 1e-4
+    assert float(oa["ent_alpha"].mean().item()) < float(on["ent_alpha"].mean().item())
+
+    # Differentiable gradient flow into geometry + semantics + prompt
+    rel_full.train()
+    p_g = prompt_tokens.clone().requires_grad_(True)
+    pos_g = obj_pos.clone().requires_grad_(True)
+    sem_g = obj_sem.clone().requires_grad_(True)
+    cam_g = cam_pos.clone().requires_grad_(True)
+    og = rel_full(
+        p_g, prompt_mask, pos_g, obj_extent, obj_cov_inv, obj_temp, sem_g, obj_valid,
+        cam_g, cam_fwd_xy, cam_meta, cam_valid,
+    )
+    og["rel_tokens"].pow(2).mean().backward()
+    for t_in in (p_g, pos_g, sem_g, cam_g):
+        assert t_in.grad is not None and bool(torch.isfinite(t_in.grad).all()) and t_in.grad.abs().max().item() > 0.0
+
+
+def test_v11_structured_slots_real_4d_pooling_grad_flow() -> None:
+    """StructuredSE3ControlSlots differentiably pools real `p_stat` & `delta_p_obj` (ZERO hardcoded 1.0/0.0!) and emits 36 slots."""
+    from spatial_v2.config import build_viewset_batch
+    from spatial_v2.native_depth import NativeGeometryOutput
+
+    model = _make_v1_tiny_model(seed=1102, vla_head_mode="none")
+    model.train()
+    assert isinstance(model.frontend.geo_slots, StructuredSE3ControlSlots)
+    assert model.frontend.geo_slots.relational_slots is not None
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=12, vocab_size=1024, seed=112
+    )
+    viewset = build_viewset_batch(mode="video", batch_size=1, num_views=2, device=batch["rgb_da3"].device)
+    front_out = model.frontend(batch["rgb_da3"], viewset=viewset, defer_slots=True)
+    assert front_out.trunk_out is not None and front_out.native_geo is not None
+
+    # Replace depth_out.p_stat & delta_p_obj with live leaf tensors requiring grad
+    pstat_live = (0.25 + 0.5 * torch.rand_like(front_out.native_geo.depth_out.p_stat)).detach().requires_grad_(True)
+    flow_live = (0.4 * torch.randn_like(front_out.native_geo.depth_out.delta_p_obj)).detach().requires_grad_(True)
+    front_out.native_geo.depth_out.p_stat = pstat_live
+    front_out.native_geo.depth_out.delta_p_obj = flow_live
+    assert isinstance(front_out.native_geo, NativeGeometryOutput)
+
+    txt_emb = model.lm.model.language_model.embed_tokens(batch["input_ids"])
+    slots_out = model.frontend.run_slots(
+        rgb_da3=batch["rgb_da3"],
+        trunk_out=front_out.trunk_out,
+        geo_out=front_out.native_geo,
+        viewset=viewset,
+        text_embeds=txt_emb,
+        text_attention_mask=batch["prompt_attention_mask"].bool(),
+        streaming_causal=True,
+    )
+    assert tuple(slots_out.slot_tokens.shape) == (1, 36, 64)
+    assert tuple(slots_out.slot_tokens_per_view.shape) == (1, 2, 36, 64)
+    assert slots_out.rel_tokens is not None and tuple(slots_out.rel_tokens.shape) == (1, 4, 64)
+    assert float(slots_out.rigidity_p_stat.max().item()) < 0.99
+    assert float(slots_out.world_disp_4d.abs().max().item()) > 1e-4
+
+    slots_out.slot_tokens.pow(2).mean().backward()
+    assert pstat_live.grad is not None and bool(torch.isfinite(pstat_live.grad).all()) and pstat_live.grad.abs().max().item() > 0.0
+    assert flow_live.grad is not None and bool(torch.isfinite(flow_live.grad).all()) and flow_live.grad.abs().max().item() > 0.0
+
+
+def test_v11_whole_vis_mask25_slot_gate_init_and_legacy_parity() -> None:
+    """Verify legacy default-off 0.0 parity, `slot_gate_init=0.25` + `3.0x` LR group, and `WholeVisMask25` train-only behavior."""
+    torch.manual_seed(1103)
+    m_leg = SpatialV2Stage2Model(frontend="arm_c_native", teacher_dim=64, tiny=True, gradient_checkpointing=False).eval()
+    assert m_leg.enable_relational_slots is False
+    assert m_leg.slot_gate_init == 0.0
+    assert m_leg.whole_vis_mask_prob == 0.0
+    assert not any("relational_slots" in k for k in m_leg.state_dict().keys())
+    for sca in m_leg.slot_cross_attns.values():
+        assert float(sca.slot_gate.item()) == 0.0
+    pg_leg = {g["name"]: g for g in m_leg.build_param_groups(lm_lr=1e-5, frontend_lr=5e-5, head_lr=2e-4)}
+    assert "slot_gate_no_decay" not in pg_leg
+
+    # Preset `spatial_v2_v1` enables relational slots, slot_gate_init=0.25, whole_vis_mask_prob=0.25, and 3x gate LR
+    m_v1 = _make_v1_tiny_model(seed=1103, vla_head_mode="none")
+    assert m_v1.enable_relational_slots is True
+    assert m_v1.slot_gate_init == 0.25
+    assert m_v1.whole_vis_mask_prob == 0.25
+    for sca in m_v1.slot_cross_attns.values():
+        assert abs(float(sca.slot_gate.item()) - 0.25) < 1e-6
+    pg_v1 = {g["name"]: g for g in m_v1.build_param_groups(lm_lr=1e-5, frontend_lr=5e-5, head_lr=2e-4, slot_gate_lr_mult=3.0)}
+    assert "slot_gate_no_decay" in pg_v1
+    assert abs(float(pg_v1["slot_gate_no_decay"]["lr"]) - 6e-4) < 1e-10
+    assert float(pg_v1["slot_gate_no_decay"]["weight_decay"]) == 0.0
+
+    # Compare whole_vis_mask_prob=0.0 vs 1.0 on identical weights
+    cfg0 = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True, whole_vis_mask_prob=0.0)
+    cfg1 = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True, whole_vis_mask_prob=1.0)
+    m0 = SpatialV2Stage2Model.from_unified_config(cfg0, gradient_checkpointing=False)
+    m1 = SpatialV2Stage2Model.from_unified_config(cfg1, gradient_checkpointing=False)
+    m1.load_state_dict(m0.state_dict(), strict=True)
+    # Disable dropout in both copies so eval/train comparisons isolate WholeVisMask25 cleanly
+    for mod in (*m0.modules(), *m1.modules()):
+        if isinstance(mod, nn.Dropout):
+            mod.p = 0.0
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=113
+    )
+
+    # In eval(), WholeVisMask25 MUST be strictly OFF (exact 0.0 diff!)
+    m0.eval()
+    m1.eval()
+    with torch.no_grad():
+        e0 = m0(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], attention_mask=batch["attention_mask"],
+                prompt_attention_mask=batch["prompt_attention_mask"], return_logits=True)
+        e1 = m1(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], attention_mask=batch["attention_mask"],
+                prompt_attention_mask=batch["prompt_attention_mask"], return_logits=True)
+    assert e0.logits is not None and e1.logits is not None
+    assert (e0.logits - e1.logits).abs().max().item() == 0.0
+    assert e0.slots is not None and e1.slots is not None
+    assert e0.slots.slot_tokens.shape[1] == 36
+    assert (e0.slots.slot_tokens - e1.slots.slot_tokens).abs().max().item() == 0.0
+
+    # In train(), whole_vis_mask_prob=1.0 zeroes LLM L0 visual stream while slots stay 100% live & receive gradients!
+    m0.train()
+    m1.train()
+    t0 = m0(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"], return_logits=True)
+    t1 = m1(batch["rgb_qwen"], batch["rgb_da3"], batch["input_ids"], attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"], return_logits=True)
+    assert t0.logits is not None and t1.logits is not None
+    assert (t0.logits - t1.logits).abs().max().item() > 1e-4
+    assert t1.slots is not None and t1.slots.slot_tokens.shape[1] == 36
+    assert bool(torch.isfinite(t1.slots.slot_tokens).all())
+    t1.logits.pow(2).mean().backward()
+    assert any(p.grad is not None and p.grad.abs().max().item() > 0.0 for p in m1.slot_cross_attns.parameters())
+    assert any(p.grad is not None and p.grad.abs().max().item() > 0.0 for p in m1.frontend.geo_slots.relational_slots.parameters())
+
+
+def _fsdp2_v11_asymmetric_worker(rank: int, world_size: int, port: int, bundle_dir: str, out_file: str) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        cfg = SpatialV2UnifiedConfig.spatial_v2_v1(
+            vla_head_mode="none",
+            tiny=True,
+            whole_vis_mask_prob=0.5,
+            slot_gate_init=0.25,
+            enable_relational_slots=True,
+        )
+        torch.manual_seed(1105)
+        model = SpatialV2Stage2Model.from_unified_config(cfg, gradient_checkpointing=True)
+        model.train()
+
+        counts = apply_fsdp2_mixed_precision(model)
+        assert counts["bf16_groups"] > 0 and counts["fp32_groups"] > 0
+
+        opt = torch.optim.AdamW(model.build_param_groups(lm_lr=1e-5, frontend_lr=5e-5, head_lr=2e-4))
+        # Asymmetric ranks: Rank 0 has active QMG masks + static 3D; Rank 1 has inactive QMG + active 4D teacher!
+        batch, _ = build_synthetic_stage2_batch(
+            batch_size=1,
+            num_views=2,
+            grid_h=8,
+            grid_w=8,
+            seq_len=14,
+            vocab_size=1024,
+            has_4d_teacher=(rank == 1),
+            seed=200 + rank,
+        )
+        batch["qmg_valid"] = torch.tensor([[rank == 0, rank == 0]], dtype=torch.bool)
+        batch["qmg_is_present"] = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+        batch["qmg_is_micro"] = torch.tensor([[True, False]], dtype=torch.bool)
+        batch["qmg_box_cxcywh"] = torch.tensor([[[0.5, 0.5, 0.25, 0.25], [0.5, 0.5, 0.1, 0.1]]], dtype=torch.float32)
+        m28 = torch.zeros((1, 2, 28, 28), dtype=torch.float32)
+        m28[0, 0, 8:20, 8:20] = 1.0
+        m56 = torch.zeros((1, 2, 56, 56), dtype=torch.float32)
+        m56[0, 0, 16:40, 16:40] = 1.0
+        batch["qmg_mask_28"] = m28
+        batch["qmg_mask_56"] = m56
+        batch["qmg_query_ids"] = torch.full((1, 2, 8), 42, dtype=torch.long)
+        batch["qmg_query_mask"] = torch.ones((1, 2, 8), dtype=torch.bool)
+
+        out, loss, loss_dict = model(
+            batch["rgb_qwen"],
+            batch["rgb_da3"],
+            batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            labels=batch["labels"],
+            view_mask=batch["view_mask"],
+            batch=batch,
+            return_logits=False,
+        )
+        assert torch.isfinite(loss)
+        assert float(loss_dict["l_zhi"].item()) > 0.0
+        if rank == 0:
+            assert float(loss_dict["l_qmg"].item()) > 0.0
+        else:
+            assert float(loss_dict["l_qmg"].item()) == 0.0
+
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        assert torch.isfinite(gn)
+        opt.step()
+
+        export_consolidated_bundle(
+            bundle_dir=Path(bundle_dir), model=model, is_dist=True, sharding="fsdp2", rank=rank
+        )
+        dist.barrier()
+        if rank == 0:
+            Path(out_file).write_text(f"OK l_qmg={float(loss_dict['l_qmg'].item()):.4f} l_zhi={float(loss_dict['l_zhi'].item()):.4f}\n")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_v11_lqmg_lzhi_grads_qmg_ckpt_and_2rank_fsdp2_asymmetric() -> None:
+    """Verify l_qmg + l_zhi live grads, fail-closed `ab_640` `load_qmg_checkpoint`, and 2-rank asymmetric FSDP2."""
+    model = _make_v1_tiny_model(seed=1104, vla_head_mode="none")
+    model.train()
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=114
+    )
+    batch["qmg_valid"] = torch.tensor([[True, True]], dtype=torch.bool)
+    batch["qmg_is_present"] = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+    batch["qmg_is_micro"] = torch.tensor([[True, False]], dtype=torch.bool)
+    batch["qmg_box_cxcywh"] = torch.tensor([[[0.48, 0.52, 0.24, 0.24], [0.5, 0.5, 0.1, 0.1]]], dtype=torch.float32)
+    m28 = torch.zeros((1, 2, 28, 28), dtype=torch.float32)
+    m28[0, 0, 8:20, 8:20] = 1.0
+    m56 = torch.zeros((1, 2, 56, 56), dtype=torch.float32)
+    m56[0, 0, 16:40, 16:40] = 1.0
+    batch["qmg_mask_28"] = m28
+    batch["qmg_mask_56"] = m56
+    batch["qmg_query_ids"] = torch.tensor([[[12, 25, 33, 0, 0, 0], [18, 41, 0, 0, 0, 0]]], dtype=torch.long)
+    batch["qmg_query_mask"] = torch.tensor([[[True, True, True, False, False, False], [True, True, False, False, False, False]]], dtype=torch.bool)
+
+    out, loss, loss_dict = model(
+        batch["rgb_qwen"],
+        batch["rgb_da3"],
+        batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        prompt_attention_mask=batch["prompt_attention_mask"],
+        labels=batch["labels"],
+        view_mask=batch["view_mask"],
+        batch=batch,
+        return_logits=False,
+    )
+    assert torch.isfinite(loss)
+    assert float(loss_dict["l_qmg"].item()) > 0.0
+    assert float(loss_dict["l_zhi"].item()) > 0.0
+    loss.backward()
+
+    def _max_g(mod: nn.Module, substr: str = "") -> float:
+        vals = [
+            float(p.grad.detach().float().abs().max().item())
+            for n, p in mod.named_parameters()
+            if p.grad is not None and (not substr or substr in n)
+        ]
+        assert vals and all(torch.isfinite(torch.tensor(v)) for v in vals)
+        return max(vals)
+
+    assert _max_g(model.micro_grounder, "hm_head") > 0.0
+    assert _max_g(model.micro_grounder, "box_head") > 0.0
+    assert _max_g(model.micro_grounder, "presence_head") > 0.0
+    assert _max_g(model.micro_grounder, "mask_out") > 0.0
+    assert _max_g(model.micro_grounder, "roi_mlp") > 0.0
+    assert _max_g(model.lm.model.visual, "lora_b") > 0.0
+    assert _max_g(model.frontend.depth_head) > 0.0
+    assert _max_g(model.frontend.pose_head) > 0.0
+    assert _max_g(model.frontend.trunk) > 0.0
+
+    # Test fail-closed `load_qmg_checkpoint` using exact `ab_640_premerge_lora_last2/best_ckpt.pt` schema
+    with tempfile.TemporaryDirectory() as td:
+        qmg_dir = Path(td) / "ab_640_synth"
+        qmg_dir.mkdir(parents=True, exist_ok=True)
+        qmg_sd = {
+            k: (v.detach().cpu().clone() + 0.01 if v.is_floating_point() else v.detach().cpu().clone())
+            for k, v in model.micro_grounder.state_dict().items()
+        }
+        # Mimic 0-D scalar sim_logit_scale from standalone QwenMicroGrounder checkpoint
+        qmg_sd["sim_logit_scale"] = torch.tensor(2.5, dtype=torch.float32)
+
+        last2_sd: Dict[str, torch.Tensor] = {}
+        merger_sd: Dict[str, torch.Tensor] = {}
+        for k, p in model.lm.model.visual.named_parameters():
+            if "lora_a" not in k and "lora_b" not in k:
+                continue
+            val = torch.full_like(p.detach().cpu(), 0.07)
+            if k.startswith("blocks."):
+                # blocks.2.attn.qkv.lora_a.weight -> block2.attn.qkv.lora_a
+                rest = k[len("blocks.") :]
+                blk_id, tail = rest.split(".", 1)
+                tail_no_w = tail[:-len(".weight")] if tail.endswith(".weight") else tail
+                last2_sd[f"block{blk_id}.{tail_no_w}"] = val
+            elif k.startswith("merger."):
+                tail = k[len("merger.") :]
+                tail_no_w = tail[:-len(".weight")] if tail.endswith(".weight") else tail
+                merger_sd[tail_no_w] = val
+
+        torch.save({"model": qmg_sd, "last2": last2_sd, "merger": merger_sd}, qmg_dir / "best_ckpt.pt")
+        info = model.load_qmg_checkpoint(qmg_dir)
+        assert int(info["qmg_keys_loaded"]) == len(qmg_sd)
+        assert int(info["vision_lora_keys_loaded"]) == len(last2_sd) + len(merger_sd) > 0
+        assert tuple(model.micro_grounder.sim_logit_scale.shape) == (1,)
+        assert abs(float(model.micro_grounder.sim_logit_scale.item()) - 2.5) < 1e-6
+
+        # Fail closed on missing path & unexpected key
+        with pytest.raises(FileNotFoundError):
+            model.load_qmg_checkpoint(qmg_dir / "nonexistent.pt")
+        bad_sd = dict(qmg_sd)
+        bad_sd["bogus_unexpected_key"] = torch.zeros(2)
+        torch.save({"model": bad_sd}, qmg_dir / "bad_ckpt.pt")
+        with pytest.raises(RuntimeError, match="Unexpected key"):
+            model.load_qmg_checkpoint(qmg_dir / "bad_ckpt.pt")
+
+    # Real 2-rank Gloo FSDP2 asymmetric QMG + 4D + WholeVisMask25 worker
+    port = _find_free_port()
+    with tempfile.TemporaryDirectory() as td:
+        bdir = str(Path(td) / "v11_bundle")
+        out_f = str(Path(td) / "v11_status.txt")
+        mp.spawn(_fsdp2_v11_asymmetric_worker, args=(2, port, bdir, out_f), nprocs=2, join=True)
+        txt = Path(out_f).read_text().strip()
+        assert txt.startswith("OK "), f"Unexpected v1.1 FSDP2 worker output: {txt}"
+
+
+def test_v11_real_scratch_multistream_datasets_and_orchard_rebasing(tmp_path: Path) -> None:
+    """Verify Stage-1B dense masks + Orchard rebasing, Habitat Multi-FOV zero-leak, Dyn4D guard, and 3-stream collation."""
+    import json
+    import shutil
+    from spatial_v2.stage2_data import (
+        DEFAULT_HAB_MULTIFOV_DIR,
+        DEFAULT_STAGE1B_MASK_DIR,
+        R2RCE_VAL_UNSEEN_MP3D_SCENES,
+        Dyn4DStage2Dataset,
+        HabMultiFovStage2Dataset,
+        MultiStreamStage2Dataset,
+        Stage2SpatialDataset,
+        apply_gauge_twin,
+        collate_stage2_batch,
+    )
+
+    # 1. Build clean synthetic Dyn4D clip (with valid SO(3) poses + tracks) & verify fail-closed benchmark blocking
+    def _write_synth_dyn4d(root: Path, clip_name: str, n_frames: int = 6) -> None:
+        p4d = root / "point4d_32"
+        trk = p4d / "tracks"
+        p4d.mkdir(parents=True, exist_ok=True)
+        trk.mkdir(parents=True, exist_ok=True)
+        h_r, w_r = 32, 32
+        c2w = np.broadcast_to(np.eye(4, dtype=np.float64), (n_frames, 4, 4)).copy()
+        for t_i in range(n_frames):
+            c2w[t_i, 0, 3] = 0.05 * t_i
+        K_r = np.broadcast_to(
+            np.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+            (n_frames, 3, 3),
+        ).copy()
+        depth_z = np.full((n_frames, h_r, w_r), 2.2, dtype=np.float32)
+        conf = np.full((n_frames, h_r, w_r), 0.9, dtype=np.float32)
+        mask = np.ones((n_frames, h_r, w_r), dtype=bool)
+        pts3d = np.zeros((n_frames, h_r, w_r, 3), dtype=np.float32)
+        pts3d[..., 2] = 2.2
+        rgb = np.full((n_frames, h_r, w_r, 3), 120, dtype=np.uint8)
+        ts = np.linspace(0.0, 0.5, n_frames, dtype=np.float32)
+        np.savez(
+            p4d / f"{clip_name}.npz",
+            depth_z=depth_z,
+            intrinsics=K_r,
+            camera_poses=c2w,
+            conf=conf,
+            mask=mask,
+            pts3d_world=pts3d,
+            timestamps_s=ts,
+            rgb=rgb,
+        )
+        # 2 queries per frame, one static and one moving +0.25m/frame along X
+        q_slots = np.repeat(np.arange(n_frames, dtype=np.int64), 2)
+        q_uv = np.tile(np.array([[8.0, 8.0], [24.0, 24.0]], dtype=np.float32), (n_frames, 1))
+        tracks_w = np.zeros((n_frames, len(q_slots), 3), dtype=np.float32)
+        for q_i in range(len(q_slots)):
+            if q_i % 2 == 1:
+                tracks_w[:, q_i, 0] = np.arange(n_frames, dtype=np.float32) * 0.25
+            tracks_w[:, q_i, 2] = 2.2
+        t_conf = np.full((n_frames, len(q_slots)), 0.95, dtype=np.float32)
+        np.savez(
+            trk / f"{clip_name}.npz",
+            tracks_world=tracks_w,
+            track_confidence=t_conf,
+            query_source_slots=q_slots,
+            query_uv=q_uv,
+        )
+
+    dyn_ok_root = tmp_path / "dyn4d_ok"
+    _write_synth_dyn4d(dyn_ok_root, "custom_clean_dyn_clip_01", n_frames=6)
+    dyn_ds = Dyn4DStage2Dataset(
+        root_dir=dyn_ok_root,
+        num_views=4,
+        grid_h=8,
+        grid_w=8,
+        max_seq_len=32,
+        vocab_size=1024,
+        allow_surrogate_tokenizer=True,
+    )
+    s_dyn = dyn_ds[0]
+    assert bool(s_dyn["has_4d_teacher"].item()) is True
+    assert bool(s_dyn["flow_valid"].any().item()) is True
+    assert bool(s_dyn["has_lm_target"].item()) is False
+    assert bool((s_dyn["labels"] == -100).all().item()) is True
+
+    # Fail-closed check: VSTI-450 / ReSTI ScanNet holdout clip MUST raise PermissionError
+    dyn_bad_root = tmp_path / "dyn4d_bad"
+    _write_synth_dyn4d(dyn_bad_root, "scene0011_00", n_frames=4)
+    with pytest.raises(PermissionError):
+        Dyn4DStage2Dataset(
+            root_dir=dyn_bad_root,
+            num_views=4,
+            grid_h=8,
+            grid_w=8,
+            max_seq_len=32,
+            vocab_size=1024,
+            allow_surrogate_tokenizer=True,
+        )
+
+    # 2. Real /scratch Stage-1B dense mask + Orchard path rebasing + Habitat Multi-FOV + 3-stream collation
+    mask_dir = Path(DEFAULT_STAGE1B_MASK_DIR)
+    hab_dir = Path(DEFAULT_HAB_MULTIFOV_DIR)
+    if mask_dir.is_dir() and hab_dir.is_dir():
+        # Verify Orchard path rebasing by copying first 16 manifest lines + referenced .npz into tmp_path
+        reloc_dir = tmp_path / "relocated_stage1b_masks"
+        (reloc_dir / "masks").mkdir(parents=True, exist_ok=True)
+        src_lines = (mask_dir / "manifest_train.jsonl").read_text(encoding="utf-8").splitlines()[:16]
+        (reloc_dir / "manifest_train.jsonl").write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+        for ln in src_lines:
+            row = json.loads(ln)
+            orig_npz = Path(row["mask_28x28_npz"])
+            dst_npz = reloc_dir / "masks" / orig_npz.name
+            if not dst_npz.exists():
+                shutil.copy2(mask_dir / "masks" / orig_npz.name, dst_npz)
+
+        k1_ds = Stage2SpatialDataset(
+            split="train",
+            num_views=4,
+            grid_h=8,
+            grid_w=8,
+            max_seq_len=32,
+            vocab_size=1024,
+            e05_jsonl=None,
+            max_captures=6,
+            allow_surrogate_tokenizer=True,
+            stage1b_mask_dir=reloc_dir,
+            use_gauge_twins=True,
+        )
+        assert k1_ds.stage1b_mask_stats["enabled"] is True
+        assert int(k1_ds.stage1b_mask_stats["total_rows"]) == len(src_lines)
+        for rows_cf in k1_ds.stage1b_masks_by_cap_frame.values():
+            for ent in rows_cf:
+                assert str(ent["rebased_npz"]).startswith(str(reloc_dir / "masks"))
+
+        hab_ds = HabMultiFovStage2Dataset(
+            root_dir=hab_dir,
+            num_views=4,
+            grid_h=8,
+            grid_w=8,
+            max_seq_len=32,
+            vocab_size=1024,
+            tokenizer=k1_ds.tokenizer,
+            max_clips=6,
+        )
+        assert len(hab_ds) == 6
+        assert all(str(c["scene_id"]) not in R2RCE_VAL_UNSEEN_MP3D_SCENES for c in hab_ds.clips)
+
+        mix_ds = MultiStreamStage2Dataset(
+            k1_ds=k1_ds,
+            hab_ds=hab_ds,
+            dyn4d_ds=dyn_ds,
+            hab_mix_prob=0.25,
+            dyn4d_mix_prob=0.25,
+            seed=42,
+        )
+        assert mix_ds.emit_qmg_schema is True
+        assert hab_ds.emit_qmg_schema is True
+        assert dyn_ds.emit_qmg_schema is True
+
+        s_k1 = k1_ds[0]
+        s_hab = hab_ds[0]
+        s_d4 = dyn_ds[0]
+        collated = collate_stage2_batch([s_k1, s_hab, s_d4])
+        assert tuple(collated["rgb_qwen"].shape) == (3, 4, 3, 128, 128)  # type: ignore[union-attr]
+        assert tuple(collated["qmg_valid"].shape) == (3, 4)  # type: ignore[union-attr]
+        assert collated["has_4d_teacher"].tolist() == [False, False, True]  # type: ignore[union-attr]
+
+        # Verify GaugeTwin QMG transforms (intrinsics invalidates qmg_valid; mirror flips cx & masks; reversal reorders)
+        s_qmg = dict(s_hab)
+        s_qmg["qmg_valid"] = torch.tensor([True, False, True, False], dtype=torch.bool)
+        s_qmg["qmg_box_cxcywh"] = torch.tensor(
+            [[0.2, 0.5, 0.1, 0.1], [0.5, 0.5, 0.1, 0.1], [0.7, 0.4, 0.2, 0.2], [0.5, 0.5, 0.1, 0.1]],
+            dtype=torch.float32,
+        )
+        twin_intr = apply_gauge_twin(s_qmg, mode="intrinsics")
+        assert not bool(twin_intr["qmg_valid"].any().item())  # type: ignore[union-attr]
+        twin_mir = apply_gauge_twin(s_qmg, mode="mirror")
+        assert abs(float(twin_mir["qmg_box_cxcywh"][0, 0].item()) - 0.8) < 1e-5  # type: ignore[index]
+        twin_rev = apply_gauge_twin(s_qmg, mode="reversal")
+        assert twin_rev["qmg_valid"].tolist() == [False, True, False, True]  # type: ignore[union-attr]
+
+
+def test_v11_full_bundle_export_and_offline_cold_reload_exact_parity() -> None:
+    """Full Spatial-V2 v1.1 (`spatial_v2_v1` preset + CLI preset) cold-reloads offline with exact 0.0 parity."""
+    import argparse
+    from spatial_v2.train_stage2 import apply_stage2_cli_preset
+
+    # Verify CLI preset helper leaves `none` untouched and enables full v1.1 stack on `spatial_v2_v1`
+    ns_none = argparse.Namespace(
+        preset="none", frontend="corresp_stem", enable_micro_grounder=False, enable_vision_lora=False,
+        slots_implementation="legacy", enable_se3_relational_slots=False, arm_c_attention_mode="legacy",
+        fast_deltanet_backend="reference", slot_gate_init=0.0, whole_vis_mask_prob=0.0,
+        vla_head_mode="none", canonical_contact=False,
+    )
+    apply_stage2_cli_preset(ns_none)
+    assert ns_none.frontend == "corresp_stem" and ns_none.enable_se3_relational_slots is False and ns_none.slot_gate_init == 0.0
+
+    ns_v1 = argparse.Namespace(
+        preset="spatial_v2_v1", frontend="corresp_stem", enable_micro_grounder=False, enable_vision_lora=False,
+        slots_implementation="legacy", enable_se3_relational_slots=False, arm_c_attention_mode="legacy",
+        fast_deltanet_backend="reference", slot_gate_init=0.0, whole_vis_mask_prob=0.0,
+        vla_head_mode="qwen_oft", canonical_contact=False,
+    )
+    apply_stage2_cli_preset(ns_v1)
+    assert ns_v1.frontend == "arm_c_native" and ns_v1.enable_micro_grounder is True and ns_v1.enable_vision_lora is True
+    assert ns_v1.slots_implementation == "structured_se3" and ns_v1.enable_se3_relational_slots is True
+    assert ns_v1.slot_gate_init == 0.25 and ns_v1.whole_vis_mask_prob == 0.25 and ns_v1.canonical_contact is True
+
+    torch.manual_seed(1106)
+    cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="qwen_oft", tiny=True)
+    model = SpatialV2Stage2Model.from_unified_config(cfg, gradient_checkpointing=False).eval()
+    assert model.enable_relational_slots is True
+    assert model.slot_gate_init == 0.25
+    assert model.whole_vis_mask_prob == 0.25
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=116
+    )
+    proprio = torch.randn(1, 8)
+    gvel = torch.randn(1, 3)
+
+    with torch.no_grad():
+        ref = model(
+            batch["rgb_qwen"],
+            batch["rgb_da3"],
+            batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            proprio=proprio,
+            gripper_vel=gvel,
+            return_logits=True,
+            return_action_distribution=True,
+        )
+    assert ref.logits is not None and ref.geometry is not None and ref.geometry.z_hi is not None
+    assert ref.slots is not None and ref.slots.slot_tokens.shape[1] == 36 and ref.slots.rel_tokens is not None
+    assert ref.micro_grounder_out is not None and ref.action_distribution is not None
+    assert ref.action_distribution.r_target is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "v11_consolidated"
+        udir = Path(td) / "v11_unified"
+        export_consolidated_bundle(bundle_dir=cdir, model=model, is_dist=False, sharding="none", rank=0)
+        model.save_unified_bundle(udir)
+
+        rel_c, _ = cold_load_consolidated_bundle(cdir, device="cpu", dtype=torch.float32, offline=True, verify_sha256=True)
+        rel_u = SpatialV2Stage2Model.load_unified_bundle(udir, device="cpu", param_dtype=torch.float32, strict=True)
+        rel_c.eval()
+        rel_u.eval()
+
+        for rel in (rel_c, rel_u):
+            assert rel.enable_relational_slots is True
+            assert rel.slot_gate_init == 0.25
+            assert rel.whole_vis_mask_prob == 0.25
+            with torch.no_grad():
+                ro = rel(
+                    batch["rgb_qwen"],
+                    batch["rgb_da3"],
+                    batch["input_ids"],
+                    attention_mask=batch["attention_mask"],
+                    prompt_attention_mask=batch["prompt_attention_mask"],
+                    proprio=proprio,
+                    gripper_vel=gvel,
+                    return_logits=True,
+                    return_action_distribution=True,
+                )
+            assert (ro.logits - ref.logits).abs().max().item() == 0.0
+            assert (ro.geometry.z_hi - ref.geometry.z_hi).abs().max().item() == 0.0
+            assert (ro.slots.slot_tokens - ref.slots.slot_tokens).abs().max().item() == 0.0
+            assert (ro.slots.rel_tokens - ref.slots.rel_tokens).abs().max().item() == 0.0
+            assert (ro.micro_grounder_out.presence_logit - ref.micro_grounder_out.presence_logit).abs().max().item() == 0.0
+            assert (ro.action_distribution.actions_mean - ref.action_distribution.actions_mean).abs().max().item() == 0.0
+            assert (ro.action_distribution.r_target - ref.action_distribution.r_target).abs().max().item() == 0.0
+
 

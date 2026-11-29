@@ -115,6 +115,9 @@ class PolicyIPCClient:
         tiny: bool = False,
         device: str = "cuda",
         stderr_log: Optional[Path] = None,
+        spatial_v2_bundle: str = "",
+        fast_deltanet_backend: str = "",
+        action_exit_layer: Optional[int] = None,
     ) -> None:
         self.shm_path = shm_path
         self.image_size = int(image_size)
@@ -141,8 +144,14 @@ class PolicyIPCClient:
         ]
         if tiny:
             cmd.append("--tiny")
+        elif spatial_v2_bundle:
+            cmd.extend(["--spatial-v2-bundle", str(spatial_v2_bundle)])
         else:
             cmd.extend(["--bundle-dir", str(bundle_dir)])
+        if fast_deltanet_backend:
+            cmd.extend(["--fast-deltanet-backend", str(fast_deltanet_backend)])
+        if action_exit_layer is not None:
+            cmd.extend(["--action-exit-layer", str(int(action_exit_layer))])
 
         env = os.environ.copy()
         env["PYTHONPATH"] = worker_pythonpath
@@ -246,6 +255,9 @@ def evaluate_closed_loop(
     worker_python: str = DEFAULT_WORKER_PYTHON,
     tiny: bool = False,
     device: str = "cuda",
+    spatial_v2_bundle: str = "",
+    fast_deltanet_backend: str = "",
+    action_exit_layer: Optional[int] = None,
 ) -> dict:
     from navrun.config import Config
     from navrun.metrics import aggregate, metrics as vln_metrics
@@ -268,6 +280,9 @@ def evaluate_closed_loop(
         tiny=tiny,
         device=device,
         stderr_log=out_dir / "policy_worker.stderr.log",
+        spatial_v2_bundle=spatial_v2_bundle,
+        fast_deltanet_backend=fast_deltanet_backend,
+        action_exit_layer=action_exit_layer,
     )
 
     cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
@@ -460,7 +475,26 @@ def evaluate_closed_loop(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Real closed-loop Habitat R2R-CE evaluator (zero external geometry).")
-    ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy bundle directory")
+    ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy or Spatial-V2 bundle directory")
+    ap.add_argument(
+        "--spatial-v2-bundle",
+        type=str,
+        default="",
+        help="Explicit sealed/exported Spatial-V2 Nav-VLA bundle directory",
+    )
+    ap.add_argument(
+        "--fast-deltanet-backend",
+        type=str,
+        default="",
+        choices=["", "reference", "solve_triangular", "triton_fwdsub"],
+        help="Optional Spatial-V2 inference GatedDeltaNet backend (e.g. triton_fwdsub)",
+    )
+    ap.add_argument(
+        "--action-exit-layer",
+        type=int,
+        default=None,
+        help="Optional Spatial-V2 inference action early-exit layer (e.g. 24)",
+    )
     ap.add_argument("--tiny", action="store_true", help="Use tiny random policy (integration test only)")
     ap.add_argument("--split-key", type=str, default="rand100", choices=sorted(SPLIT_TO_DATASET.keys()))
     ap.add_argument("--split-manifest", type=Path, default=DEFAULT_SPLIT_MANIFEST)
@@ -489,6 +523,9 @@ def main() -> None:
         worker_python=args.worker_python,
         tiny=args.tiny,
         device=args.device,
+        spatial_v2_bundle=args.spatial_v2_bundle,
+        fast_deltanet_backend=args.fast_deltanet_backend,
+        action_exit_layer=args.action_exit_layer,
     )
 
 

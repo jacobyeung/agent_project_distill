@@ -333,6 +333,13 @@ class GeoControlSlotsConfig:
     mahal_gate_sigma: float = 1.8
     lateral_min_sigma: float = 0.06
     presence_tau: float = 0.50
+    # Spatial-V2 v1.1 differentiable SE(3) relational slots + zero-gate trap & WholeVisMask25 controls
+    # (ALL default off/legacy -> 0 extra params, exact 0.0 legacy parity!)
+    enable_relational_slots: bool = False
+    relational_topk_slots: int = 4
+    relational_tau_max: float = 64.0
+    slot_gate_init: float = 0.0
+    whole_vis_mask_prob: float = 0.0
 
 
 @dataclass
@@ -541,13 +548,23 @@ class SpatialV2UnifiedConfig:
         native_spatial_conditioning: bool = False,
         action_exit_layer: Optional[int] = None,
         canonical_contact_conditioning: Optional[bool] = None,
+        enable_relational_slots: bool = True,
+        relational_topk_slots: int = 4,
+        relational_tau_max: float = 64.0,
+        slot_gate_init: float = 0.25,
+        whole_vis_mask_prob: float = 0.25,
     ) -> "SpatialV2UnifiedConfig":
-        """Canonical Spatial-V2 v1.0 recipe enabling all Blue-Sky winners cleanly."""
+        """Canonical Spatial-V2 v1.1 recipe enabling all promoted Blue-Sky winners cleanly."""
         use_canon = (vla_head_mode == "qwen_oft") if canonical_contact_conditioning is None else bool(canonical_contact_conditioning)
         if tiny:
             base = cls.tiny_g0(vla_head_mode=vla_head_mode)
             base.vla_head.canonical_contact_conditioning = use_canon
             base.geo_slots.implementation = "structured_se3"
+            base.geo_slots.enable_relational_slots = bool(enable_relational_slots)
+            base.geo_slots.relational_topk_slots = int(relational_topk_slots)
+            base.geo_slots.relational_tau_max = float(relational_tau_max)
+            base.geo_slots.slot_gate_init = float(slot_gate_init)
+            base.geo_slots.whole_vis_mask_prob = float(whole_vis_mask_prob)
             base.micro_grounder = MicroGrounderConfig(
                 enabled=True,
                 d_model=64,
@@ -597,6 +614,11 @@ class SpatialV2UnifiedConfig:
                 mv_irls_iters=2,
                 mahal_gate_sigma=1.8,
                 lateral_min_sigma=0.06,
+                enable_relational_slots=bool(enable_relational_slots),
+                relational_topk_slots=int(relational_topk_slots),
+                relational_tau_max=float(relational_tau_max),
+                slot_gate_init=float(slot_gate_init),
+                whole_vis_mask_prob=float(whole_vis_mask_prob),
             ),
             micro_grounder=MicroGrounderConfig(
                 enabled=True,

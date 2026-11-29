@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+#SBATCH --account=mt01
+#SBATCH --job-name=a15_cot_apnav2
+#SBATCH --partition=advanced
+#SBATCH --qos=adv_4gpu_qos
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=64
+#SBATCH --mem=480G
+#SBATCH --time=1-00:00:00
+#SBATCH --no-requeue
+#SBATCH --output=/tmp/a15_cot_apnav2_%j.out
+#SBATCH --error=/tmp/a15_cot_apnav2_%j.err
+# ==============================================================================
+# Orchard 4x H100 80GB Launcher for Single-Checkpoint End-to-End Spatial-V2
+# Stage-4b R2R-CE Navigation VLA (PyTorch FSDP2 FP32-master / BF16-compute,
+# 72/72 FP32 GatedDeltaNet + FP32 Arm C geometry & StructuredSE3ControlSlots,
+# FactorizedNavActionHead + 4g+4r causal history + 1/3/2/2 balanced quota +
+# train-only wall-recovery v3 mix + --proprio-mode none).
+#
+# Usage:
+#   GCS_S2_BUNDLE_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/<RUN>/final_bundle \
+#     sbatch orchard_nav_s2_launch.sh [STEPS=2500] [SEED=17]
+# ==============================================================================
+
+set -euo pipefail
+
+STEPS="${1:-2500}"
+SEED="${2:-17}"
+
+NGPUS="${NGPUS:-4}"
+BATCH_SIZE="${BATCH_SIZE:-4}"
+GRAD_ACCUM="${GRAD_ACCUM:-4}"      # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
+HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
+HISTORY_MODE="${HISTORY_MODE:-hybrid_4g4r}"
+IMAGE_SIZE="${IMAGE_SIZE:-256}"
+LM_LR="${LM_LR:-1.5e-5}"
+FRONTEND_LR="${FRONTEND_LR:-5e-5}"
+HEAD_LR="${HEAD_LR:-2e-4}"
+AUX_POLAR_WEIGHT="${AUX_POLAR_WEIGHT:-0.25}"
+BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-1,3,2,2}"
+RECOVERY_MIX_FRAC="${RECOVERY_MIX_FRAC:-0.18}"
+WARMUP_STEPS="${WARMUP_STEPS:-125}"
+ACTION_EXIT_LAYER="${ACTION_EXIT_LAYER:-24}"
+FAST_DELTANET_BACKEND="${FAST_DELTANET_BACKEND:-solve_triangular}"
+INIT_SPATIAL_GATE="${INIT_SPATIAL_GATE:-0.1}"
+
+SHARDS_GCS_URI="${SHARDS_GCS_URI:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_train_10pct_s0.tar.zst}"
+GCS_RECOVERY_TAR="${GCS_RECOVERY_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_wall_recovery_v3.tar.zst}"
+GCS_S2_BUNDLE_URI="${GCS_S2_BUNDLE_URI:-}"
+LOCAL_S2_BUNDLE_DIR="${LOCAL_S2_BUNDLE_DIR:-}"
+
+JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUN_ID="${RUN_ID:-nav_e2e_V2_s2bridge_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+WORK_ROOT="/tmp/a15_nav_s2_${JOB_TAG}"
+CACHE_ROOT="${WORK_ROOT}/cache"
+STAGE_ROOT="${WORK_ROOT}/stage"
+OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
+GCS_DST="${GCS_DST:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/${RUN_ID}}"
+
+mkdir -p "${CACHE_ROOT}" "${STAGE_ROOT}" "${OUT_DIR}"
+
+# 1. Redirect ALL caches & temp dirs to node-local /tmp (zero /home or /project writes)
+export TMPDIR="${CACHE_ROOT}/tmp"
+export XDG_CACHE_HOME="${CACHE_ROOT}/xdg"
+export HF_HOME="${CACHE_ROOT}/hf"
+export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/hf/hub"
+export TORCH_HOME="${CACHE_ROOT}/torch"
+export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
+export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
+export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/project/community/jjyeung/gcloud}"
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export OMP_NUM_THREADS=8
+export NCCL_DEBUG=WARN
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
+
+echo "[$(date -u +%FT%TZ)] Starting Spatial-V2 Stage-4b Nav VLA on $(hostname -s) job=${JOB_TAG} steps=${STEPS} seed=${SEED}"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv
+df -h /tmp
+
+# 2. Enforce >= 250 GiB free on node-local /tmp
+FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
+if [ "${FREE_TMP_GIB:-0}" -lt 250 ]; then
+  echo "FATAL: /tmp has only ${FREE_TMP_GIB} GiB free (< 250 GiB required)" >&2
+  exit 1
+fi
+
+extract_zst_tar() {
+  local archive="$1"
+  local dest="$2"
+  mkdir -p "${dest}"
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -dc "${archive}" | tar -xf - -C "${dest}"
+  else
+    tar --zstd -xf "${archive}" -C "${dest}"
+  fi
+}
+
+# 3. Stage R2R-CE 10% causal trajectory shards on node-local /tmp
+SHARD_DIR="${STAGE_ROOT}/r2rce_train_10pct_s0"
+if [ -n "${LOCAL_SHARD_DIR:-}" ] && [ -f "${LOCAL_SHARD_DIR}/DONE.json" ]; then
+  SHARD_DIR="${LOCAL_SHARD_DIR}"
+elif [ ! -f "${SHARD_DIR}/DONE.json" ]; then
+  echo "[$(date -u +%FT%TZ)] Staging R2R-CE 10% shards from ${SHARDS_GCS_URI} -> ${SHARD_DIR}"
+  gcloud storage cp "${SHARDS_GCS_URI}" "${STAGE_ROOT}/shards.tar.zst"
+  extract_zst_tar "${STAGE_ROOT}/shards.tar.zst" "${SHARD_DIR}"
+fi
+[ -f "${SHARD_DIR}/index.json" ] && [ -f "${SHARD_DIR}/DONE.json" ] || { echo "FATAL: incomplete SHARD_DIR=${SHARD_DIR}" >&2; exit 2; }
+
+# 3b. Stage train-only wall-recovery v3 shards on node-local /tmp
+RECOVERY_DIR="${STAGE_ROOT}/r2rce_wall_recovery_v3"
+if [ -n "${RECOVERY_SHARD_DIR:-}" ] && [ -f "${RECOVERY_SHARD_DIR}/DONE.json" ]; then
+  RECOVERY_DIR="${RECOVERY_SHARD_DIR}"
+elif [ -n "${GCS_RECOVERY_TAR:-}" ] && [ "${GCS_RECOVERY_TAR}" != "none" ]; then
+  echo "[$(date -u +%FT%TZ)] Staging train-only wall-recovery v3 shards from ${GCS_RECOVERY_TAR} -> ${RECOVERY_DIR}"
+  gcloud storage cp "${GCS_RECOVERY_TAR}" "${STAGE_ROOT}/wall_recovery_v3.tar.zst"
+  extract_zst_tar "${STAGE_ROOT}/wall_recovery_v3.tar.zst" "${RECOVERY_DIR}"
+  [ -f "${RECOVERY_DIR}/index.json" ] && [ -f "${RECOVERY_DIR}/DONE.json" ] || { echo "FATAL: incomplete RECOVERY_DIR=${RECOVERY_DIR}" >&2; exit 2; }
+else
+  RECOVERY_DIR=""
+fi
+
+# 4. Stage sealed Spatial-V2 bundle (consolidated OR unified) into node-local /tmp
+S2_BUNDLE_DIR="${STAGE_ROOT}/spatial_v2_sealed_bundle"
+if [ -n "${LOCAL_S2_BUNDLE_DIR}" ] && [ -d "${LOCAL_S2_BUNDLE_DIR}" ]; then
+  S2_BUNDLE_DIR="${LOCAL_S2_BUNDLE_DIR}"
+elif [ -n "${GCS_S2_BUNDLE_URI}" ]; then
+  mkdir -p "${S2_BUNDLE_DIR}"
+  echo "[$(date -u +%FT%TZ)] Staging sealed Spatial-V2 bundle from ${GCS_S2_BUNDLE_URI} -> ${S2_BUNDLE_DIR}"
+  if [[ "${GCS_S2_BUNDLE_URI}" == *.tar.zst ]]; then
+    gcloud storage cp "${GCS_S2_BUNDLE_URI}" "${STAGE_ROOT}/s2_bundle.tar.zst"
+    extract_zst_tar "${STAGE_ROOT}/s2_bundle.tar.zst" "${S2_BUNDLE_DIR}"
+  else
+    gcloud storage cp -r "${GCS_S2_BUNDLE_URI%/}/*" "${S2_BUNDLE_DIR}/"
+  fi
+else
+  echo "FATAL: Must set GCS_S2_BUNDLE_URI=gs://... or LOCAL_S2_BUNDLE_DIR=/path/to/bundle" >&2
+  exit 3
+fi
+
+if [ ! -f "${S2_BUNDLE_DIR}/model_config.json" ] && [ ! -f "${S2_BUNDLE_DIR}/bundle_config.json" ]; then
+  echo "FATAL: Invalid Spatial-V2 bundle at ${S2_BUNDLE_DIR} (missing model_config.json or bundle_config.json)" >&2
+  exit 3
+fi
+
+# 5. Launch 4x H100 FSDP2 training via torchrun
+CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+REPO_ROOT="$(dirname "${CODE_DIR}")"
+export PYTHONPATH="${CODE_DIR}:${REPO_ROOT}:${PYTHONPATH:-}"
+TORCHRUN_BIN="${TORCHRUN_BIN:-$(command -v torchrun)}"
+
+EXTRA_FLAGS=()
+if [ -n "${RECOVERY_DIR:-}" ] && [ -f "${RECOVERY_DIR}/DONE.json" ]; then
+  EXTRA_FLAGS+=(--recovery-shard-dir "${RECOVERY_DIR}" --recovery-mix-frac "${RECOVERY_MIX_FRAC}")
+fi
+if [ -n "${EXCLUDE_SCENES:-}" ]; then
+  EXTRA_FLAGS+=(--exclude-scenes "${EXCLUDE_SCENES}")
+fi
+
+"${TORCHRUN_BIN}" --standalone --nproc_per_node="${NGPUS}" --master_port=29531 \
+  "${CODE_DIR}/train_nav_vla.py" \
+  --arm V2 \
+  --backbone-type spatial_v2 \
+  --spatial-v2-bundle "${S2_BUNDLE_DIR}" \
+  --sharding fsdp2 \
+  --trainable-scope full \
+  --gradient-checkpointing \
+  --shard-dir "${SHARD_DIR}" \
+  --split-manifest "${CODE_DIR}/manifests/r2rce_g4_split_manifest.json" \
+  --out-dir "${OUT_DIR}" \
+  --steps "${STEPS}" \
+  --batch-size "${BATCH_SIZE}" \
+  --grad-accum "${GRAD_ACCUM}" \
+  --history-frames "${HISTORY_FRAMES}" \
+  --history-mode "${HISTORY_MODE}" \
+  --image-size "${IMAGE_SIZE}" \
+  --lm-lr "${LM_LR}" \
+  --frontend-lr "${FRONTEND_LR}" \
+  --head-lr "${HEAD_LR}" \
+  --aux-polar-weight "${AUX_POLAR_WEIGHT}" \
+  --factorized-stop-head \
+  --subgoal-cond-move \
+  --proprio-mode none \
+  --drop-prev-action \
+  --balanced-batch-quota "${BALANCED_BATCH_QUOTA}" \
+  --action-class-weights none \
+  --fast-deltanet-backend "${FAST_DELTANET_BACKEND}" \
+  --action-exit-layer "${ACTION_EXIT_LAYER}" \
+  --init-spatial-gate "${INIT_SPATIAL_GATE}" \
+  "${EXTRA_FLAGS[@]}" \
+  --warmup-steps "${WARMUP_STEPS}" \
+  --verify-cold-reload \
+  --seed "${SEED}"
+
+rc=$?
+
+# 6. Upload consolidated offline Spatial-V2 Nav-VLA bundle + logs to GCS before /tmp teardown
+if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
+  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
+  gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
+  gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
+  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST}"
+fi
+exit "${rc}"

@@ -32,8 +32,27 @@ def emit(payload: Dict[str, object]) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Closed-loop Qwen3.5 Nav VLA policy worker over /dev/shm IPC.")
-    ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy bundle directory")
+    ap = argparse.ArgumentParser(description="Closed-loop Qwen3.5 / Spatial-V2 Nav VLA policy worker over /dev/shm IPC.")
+    ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy or Spatial-V2 bundle directory")
+    ap.add_argument(
+        "--spatial-v2-bundle",
+        type=str,
+        default="",
+        help="Explicit sealed/exported Spatial-V2 Nav-VLA bundle directory (overrides --bundle-dir)",
+    )
+    ap.add_argument(
+        "--fast-deltanet-backend",
+        type=str,
+        default="",
+        choices=["", "reference", "solve_triangular", "triton_fwdsub"],
+        help="Optional Spatial-V2 inference GatedDeltaNet backend override (e.g. triton_fwdsub)",
+    )
+    ap.add_argument(
+        "--action-exit-layer",
+        type=int,
+        default=None,
+        help="Optional Spatial-V2 inference action early-exit layer override (e.g. 24)",
+    )
     ap.add_argument("--tiny", action="store_true", help="Use tiny random policy (unit tests only)")
     ap.add_argument("--shm-path", type=Path, required=True, help="Path to shared uint8 RGB memmap [H,W,3]")
     ap.add_argument("--image-size", type=int, default=256)
@@ -45,15 +64,27 @@ def main() -> None:
     param_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
 
     t0 = time.time()
+    effective_bundle = args.spatial_v2_bundle or args.bundle_dir
     if args.tiny:
         cfg = NavPolicyConfig(arm_name="TINY", image_size=args.image_size, tiny=True)
         policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=param_dtype).to(device)
         fp32_count, _ = policy.verify_fp32_deltanet()
         meta = {"arm": "TINY", "verified_fp32_count": fp32_count}
     else:
-        if not args.bundle_dir:
-            raise ValueError("Must pass --bundle-dir (or --tiny for unit tests).")
-        policy, meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=param_dtype)
+        if not effective_bundle:
+            raise ValueError("Must pass --bundle-dir or --spatial-v2-bundle (or --tiny for unit tests).")
+        from spatial_v2_nav_bridge import is_spatial_v2_bundle, load_any_nav_policy_bundle
+
+        if args.spatial_v2_bundle or is_spatial_v2_bundle(effective_bundle):
+            policy, meta = load_any_nav_policy_bundle(
+                effective_bundle,
+                device=device,
+                param_dtype=param_dtype,
+                fast_deltanet_backend=(args.fast_deltanet_backend or None),  # type: ignore[arg-type]
+                action_exit_layer=args.action_exit_layer,
+            )
+        else:
+            policy, meta = load_nav_policy_bundle(effective_bundle, device=device, param_dtype=param_dtype)
     policy.eval()
 
     img_size = int(policy.cfg.image_size)
@@ -95,6 +126,8 @@ def main() -> None:
             "verified_fp32_count": int(meta.get("verified_fp32_count", 0)),
             "image_size": img_size,
             "history_frames": int(policy.cfg.history_frames),
+            "action_exit_layer": getattr(policy.cfg, "action_exit_layer", None),
+            "fast_deltanet_backend": getattr(policy.cfg, "fast_deltanet_backend", None),
             "load_s": load_s,
             "peak_vram_gib": peak_vram_gib,
         }

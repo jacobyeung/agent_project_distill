@@ -270,10 +270,16 @@ class BalancedQuotaStepSampler(Sampler[int]):
 
 
 def parse_args() -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="Train native end-to-end R2R-CE Qwen3.5 Navigation VLA policy.")
+    ap = argparse.ArgumentParser(description="Train native end-to-end R2R-CE Qwen3.5 / Spatial-V2 Navigation VLA policy.")
     ap.add_argument("--arm", type=str, default="N0", choices=["N0", "N1", "V2"])
     ap.add_argument("--backbone-type", type=str, default="qwen35", choices=["qwen35", "spatial_v2"])
-    ap.add_argument("--init-ckpt", type=str, required=True, help="Local Qwen3.5-9B / step-544 / Spatial-V2 directory")
+    ap.add_argument("--init-ckpt", type=str, default="", help="Local Qwen3.5-9B / step-544 / Spatial-V2 directory")
+    ap.add_argument(
+        "--spatial-v2-bundle",
+        type=str,
+        default="",
+        help="Sealed Spatial-V2 unified or consolidated bundle directory (uses SpatialV2NavPolicy + FactorizedNavActionHead)",
+    )
     ap.add_argument("--shard-dir", type=str, default="", help="Rendered R2R-CE causal shard directory")
     ap.add_argument("--synthetic-data", action="store_true", help="Use SyntheticCausalNavDataset (unit tests only)")
     ap.add_argument("--split-manifest", type=Path, default=DEFAULT_SPLIT_MANIFEST)
@@ -335,6 +341,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--trainable-scope", type=str, default="full", choices=["full", "top_taps", "head_only"])
     ap.add_argument("--gradient-checkpointing", action="store_true")
     ap.add_argument("--lm-lr", type=float, default=2e-5)
+    ap.add_argument("--frontend-lr", type=float, default=5e-5, help="Spatial-V2 Arm C frontend learning rate")
     ap.add_argument("--head-lr", type=float, default=2e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=50)
@@ -345,7 +352,18 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--verify-cold-reload", action="store_true")
     ap.add_argument("--tiny", action="store_true")
 
-    # DeepSpeed ZeRO-3 integration for Orchard 4x H100
+    # Spatial-V2 FSDP2 + serving options (ignored for legacy N0/N1)
+    ap.add_argument("--sharding", type=str, default="none", choices=["none", "fsdp2"])
+    ap.add_argument(
+        "--fast-deltanet-backend",
+        type=str,
+        default="reference",
+        choices=["reference", "solve_triangular", "triton_fwdsub"],
+    )
+    ap.add_argument("--action-exit-layer", type=int, default=24, help="Inference early-exit layer stored in Spatial-V2 bundle")
+    ap.add_argument("--init-spatial-gate", type=float, default=0.1, help="Initial spatial_gate when attaching FactorizedNavActionHead")
+
+    # DeepSpeed ZeRO-3 integration for Orchard 4x H100 (N0/N1)
     ap.add_argument("--deepspeed", type=str, default="", help="Path to DeepSpeed ZeRO-3 JSON config")
     ap.add_argument("--local_rank", type=int, default=-1)
     return ap.parse_args()
@@ -353,18 +371,33 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    use_s2_bridge = bool(args.spatial_v2_bundle) or (args.backbone_type == "spatial_v2")
+    if args.spatial_v2_bundle:
+        args.backbone_type = "spatial_v2"
+        if not args.init_ckpt:
+            args.init_ckpt = args.spatial_v2_bundle
+    if not args.tiny and not args.init_ckpt and not args.spatial_v2_bundle:
+        raise ValueError("Must pass --init-ckpt or --spatial-v2-bundle (or --tiny for unit tests).")
+    if args.sharding == "fsdp2" and args.deepspeed:
+        raise ValueError("Cannot combine --sharding fsdp2 with --deepspeed.")
+    if use_s2_bridge and args.fast_deltanet_backend == "triton_fwdsub":
+        raise ValueError("--fast-deltanet-backend triton_fwdsub is inference-only; use 'reference' or 'solve_triangular' for training.")
+
     use_ds = bool(args.deepspeed)
+    use_fsdp2 = args.sharding == "fsdp2"
 
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(max(args.local_rank, 0))))
     is_main = rank == 0
+    is_dist = world_size > 1
+    initialized_dist_here = False
 
-    seed_everything(args.seed + rank)
+    seed_everything(args.seed)
 
     if torch.cuda.is_available():
-        torch.cuda.set_device(local_rank if world_size > 1 else 0)
-        device = torch.device("cuda", local_rank if world_size > 1 else 0)
+        torch.cuda.set_device(local_rank if is_dist else 0)
+        device = torch.device("cuda", local_rank if is_dist else 0)
     else:
         device = torch.device("cpu")
 
@@ -372,6 +405,10 @@ def main() -> None:
         import deepspeed
 
         deepspeed.init_distributed()
+    elif is_dist and not dist.is_initialized():
+        backend = "nccl" if torch.cuda.is_available() else "gloo"
+        dist.init_process_group(backend=backend)
+        initialized_dist_here = True
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -492,66 +529,130 @@ def main() -> None:
         generator=gen if sampler is None else None,
     )
 
-    # 2. Build policy from frozen-lineage base checkpoint (`N0`, `N1`, or `V2`)
+    # 2. Build policy from frozen-lineage base checkpoint (`N0`, `N1`) or sealed `Spatial-V2` bundle (`V2`)
     effective_proprio_mode = args.proprio_mode
     if args.drop_sim_xy and effective_proprio_mode == "full":
         effective_proprio_mode = "heading_only"
-    param_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
-    cfg = NavPolicyConfig(
-        backbone_type=args.backbone_type,
-        arm_name=args.arm,
-        init_ckpt=args.init_ckpt,
-        tap_layers=DEFAULT_TAP_LAYERS,
-        head_dim=args.head_dim,
-        head_num_heads=args.head_num_heads,
-        head_num_layers=args.head_num_layers,
-        use_aux_polar=not args.no_aux_polar,
-        aux_polar_weight=0.0 if args.no_aux_polar else args.aux_polar_weight,
-        image_size=args.image_size,
-        history_frames=args.history_frames,
-        history_mode=args.history_mode,
-        detach_backbone=False,
-        stop_at_max_tap=True,
-        drop_prev_action=args.drop_prev_action,
-        proprio_mode=effective_proprio_mode,
-        factorized_stop_head=args.factorized_stop_head,
-        subgoal_cond_move=args.subgoal_cond_move,
-        stop_threshold=args.stop_threshold,
-        tiny=args.tiny,
-    )
-    policy = Qwen35NavPolicy.from_backbone(
-        cfg=cfg,
-        param_dtype=param_dtype,
-        gradient_checkpointing=args.gradient_checkpointing,
-    )
-    param_counts = policy.set_trainable_scope(args.trainable_scope)
-    policy.enforce_gated_deltanet_fp32()
-    fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
 
-    param_groups = build_optimizer_param_groups(
-        policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
-    )
+    if use_s2_bridge:
+        from spatial_v2_nav_bridge import SpatialV2NavConfig, SpatialV2NavPolicy
 
-    ds_engine = None
-    optimizer = None
-    if use_ds:
-        import deepspeed
-
-        ds_cfg = json.loads(Path(args.deepspeed).read_text(encoding="utf-8"))
-        ds_cfg["train_micro_batch_size_per_gpu"] = args.batch_size
-        ds_cfg["gradient_accumulation_steps"] = args.grad_accum
-        ds_cfg["train_batch_size"] = args.batch_size * args.grad_accum * world_size
-        ds_cfg["gradient_clipping"] = args.grad_clip
-        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
-        ds_engine, optimizer, _, _ = deepspeed.initialize(
-            model=policy,
-            optimizer=optimizer,
-            config=ds_cfg,
+        effective_proprio_mode = "none"
+        args.factorized_stop_head = True
+        args.subgoal_cond_move = True
+        args.drop_prev_action = True
+        # Under FSDP2, load FP32 master weights so MixedPrecisionPolicy(param_dtype=bf16) keeps exact AdamW updates!
+        param_dtype = torch.float32 if (use_fsdp2 or not torch.cuda.is_available()) else torch.bfloat16
+        s2_bundle_src = args.spatial_v2_bundle or args.init_ckpt
+        s2_cfg = SpatialV2NavConfig(
+            arm_name=args.arm,
+            spatial_v2_bundle=s2_bundle_src,
+            history_frames=args.history_frames,
+            history_mode=args.history_mode,
+            image_size=args.image_size,
+            proprio_mode="none",
+            drop_prev_action=True,
+            factorized_stop_head=True,
+            subgoal_cond_move=True,
+            native_spatial_conditioning=True,
+            use_aux_polar=not args.no_aux_polar,
+            aux_polar_weight=0.0 if args.no_aux_polar else args.aux_polar_weight,
+            stop_threshold=args.stop_threshold,
+            action_exit_layer=args.action_exit_layer,
+            fast_deltanet_backend=args.fast_deltanet_backend,
+            detach_backbone=False,
+            tiny=args.tiny,
         )
-    else:
-        policy.to(device=device)
+        policy, _s2_meta = SpatialV2NavPolicy.from_sealed_bundle(
+            bundle_dir=s2_bundle_src,
+            cfg=s2_cfg,
+            device="cpu" if use_fsdp2 else device,
+            param_dtype=param_dtype,
+            gradient_checkpointing=args.gradient_checkpointing,
+            init_spatial_gate=args.init_spatial_gate,
+            offline=True,
+            verify_sha256=True,
+        )
+        param_counts = policy.set_trainable_scope(args.trainable_scope)
         policy.enforce_gated_deltanet_fp32()
+        fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+        if use_fsdp2:
+            if not is_dist and not dist.is_initialized():
+                raise RuntimeError("--sharding fsdp2 requires distributed launch (torchrun with WORLD_SIZE >= 1).")
+            if device.type == "cuda":
+                policy.to(device=device)
+            policy.apply_fsdp2()
+        else:
+            policy.to(device=device)
+            policy.enforce_gated_deltanet_fp32()
+        # Apply per-rank RNG offset ONLY after identical model construction & FSDP2 sharding
+        seed_everything(args.seed + rank)
+        param_groups = policy.build_optimizer_param_groups(
+            lm_lr=args.lm_lr,
+            frontend_lr=args.frontend_lr,
+            head_lr=args.head_lr,
+            weight_decay=args.weight_decay,
+        )
+        ds_engine = None
         optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
+    else:
+        seed_everything(args.seed + rank)
+        param_dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
+        cfg = NavPolicyConfig(
+            backbone_type=args.backbone_type,
+            arm_name=args.arm,
+            init_ckpt=args.init_ckpt,
+            tap_layers=DEFAULT_TAP_LAYERS,
+            head_dim=args.head_dim,
+            head_num_heads=args.head_num_heads,
+            head_num_layers=args.head_num_layers,
+            use_aux_polar=not args.no_aux_polar,
+            aux_polar_weight=0.0 if args.no_aux_polar else args.aux_polar_weight,
+            image_size=args.image_size,
+            history_frames=args.history_frames,
+            history_mode=args.history_mode,
+            detach_backbone=False,
+            stop_at_max_tap=True,
+            drop_prev_action=args.drop_prev_action,
+            proprio_mode=effective_proprio_mode,
+            factorized_stop_head=args.factorized_stop_head,
+            subgoal_cond_move=args.subgoal_cond_move,
+            stop_threshold=args.stop_threshold,
+            tiny=args.tiny,
+        )
+        policy = Qwen35NavPolicy.from_backbone(
+            cfg=cfg,
+            param_dtype=param_dtype,
+            gradient_checkpointing=args.gradient_checkpointing,
+        )
+        param_counts = policy.set_trainable_scope(args.trainable_scope)
+        policy.enforce_gated_deltanet_fp32()
+        fp32_count, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+
+        param_groups = build_optimizer_param_groups(
+            policy, lm_lr=args.lm_lr, head_lr=args.head_lr, weight_decay=args.weight_decay
+        )
+
+        ds_engine = None
+        optimizer = None
+        if use_ds:
+            import deepspeed
+
+            ds_cfg = json.loads(Path(args.deepspeed).read_text(encoding="utf-8"))
+            ds_cfg["train_micro_batch_size_per_gpu"] = args.batch_size
+            ds_cfg["gradient_accumulation_steps"] = args.grad_accum
+            ds_cfg["train_batch_size"] = args.batch_size * args.grad_accum * world_size
+            ds_cfg["gradient_clipping"] = args.grad_clip
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
+            ds_engine, optimizer, _, _ = deepspeed.initialize(
+                model=policy,
+                optimizer=optimizer,
+                config=ds_cfg,
+            )
+        else:
+            policy.to(device=device)
+            policy.enforce_gated_deltanet_fp32()
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), eps=1e-8)
 
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats(device)
@@ -569,7 +670,9 @@ def main() -> None:
                     "event": "train_start",
                     "arm": args.arm,
                     "backbone_type": args.backbone_type,
+                    "spatial_v2_bundle": args.spatial_v2_bundle or None,
                     "init_ckpt": args.init_ckpt,
+                    "sharding": args.sharding,
                     "trainable_scope": args.trainable_scope,
                     "total_params": param_counts["total_params"],
                     "trainable_params": param_counts["trainable_params"],
@@ -581,6 +684,8 @@ def main() -> None:
                     "proprio_mode": effective_proprio_mode,
                     "factorized_stop_head": bool(args.factorized_stop_head),
                     "subgoal_cond_move": bool(args.subgoal_cond_move),
+                    "action_exit_layer": args.action_exit_layer if use_s2_bridge else None,
+                    "fast_deltanet_backend": args.fast_deltanet_backend if use_s2_bridge else None,
                     "balanced_quota": balanced_quota_info,
                     "stop_oversample": stop_oversample_info,
                     "action_class_weights": action_class_weights_info,
@@ -707,8 +812,14 @@ def main() -> None:
             if not math.isfinite(grad_norm):
                 nonfinite_steps += 1
                 raise RuntimeError(f"Non-finite grad_norm={grad_norm} at step={step}")
+            pre_step_checksums = policy.s2.snapshot_subsystem_checksums() if use_s2_bridge else None
             optimizer.step()
-            policy.enforce_gated_deltanet_fp32()
+            if use_s2_bridge:
+                policy.s2.optimizer_steps = step
+                assert pre_step_checksums is not None
+                policy.s2.record_trained_subsystems_delta(pre_step_checksums, is_dist=is_dist, device=device)
+            if not use_fsdp2:
+                policy.enforce_gated_deltanet_fp32()
         else:
             grad_norm = float(ds_engine.get_global_grad_norm() or 0.0)
 
@@ -743,7 +854,24 @@ def main() -> None:
     # 4. Export consolidated offline single-checkpoint bundle
     final_bundle_dir = args.out_dir / "final_bundle"
     bundle_manifest: Optional[dict] = None
-    if ds_engine is not None:
+    if use_s2_bridge:
+        bundle_manifest = policy.export_consolidated_bundle(
+            final_bundle_dir,
+            metrics=step_logs[-1] if step_logs else {},
+            is_dist=is_dist,
+            sharding=args.sharding,
+            rank=rank,
+            extra_metadata={
+                "arm": args.arm,
+                "steps": args.steps,
+                "trainable_scope": args.trainable_scope,
+                "final_loss": step_logs[-1]["loss"] if step_logs else None,
+            },
+            optimizer_steps=args.steps,
+        )
+        if dist.is_initialized():
+            dist.barrier()
+    elif ds_engine is not None:
         state_dict_16 = ds_engine._zero3_consolidated_16bit_state_dict()
         if is_main and state_dict_16 is not None:
             # Load consolidated weights into CPU copy for clean single-bundle export with fp32 DeltaNet
@@ -782,59 +910,103 @@ def main() -> None:
     # 5. Optional post-export cold-reload numerical parity check (verifies 0-teacher offline reload)
     cold_reload_receipt: Optional[dict] = None
     if is_main and args.verify_cold_reload and ds_engine is None:
-        policy.eval()
-        probe_batch = nav_collate_fn([dataset[0]])
-        with torch.no_grad(), torch.autocast(
-            device_type=device.type,
-            dtype=torch.bfloat16,
-            enabled=(device.type == "cuda"),
-        ):
-            ref_out = policy(
-                rgb_history=probe_batch["rgb_history"],
-                frame_mask=probe_batch["frame_mask"],
-                instructions=probe_batch["instructions"],
-                proprio=probe_batch["proprio"],
-            )
-        ref_logits = ref_out["action_logits"].detach().float().cpu()
-        ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
+        if use_s2_bridge and use_fsdp2:
+            # Under FSDP2, verify isolated offline cold reload cleanly on rank 0 without collective skew
+            from spatial_v2_nav_bridge import SpatialV2NavPolicy
 
-        # Free live training model before cold reload to prove cold start & keep VRAM low
-        del optimizer
-        del policy
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        reloaded, rel_meta = load_nav_policy_bundle(final_bundle_dir, device=device, param_dtype=param_dtype)
-        reloaded.eval()
-        with torch.no_grad(), torch.autocast(
-            device_type=device.type,
-            dtype=torch.bfloat16,
-            enabled=(device.type == "cuda"),
-        ):
-            rel_out = reloaded(
-                rgb_history=probe_batch["rgb_history"],
-                frame_mask=probe_batch["frame_mask"],
-                instructions=probe_batch["instructions"],
-                proprio=probe_batch["proprio"],
+            probe_batch = nav_collate_fn([dataset[0]])
+            reload_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+            reloaded, rel_meta = SpatialV2NavPolicy.load_bundle(
+                final_bundle_dir,
+                device="cpu",
+                param_dtype=torch.float32,
+                offline=True,
+                verify_sha256=True,
             )
-        rel_logits = rel_out["action_logits"].detach().float().cpu()
-        rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
-        logits_max_diff = float((ref_logits - rel_logits).abs().max().item())
-        polar_max_diff = (
-            float((ref_polar - rel_polar).abs().max().item())
-            if (ref_polar is not None and rel_polar is not None)
-            else 0.0
-        )
-        cold_reload_receipt = {
-            "passed": logits_max_diff <= 1e-2 and polar_max_diff <= 1e-2,
-            "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
-            "logits_max_abs_diff": logits_max_diff,
-            "polar_max_abs_diff": polar_max_diff,
-            "ref_logits": ref_logits[0].tolist(),
-            "rel_logits": rel_logits[0].tolist(),
-        }
-        if not cold_reload_receipt["passed"]:
-            raise RuntimeError(f"Cold-reload parity check failed: {cold_reload_receipt}")
+            reloaded.eval()
+            with torch.no_grad():
+                rel_out = reloaded(
+                    rgb_history=probe_batch["rgb_history"],
+                    frame_mask=probe_batch["frame_mask"],
+                    instructions=probe_batch["instructions"],
+                    proprio=probe_batch["proprio"],
+                )
+            rel_logits = rel_out["action_logits"].detach().float().cpu()
+            cold_reload_receipt = {
+                "passed": bool(torch.isfinite(rel_logits).all().item()),
+                "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
+                "offline_cold_reload_only": True,
+                "rel_logits": rel_logits[0].tolist(),
+                "reload_dtype_note": str(reload_dtype),
+            }
+            del reloaded
+            if not cold_reload_receipt["passed"]:
+                raise RuntimeError(f"Cold-reload finiteness check failed: {cold_reload_receipt}")
+        else:
+            policy.eval()
+            probe_batch = nav_collate_fn([dataset[0]])
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                ref_out = policy(
+                    rgb_history=probe_batch["rgb_history"],
+                    frame_mask=probe_batch["frame_mask"],
+                    instructions=probe_batch["instructions"],
+                    proprio=probe_batch["proprio"],
+                )
+            ref_logits = ref_out["action_logits"].detach().float().cpu()
+            ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
+
+            # Free live training model before cold reload to prove cold start & keep VRAM low
+            del optimizer
+            del policy
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            if use_s2_bridge:
+                from spatial_v2_nav_bridge import SpatialV2NavPolicy
+
+                reloaded, rel_meta = SpatialV2NavPolicy.load_bundle(
+                    final_bundle_dir,
+                    device=device,
+                    param_dtype=param_dtype,
+                    offline=True,
+                    verify_sha256=True,
+                )
+            else:
+                reloaded, rel_meta = load_nav_policy_bundle(final_bundle_dir, device=device, param_dtype=param_dtype)
+            reloaded.eval()
+            with torch.no_grad(), torch.autocast(
+                device_type=device.type,
+                dtype=torch.bfloat16,
+                enabled=(device.type == "cuda"),
+            ):
+                rel_out = reloaded(
+                    rgb_history=probe_batch["rgb_history"],
+                    frame_mask=probe_batch["frame_mask"],
+                    instructions=probe_batch["instructions"],
+                    proprio=probe_batch["proprio"],
+                )
+            rel_logits = rel_out["action_logits"].detach().float().cpu()
+            rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
+            logits_max_diff = float((ref_logits - rel_logits).abs().max().item())
+            polar_max_diff = (
+                float((ref_polar - rel_polar).abs().max().item())
+                if (ref_polar is not None and rel_polar is not None)
+                else 0.0
+            )
+            cold_reload_receipt = {
+                "passed": logits_max_diff <= 1e-2 and polar_max_diff <= 1e-2,
+                "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
+                "logits_max_abs_diff": logits_max_diff,
+                "polar_max_abs_diff": polar_max_diff,
+                "ref_logits": ref_logits[0].tolist(),
+                "rel_logits": rel_logits[0].tolist(),
+            }
+            if not cold_reload_receipt["passed"]:
+                raise RuntimeError(f"Cold-reload parity check failed: {cold_reload_receipt}")
 
     if is_main:
         per_class_all = summarize_confusion(conf_all)
@@ -843,13 +1015,16 @@ def main() -> None:
             "status": "TRAIN_COMPLETE",
             "arm": args.arm,
             "backbone_type": args.backbone_type,
+            "spatial_v2_bundle": args.spatial_v2_bundle or None,
             "init_ckpt": args.init_ckpt,
+            "sharding": args.sharding,
             "trainable_scope": args.trainable_scope,
             "steps": args.steps,
             "batch_size": args.batch_size,
             "grad_accum": args.grad_accum,
             "global_batch_size": args.batch_size * args.grad_accum * world_size,
             "lm_lr": args.lm_lr,
+            "frontend_lr": args.frontend_lr if use_s2_bridge else None,
             "head_lr": args.head_lr,
             "aux_polar_weight": 0.0 if args.no_aux_polar else args.aux_polar_weight,
             "history_mode": args.history_mode,
@@ -858,6 +1033,8 @@ def main() -> None:
             "factorized_stop_head": bool(args.factorized_stop_head),
             "subgoal_cond_move": bool(args.subgoal_cond_move),
             "stop_threshold": float(args.stop_threshold),
+            "action_exit_layer": args.action_exit_layer if use_s2_bridge else None,
+            "fast_deltanet_backend": args.fast_deltanet_backend if use_s2_bridge else None,
             "balanced_quota": balanced_quota_info,
             "stop_oversample": stop_oversample_info,
             "action_class_weights": action_class_weights_info,
@@ -888,13 +1065,17 @@ def main() -> None:
             "per_class_metrics_last_quarter": per_class_last_q,
             "elapsed_s": round(time.time() - t_train_start, 2),
             "bundle_dir": str(final_bundle_dir),
-            "bundle_sha256": bundle_manifest["weights_sha256"] if bundle_manifest else None,
-            "bundle_bytes": bundle_manifest["weights_bytes"] if bundle_manifest else None,
+            "bundle_sha256": bundle_manifest.get("weights_sha256") if bundle_manifest else None,
+            "bundle_bytes": bundle_manifest.get("weights_bytes") if bundle_manifest else None,
             "cold_reload_receipt": cold_reload_receipt,
         }
         (args.out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (args.out_dir / "TRAIN_COMPLETE").write_text("ok\n", encoding="utf-8")
         print("[TRAIN_COMPLETE] " + json.dumps(summary, indent=2), flush=True)
+
+    if initialized_dist_here and dist.is_initialized():
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":

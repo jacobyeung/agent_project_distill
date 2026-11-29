@@ -56,10 +56,26 @@ LM_LR="${LM_LR:-1e-5}"
 FRONTEND_LR="${FRONTEND_LR:-5e-5}"
 HEAD_LR="${HEAD_LR:-2e-4}"
 SHARDING="${SHARDING:-fsdp2}"
+PRESET="${PRESET:-spatial_v2_v1}"
 ARM_C_TRUNK_MODE="${ARM_C_TRUNK_MODE:-last4}"
 USE_VLA_AUX="${USE_VLA_AUX:-0}"
 VLA_HEAD_MODE="${VLA_HEAD_MODE:-none}"
 USE_GAUGE_TWINS="${USE_GAUGE_TWINS:-1}"
+QMG_CKPT="${QMG_CKPT:-}"
+GCS_QMG_URI="${GCS_QMG_URI:-}"
+STAGE1B_MASK_DIR="${STAGE1B_MASK_DIR:-}"
+GCS_STAGE1B_MASK_URI="${GCS_STAGE1B_MASK_URI:-}"
+HAB_MULTIFOV_DIR="${HAB_MULTIFOV_DIR:-}"
+GCS_HAB_MULTIFOV_URI="${GCS_HAB_MULTIFOV_URI:-}"
+HAB_MIX_PROB="${HAB_MIX_PROB:-0.20}"
+DYN4D_DIR="${DYN4D_DIR:-}"
+GCS_DYN4D_URI="${GCS_DYN4D_URI:-}"
+DYN4D_MIX_PROB="${DYN4D_MIX_PROB:-0.15}"
+WHOLE_VIS_MASK_PROB="${WHOLE_VIS_MASK_PROB:-}"
+SLOT_GATE_INIT="${SLOT_GATE_INIT:-}"
+QMG_LOSS_WEIGHT="${QMG_LOSS_WEIGHT:-}"
+ZHI_LOSS_WEIGHT="${ZHI_LOSS_WEIGHT:-}"
+CANONICAL_CONTACT="${CANONICAL_CONTACT:-0}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_ID="${RUN_ID:-s2_${FRONTEND}_${JOB_TAG}}"
@@ -135,6 +151,22 @@ if [[ "${STAGE1A_CKPT}" == gs://* ]]; then
   gcloud storage cp "${STAGE1A_CKPT}" "${LOCAL_S1A}"
   STAGE1A_CKPT="${LOCAL_S1A}"
 fi
+if [ -z "${QMG_CKPT}" ] && [ -n "${GCS_QMG_URI}" ]; then
+  QMG_CKPT="${GCS_QMG_URI}"
+fi
+if [[ "${QMG_CKPT}" == gs://* ]]; then
+  if [[ "${QMG_CKPT}" == *.tar* ]]; then
+    LOCAL_QMG_DIR="${STAGE_ROOT}/qmg_ckpt"
+    mkdir -p "${LOCAL_QMG_DIR}"
+    gcloud storage cp "${QMG_CKPT}" "${STAGE_ROOT}/qmg_ckpt.tar"
+    tar xf "${STAGE_ROOT}/qmg_ckpt.tar" -C "${LOCAL_QMG_DIR}"
+    QMG_CKPT="${LOCAL_QMG_DIR}"
+  else
+    LOCAL_QMG="${STAGE_ROOT}/qmg_best_ckpt.pt"
+    gcloud storage cp "${QMG_CKPT}" "${LOCAL_QMG}"
+    QMG_CKPT="${LOCAL_QMG}"
+  fi
+fi
 
 # 6. Stage real K1 training data, exclusions, E05 v2 traces, & optional Stage-1B mask / Dyn4D bundles into /tmp
 if [ -n "${GCS_K1_TAR:-}" ] && [ ! -f "${DATA_ROOT}/.k1_staged" ]; then
@@ -155,17 +187,39 @@ if [ ! -f "${E05_JSONL}" ] && [ -n "${GCS_E05_URI:-}" ]; then
   gcloud storage cp "${GCS_E05_URI}" "${E05_JSONL}"
 fi
 if [ -n "${GCS_STAGE1B_MASK_URI:-}" ]; then
-  STAGE1B_MASK_PATH="${STAGE1B_MASK_PATH:-${DATA_ROOT}/stage1b_mask_targets}"
-  if [ ! -e "${STAGE1B_MASK_PATH}" ]; then
-    mkdir -p "$(dirname "${STAGE1B_MASK_PATH}")"
-    gcloud storage cp -r "${GCS_STAGE1B_MASK_URI}" "${STAGE1B_MASK_PATH}"
+  STAGE1B_MASK_DIR="${STAGE1B_MASK_DIR:-${DATA_ROOT}/stage1b_mask_targets}"
+  if [ ! -e "${STAGE1B_MASK_DIR}" ]; then
+    mkdir -p "${STAGE1B_MASK_DIR}"
+    if [[ "${GCS_STAGE1B_MASK_URI}" == *.tar* ]]; then
+      gcloud storage cp "${GCS_STAGE1B_MASK_URI}" "${STAGE_ROOT}/stage1b_mask_targets.tar"
+      tar xf "${STAGE_ROOT}/stage1b_mask_targets.tar" -C "${STAGE1B_MASK_DIR}" --strip-components=1 || tar xf "${STAGE_ROOT}/stage1b_mask_targets.tar" -C "${STAGE1B_MASK_DIR}"
+    else
+      gcloud storage cp -r "${GCS_STAGE1B_MASK_URI}" "${STAGE1B_MASK_DIR}"
+    fi
+  fi
+fi
+if [ -n "${GCS_HAB_MULTIFOV_URI:-}" ]; then
+  HAB_MULTIFOV_DIR="${HAB_MULTIFOV_DIR:-${DATA_ROOT}/hab_multifov}"
+  if [ ! -e "${HAB_MULTIFOV_DIR}" ]; then
+    mkdir -p "${HAB_MULTIFOV_DIR}"
+    if [[ "${GCS_HAB_MULTIFOV_URI}" == *.tar* ]]; then
+      gcloud storage cp "${GCS_HAB_MULTIFOV_URI}" "${STAGE_ROOT}/hab_multifov.tar"
+      tar xf "${STAGE_ROOT}/hab_multifov.tar" -C "${HAB_MULTIFOV_DIR}" --strip-components=1 || tar xf "${STAGE_ROOT}/hab_multifov.tar" -C "${HAB_MULTIFOV_DIR}"
+    else
+      gcloud storage cp -r "${GCS_HAB_MULTIFOV_URI}" "${HAB_MULTIFOV_DIR}"
+    fi
   fi
 fi
 if [ -n "${GCS_DYN4D_URI:-}" ]; then
-  DYN4D_PATH="${DYN4D_PATH:-${DATA_ROOT}/dyn4d}"
-  if [ ! -e "${DYN4D_PATH}" ]; then
-    mkdir -p "$(dirname "${DYN4D_PATH}")"
-    gcloud storage cp -r "${GCS_DYN4D_URI}" "${DYN4D_PATH}"
+  DYN4D_DIR="${DYN4D_DIR:-${DATA_ROOT}/dyn4d}"
+  if [ ! -e "${DYN4D_DIR}" ]; then
+    mkdir -p "${DYN4D_DIR}"
+    if [[ "${GCS_DYN4D_URI}" == *.tar* ]]; then
+      gcloud storage cp "${GCS_DYN4D_URI}" "${STAGE_ROOT}/dyn4d.tar"
+      tar xf "${STAGE_ROOT}/dyn4d.tar" -C "${DYN4D_DIR}" --strip-components=1 || tar xf "${STAGE_ROOT}/dyn4d.tar" -C "${DYN4D_DIR}"
+    else
+      gcloud storage cp -r "${GCS_DYN4D_URI}" "${DYN4D_DIR}"
+    fi
   fi
 fi
 
@@ -176,7 +230,7 @@ CODE_ROOT="${CODE_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="${CODE_ROOT}:${PYTHONPATH:-}"
 
 # 8. Build fail-closed CLI arguments (NEVER silently omit missing checkpoints or fall back to Trinity paths!)
-EXTRA_ARGS=()
+EXTRA_ARGS=(--preset "${PRESET}")
 if [ "${USE_VLA_AUX}" = "1" ]; then
   EXTRA_ARGS+=(--use-vla-aux --vla-head-mode "${VLA_HEAD_MODE}")
 elif [ "${VLA_HEAD_MODE}" != "none" ]; then
@@ -184,6 +238,28 @@ elif [ "${VLA_HEAD_MODE}" != "none" ]; then
 fi
 if [ "${USE_GAUGE_TWINS}" = "1" ]; then
   EXTRA_ARGS+=(--use-gauge-twins)
+fi
+if [ "${CANONICAL_CONTACT}" = "1" ]; then
+  EXTRA_ARGS+=(--canonical-contact)
+fi
+if [ -n "${WHOLE_VIS_MASK_PROB}" ]; then
+  EXTRA_ARGS+=(--whole-vis-mask-prob "${WHOLE_VIS_MASK_PROB}")
+fi
+if [ -n "${SLOT_GATE_INIT}" ]; then
+  EXTRA_ARGS+=(--slot-gate-init "${SLOT_GATE_INIT}")
+fi
+if [ -n "${QMG_LOSS_WEIGHT}" ]; then
+  EXTRA_ARGS+=(--qmg-loss-weight "${QMG_LOSS_WEIGHT}")
+fi
+if [ -n "${ZHI_LOSS_WEIGHT}" ]; then
+  EXTRA_ARGS+=(--zhi-loss-weight "${ZHI_LOSS_WEIGHT}")
+fi
+if [ -n "${QMG_CKPT}" ]; then
+  if [ ! -e "${QMG_CKPT}" ]; then
+    echo "FATAL: Explicit QMG_CKPT does not exist: ${QMG_CKPT}" >&2
+    exit 1
+  fi
+  EXTRA_ARGS+=(--qmg-ckpt "${QMG_CKPT}")
 fi
 
 if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
@@ -251,6 +327,27 @@ else
   )
   if [ -d "${GT_ROOT}" ]; then
     EXTRA_ARGS+=(--gt-root "${GT_ROOT}")
+  fi
+  if [ -n "${STAGE1B_MASK_DIR}" ]; then
+    if [ ! -e "${STAGE1B_MASK_DIR}" ]; then
+      echo "FATAL: Explicit STAGE1B_MASK_DIR does not exist: ${STAGE1B_MASK_DIR}" >&2
+      exit 1
+    fi
+    EXTRA_ARGS+=(--stage1b-mask-dir "${STAGE1B_MASK_DIR}")
+  fi
+  if [ -n "${HAB_MULTIFOV_DIR}" ]; then
+    if [ ! -d "${HAB_MULTIFOV_DIR}" ]; then
+      echo "FATAL: Explicit HAB_MULTIFOV_DIR does not exist: ${HAB_MULTIFOV_DIR}" >&2
+      exit 1
+    fi
+    EXTRA_ARGS+=(--hab-multifov-dir "${HAB_MULTIFOV_DIR}" --hab-mix-prob "${HAB_MIX_PROB}")
+  fi
+  if [ -n "${DYN4D_DIR}" ]; then
+    if [ ! -d "${DYN4D_DIR}" ]; then
+      echo "FATAL: Explicit DYN4D_DIR does not exist: ${DYN4D_DIR}" >&2
+      exit 1
+    fi
+    EXTRA_ARGS+=(--dyn4d-dir "${DYN4D_DIR}" --dyn4d-mix-prob "${DYN4D_MIX_PROB}")
   fi
 fi
 

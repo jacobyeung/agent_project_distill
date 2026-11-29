@@ -77,6 +77,12 @@ class GeoControlSlotsOutput:
     cov_spatial_3x3: Optional[torch.Tensor] = None  # [B, 31, 3, 3] full SPD spatial extent cov (structured_se3)
     qmg_bridge_out: Optional[object] = None         # QMGSE3BridgeOutput for query-conditioned primary slot
     entity_state: Optional[StructuredEntityState] = None  # Explicit FP32 structured geometric memory
+    # Spatial-V2 v1.1 QueryConditionedSE3RelationalSlots outputs (all None when enable_relational_slots=False)
+    rel_tokens: Optional[torch.Tensor] = None       # [B, 4, slot_dim] relational slot tokens
+    rel_alpha: Optional[torch.Tensor] = None        # [B, 3, 31] sharp role-binding weights
+    rel_beta: Optional[torch.Tensor] = None         # [B, 2, N] camera-binding weights
+    rel_cos_chiral: Optional[torch.Tensor] = None   # [B] gravity-aligned chiral cosine
+    rel_sin_chiral: Optional[torch.Tensor] = None   # [B] gravity-aligned chiral sine (O(3) mirror antisymmetric)
 
 
 class HighResRGBStem(nn.Module):
@@ -742,11 +748,18 @@ class GatedSlotCrossAttention(nn.Module):
         all 32 `GeoControlSlots` and upstream mask sampler, depth/scale, pose, 4D flow, & Arm C tail!
     """
 
-    def __init__(self, lm_hidden_size: int, slot_dim: int, num_heads: int = 8) -> None:
+    def __init__(
+        self,
+        lm_hidden_size: int,
+        slot_dim: int,
+        num_heads: int = 8,
+        gate_init: float = 0.0,
+    ) -> None:
         super().__init__()
         self.lm_hidden_size = int(lm_hidden_size)
         self.slot_dim = int(slot_dim)
         self.num_heads = int(num_heads)
+        self.gate_init = float(gate_init)
         self.head_dim = self.lm_hidden_size // self.num_heads
         if self.head_dim * self.num_heads != self.lm_hidden_size:
             raise ValueError(
@@ -761,8 +774,8 @@ class GatedSlotCrossAttention(nn.Module):
         # Normal init on projections (never double zero-init!)
         nn.init.normal_(self.out_proj.weight, mean=0.0, std=0.02)
 
-        # Single zero-init residual gate (no weight decay)
-        self.slot_gate = nn.Parameter(torch.zeros(1))
+        # Single residual gate (default 0.0 for legacy parity; 0.25 in Spatial-V2 v1.1; no weight decay)
+        self.slot_gate = nn.Parameter(torch.full((1,), self.gate_init))
 
     def no_weight_decay_parameters(self) -> list[nn.Parameter]:
         return [self.slot_gate]
@@ -1550,6 +1563,365 @@ class QMGToSE3SlotBridge(nn.Module):
             )
 
 
+class QueryConditionedSE3RelationalSlots(nn.Module):
+    """Lightweight (<1M-param), 100% differentiable, exact SE(3)-invariant relational slot generator (v1.1).
+
+    Ported from `work_bs4_counterfactual_slots/probe_relational_readout.py` with the sharp top-k
+    entropy fix (`relational_topk_slots=4`, `relational_tau_max=64.0`) and strict FSDP2 1D-parameter
+    and `P0.5` prompt-mask isolation guarantees.
+
+    Produces `4` `RelationalSlotTokens` (`[B, 4, slot_dim]`) appended onto `StructuredSE3ControlSlots`:
+      - Token 0: Gravity-aligned chiral projection (`cos`, `sin`, `proj_fwd`, `proj_right`, `s_face`, `d12`, `d13`, `d23`)
+      - Token 1: Relative camera ΔSE(3) motion (`cos Δyaw`, `sin Δyaw`, `||Δt||`, `log1p||Δt||`, `Δtz`, cam->obj1 range)
+      - Token 2: Pairwise 3D metric distance, surface-gap proxy, and 3D OBB log-extent ratio
+      - Token 3: Differentiable soft category instance count + role-binding confidence / entropy summary
+
+    Exact geometric invariants (computed internally in `torch.float64`):
+      - `< 1e-5` exact invariance under arbitrary gravity-preserving rigid world transforms `(R_z(theta), t_0)`.
+      - Exact `O(3)` gravity-mirror antisymmetry on `sin_chiral` (`(x, y, z) -> (-x, y, z)` flips sign).
+      - Strictly `P0.5` zero gold-answer / padding leakage (exact `0.0` drift when masked tokens mutate).
+    """
+
+    def __init__(
+        self,
+        slot_dim: int = 256,
+        d_prompt_in: Optional[int] = None,
+        d_sem_in: Optional[int] = None,
+        d_model: Optional[int] = None,
+        n_heads: int = 4,
+        relational_topk_slots: int = 4,
+        relational_tau_max: float = 64.0,
+    ) -> None:
+        super().__init__()
+        self.slot_dim = int(slot_dim)
+        self.d_prompt_in = int(d_prompt_in if d_prompt_in is not None else self.slot_dim)
+        self.d_sem_in = int(d_sem_in if d_sem_in is not None else self.slot_dim)
+        d_m = int(d_model if d_model is not None else min(self.slot_dim, 128))
+        eff_heads = int(n_heads)
+        while eff_heads > 1 and (d_m % eff_heads != 0):
+            eff_heads -= 1
+        self.d_model = d_m
+        self.n_heads = eff_heads
+        self.head_dim = self.d_model // self.n_heads
+        self.relational_topk_slots = int(relational_topk_slots)
+        self.relational_tau_max = float(relational_tau_max)
+
+        # Prompt projection + 1-layer prompt context encoder for syntactic role-token localization
+        self.in_txt_norm = RMSNorm(self.d_prompt_in)
+        self.in_txt_proj = nn.Linear(self.d_prompt_in, self.d_model)
+        self.p_norm1 = RMSNorm(self.d_model)
+        self.p_qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
+        self.p_out = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.p_norm2 = RMSNorm(self.d_model)
+        self.p_ffn = nn.Sequential(
+            nn.Linear(self.d_model, self.d_model * 2),
+            nn.GELU(),
+            nn.Linear(self.d_model * 2, self.d_model),
+        )
+        self.p_final_norm = RMSNorm(self.d_model)
+
+        # Semantic cosine matching subspace (strictly SE(3)-invariant!)
+        self.sem_txt_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.sem_obj_proj = nn.Linear(self.d_sem_in, self.d_model, bias=False)
+
+        # Role token attention logits (3 roles: Anchor/Obj1, Ref/Obj2, Target) + facing predictor
+        self.role_tok_head = nn.Linear(self.d_model, 3)
+        self.facing_head = nn.Sequential(nn.Linear(self.d_model, 64), nn.GELU(), nn.Linear(64, 1))
+
+        # SE(3)-invariant temporal/extent/covariance disambiguation bias: [temp(5), cov_inv(4), extent(3)] = 12
+        self.slot_inv_proj = nn.Sequential(nn.Linear(12, 64), nn.GELU(), nn.Linear(64, 64))
+        self.prompt_disambig_proj = nn.Linear(self.d_model, 3 * 64)
+        # All scalar/vector params strictly 1D for FSDP2 compatibility!
+        self.log_tau_sem = nn.Parameter(torch.tensor([2.8, 2.8, 2.8], dtype=torch.float32))
+        self.count_gamma = nn.Parameter(torch.tensor([12.0], dtype=torch.float32))
+        self.count_thresh = nn.Parameter(torch.tensor([0.55], dtype=torch.float32))
+
+        # Camera-pose slot soft binding weights `beta_a, beta_b` (strictly SE(3)-invariant metadata!)
+        # Per-camera invariant input: [is_valid(1), ord_01(1), f_norm(1), start_hint(1), end_hint(1)] = 5
+        self.cam_inv_proj = nn.Sequential(nn.Linear(5, 64), nn.GELU(), nn.Linear(64, 64))
+        self.prompt_cam_proj = nn.Linear(self.d_model, 2 * 64)
+        self.cam_order_bias = nn.Parameter(torch.tensor([4.0, 4.0], dtype=torch.float32))
+
+        # 4 explicit SE(3)-invariant RelationalSlotToken projections -> [B, 4, slot_dim]
+        self.rel_chiral_proj = nn.Sequential(nn.Linear(11, self.slot_dim), nn.GELU(), nn.Linear(self.slot_dim, self.slot_dim))
+        self.rel_motion_proj = nn.Sequential(nn.Linear(10, self.slot_dim), nn.GELU(), nn.Linear(self.slot_dim, self.slot_dim))
+        self.rel_sizedist_proj = nn.Sequential(nn.Linear(16, self.slot_dim), nn.GELU(), nn.Linear(self.slot_dim, self.slot_dim))
+        self.rel_count_proj = nn.Sequential(nn.Linear(10, self.slot_dim), nn.GELU(), nn.Linear(self.slot_dim, self.slot_dim))
+        self.rel_type_emb = nn.Embedding(4, self.slot_dim)
+        self.rel_norm = RMSNorm(self.slot_dim)
+
+    def forward(
+        self,
+        prompt_tokens: torch.Tensor,  # [B, L, d_prompt_in] strictly P0.5 prompt-only
+        prompt_mask: torch.Tensor,    # [B, L] bool
+        obj_pos: torch.Tensor,        # [B, E, 3]
+        obj_extent: torch.Tensor,     # [B, E, 3]
+        obj_cov_inv: torch.Tensor,    # [B, E, 4]
+        obj_temp: torch.Tensor,       # [B, E, 5]
+        obj_sem: torch.Tensor,        # [B, E, d_sem_in]
+        obj_valid: torch.Tensor,      # [B, E] bool
+        cam_pos: torch.Tensor,        # [B, N, 3]
+        cam_fwd_xy: torch.Tensor,     # [B, N, 2]
+        cam_meta: torch.Tensor,       # [B, N, 5]
+        cam_valid: torch.Tensor,      # [B, N] bool
+    ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=prompt_tokens.device.type, enabled=False):
+            bsz, seq_l, _ = prompt_tokens.shape
+            k_ent = obj_pos.shape[1]
+            device = prompt_tokens.device
+
+            # 1. Strictly P0.5-masked prompt contextualization (0.0 drift when masked tokens mutate!)
+            p_valid = prompt_mask.to(device=device).bool()
+            has_tok = p_valid.any(dim=-1, keepdim=True)  # [B, 1]
+            safe_p_valid = p_valid.clone()
+            safe_p_valid[:, 0:1] = safe_p_valid[:, 0:1] | (~has_tok)
+            p_wt = p_valid.float()
+
+            q_in = prompt_tokens.float() * p_wt.unsqueeze(-1)
+            q_txt = self.in_txt_proj(self.in_txt_norm(q_in)) * p_wt.unsqueeze(-1)
+
+            xn = self.p_norm1(q_txt)
+            qkv = self.p_qkv(xn).view(bsz, seq_l, 3, self.n_heads, self.head_dim)
+            q, k, v = [t.transpose(1, 2) for t in qkv.unbind(dim=2)]
+            sa_mask = safe_p_valid.view(bsz, 1, 1, seq_l)
+            attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=sa_mask)
+            h = q_txt + self.p_out(attn_out.transpose(1, 2).contiguous().view(bsz, seq_l, self.d_model))
+            h = h + self.p_ffn(self.p_norm2(h))
+            h = self.p_final_norm(h) * p_wt.unsqueeze(-1)
+
+            h_cls = (h * p_wt.unsqueeze(-1)).sum(dim=1) / p_wt.sum(dim=1, keepdim=True).clamp(min=1.0)
+
+            r_logits = self.role_tok_head(h).transpose(1, 2)  # [B, 3, L]
+            r_logits = r_logits.masked_fill(~safe_p_valid.unsqueeze(1), -1e9)
+            w_role = F.softmax(r_logits, dim=-1) * p_wt.unsqueeze(1)
+            w_role = w_role / w_role.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+            s_face = torch.tanh(self.facing_head(h_cls))  # [B, 1]
+
+            # 2. Sharp role-binding alpha [B, 3, E] using ONLY SE(3)-invariant semantics + slot scalars
+            p_sem = F.normalize(self.sem_txt_proj(h), dim=-1, eps=1e-6)
+            s_sem = F.normalize(self.sem_obj_proj(obj_sem.float()), dim=-1, eps=1e-6)
+            cos_lk = torch.einsum("bld,bed->ble", p_sem, s_sem)
+            sem_score = torch.einsum("brl,ble->bre", w_role, cos_lk)  # [B, 3, E]
+
+            slot_inv = torch.cat([obj_temp.float(), obj_cov_inv.float(), obj_extent.float()], dim=-1)  # [B, E, 12]
+            s_inv_e = self.slot_inv_proj(slot_inv)  # [B, E, 64]
+            p_dis = self.prompt_disambig_proj(h_cls).view(bsz, 3, 64)
+            dis_bias = torch.einsum("brd,bed->bre", p_dis, s_inv_e) / math.sqrt(64.0)
+
+            tau = torch.exp(self.log_tau_sem.float()).clamp(min=2.0, max=float(self.relational_tau_max)).view(1, 3, 1)
+            ov_bool = obj_valid.to(device=device).bool()
+            has_obj = ov_bool.any(dim=-1, keepdim=True)
+            safe_ov = ov_bool.clone()
+            safe_ov[:, 0:1] = safe_ov[:, 0:1] | (~has_obj)
+
+            raw_alpha_logits = (tau * sem_score + dis_bias).masked_fill(~safe_ov.unsqueeze(1), -1e4)
+            # Differentiable top-k binding fix: masks non-top-k background slots to -1e4 before softmax
+            if self.relational_topk_slots > 0 and self.relational_topk_slots < k_ent:
+                k_eff = min(int(self.relational_topk_slots), k_ent)
+                _, topk_idx = torch.topk(raw_alpha_logits, k=k_eff, dim=-1)
+                topk_mask = torch.zeros_like(raw_alpha_logits, dtype=torch.bool)
+                topk_mask.scatter_(-1, topk_idx, True)
+                topk_mask = topk_mask & safe_ov.unsqueeze(1)
+                any_kept = topk_mask.any(dim=-1, keepdim=True)
+                topk_mask = torch.where(any_kept, topk_mask, safe_ov.unsqueeze(1))
+                alpha_logits = raw_alpha_logits.masked_fill(~topk_mask, -1e4)
+            else:
+                alpha_logits = raw_alpha_logits
+            alpha = F.softmax(alpha_logits, dim=-1)  # [B, 3, E]
+
+            # 3. Camera-pose soft binding beta_a, beta_b [B, N] (strictly SE(3)-invariant metadata!)
+            cv_bool = cam_valid.to(device=device).bool()
+            has_cam = cv_bool.any(dim=-1, keepdim=True)
+            safe_cv = cv_bool.clone()
+            safe_cv[:, 0:1] = safe_cv[:, 0:1] | (~has_cam)
+
+            c_inv_e = self.cam_inv_proj(cam_meta.float())  # [B, N, 64]
+            p_cam = self.prompt_cam_proj(h_cls).view(bsz, 2, 64)
+            beta_logits = torch.einsum("bad,bnd->ban", p_cam, c_inv_e) / math.sqrt(64.0)
+            start_hint = cam_meta[..., 3].float()
+            end_hint = cam_meta[..., 4].float()
+            beta_logits = beta_logits + torch.stack(
+                [self.cam_order_bias[0].float() * start_hint, self.cam_order_bias[1].float() * end_hint],
+                dim=1,
+            )
+            beta_logits = beta_logits.masked_fill(~safe_cv.unsqueeze(1), -1e9)
+            beta = F.softmax(beta_logits, dim=-1)  # [B, 2, N]
+            beta_a, beta_b = beta[:, 0, :], beta[:, 1, :]
+
+            # 4. Exact differentiable SE(3)-invariant geometry strictly in float64 -> <1e-5 invariance!
+            mu_d = obj_pos.to(torch.float64)
+            ext_f = obj_extent.float()
+            cpos_d = cam_pos.to(torch.float64)
+            cfwd_d = cam_fwd_xy.to(torch.float64)
+            alpha_d = alpha.to(torch.float64)
+            alpha_d = alpha_d / alpha_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            beta_a_d = beta_a.to(torch.float64)
+            beta_a_d = beta_a_d / beta_a_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            beta_b_d = beta_b.to(torch.float64)
+            beta_b_d = beta_b_d / beta_b_d.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            s_face_d = s_face.to(torch.float64)
+
+            mu_roles = torch.einsum("bre,bed->brd", alpha_d, mu_d)  # [B, 3, 3] fp64
+            ext_roles = torch.einsum("bre,bed->brd", alpha, ext_f)  # [B, 3, 3] fp32
+            mu1, mu2, mu3 = mu_roles[:, 0], mu_roles[:, 1], mu_roles[:, 2]
+            ext1, ext2, ext3 = ext_roles[:, 0], ext_roles[:, 1], ext_roles[:, 2]
+
+            # (a) Signed gravity-aligned chiral projection (+Z gravity: u_right = (u_y, -u_x))
+            h_xy = s_face_d * (mu2[:, :2] - mu1[:, :2])
+            h_norm = torch.sqrt((h_xy * h_xy).sum(dim=-1, keepdim=True) + 1e-6)
+            u_ab = h_xy / h_norm
+            u_right = torch.stack([u_ab[:, 1], -u_ab[:, 0]], dim=-1)
+            d_ac = mu3[:, :2] - mu1[:, :2]
+            d_ac_norm = torch.sqrt((d_ac * d_ac).sum(dim=-1, keepdim=True) + 1e-6)
+            d_ac_hat = d_ac / d_ac_norm
+            proj_fwd = (d_ac * u_ab).sum(dim=-1).float()
+            proj_right = (d_ac * u_right).sum(dim=-1).float()
+            cos_chiral = (d_ac_hat * u_ab).sum(dim=-1).float()
+            sin_chiral = (d_ac_hat * u_right).sum(dim=-1).float()
+
+            # (b) Pairwise 3D metric distances & 3D OBB log-extent ratio
+            d12 = torch.sqrt(((mu2 - mu1) ** 2).sum(dim=-1) + 1e-6).float()
+            d13 = torch.sqrt(((mu3 - mu1) ** 2).sum(dim=-1) + 1e-6).float()
+            d23 = torch.sqrt(((mu3 - mu2) ** 2).sum(dim=-1) + 1e-6).float()
+            dz12 = (mu2[:, 2] - mu1[:, 2]).float()
+            dz13 = (mu3[:, 2] - mu1[:, 2]).float()
+            gap12 = F.softplus(d12 - 0.5 * (ext1[:, 1] + ext2[:, 1]))
+            e1_max = ext1[:, 2].clamp(min=1e-3)
+            e2_max = ext2[:, 2].clamp(min=1e-3)
+            log_size_ratio = torch.log(e2_max / e1_max)
+            size_diff = e2_max - e1_max
+
+            # (c) Relative camera ΔSE(3) displacement & gravity-leveled Δyaw
+            t_a = torch.einsum("bn,bnd->bd", beta_a_d, cpos_d)
+            t_b = torch.einsum("bn,bnd->bd", beta_b_d, cpos_d)
+            dt_cam = t_b - t_a
+            cam_dist = torch.sqrt((dt_cam * dt_cam).sum(dim=-1) + 1e-6).float()
+            cam_horiz = torch.sqrt((dt_cam[:, :2] ** 2).sum(dim=-1) + 1e-6).float()
+            cam_dz = dt_cam[:, 2].float()
+
+            fa_xy_raw = torch.einsum("bn,bnd->bd", beta_a_d, cfwd_d)
+            fb_xy_raw = torch.einsum("bn,bnd->bd", beta_b_d, cfwd_d)
+            fa_xy = fa_xy_raw / torch.sqrt((fa_xy_raw * fa_xy_raw).sum(dim=-1, keepdim=True) + 1e-6)
+            fb_xy = fb_xy_raw / torch.sqrt((fb_xy_raw * fb_xy_raw).sum(dim=-1, keepdim=True) + 1e-6)
+            cos_dyaw = (fa_xy * fb_xy).sum(dim=-1).float()
+            sin_dyaw = (fa_xy[:, 0] * fb_xy[:, 1] - fa_xy[:, 1] * fb_xy[:, 0]).float()
+            dt_fwd_a = (dt_cam[:, :2] * fa_xy).sum(dim=-1).float()
+            dt_left_a = (dt_cam[:, 0] * (-fa_xy[:, 1]) + dt_cam[:, 1] * fa_xy[:, 0]).float()
+            c_to_o1 = mu1 - t_a
+            c_to_o1_horiz = torch.sqrt((c_to_o1[:, :2] ** 2).sum(dim=-1) + 1e-6).float()
+            c_to_o1_dz = c_to_o1[:, 2].float()
+            h_norm_f = h_norm.float()
+
+            # (d) Differentiable soft category instance count & binding entropy summary
+            gamma_c = self.count_gamma[0].float().clamp(min=1.0, max=30.0)
+            thresh_c = self.count_thresh[0].float()
+            match_probs = torch.sigmoid(gamma_c * (sem_score[:, 0, :] - thresh_c))
+            soft_count = (match_probs * ov_bool.float()).sum(dim=-1)
+            max_sem = sem_score.masked_fill(~safe_ov.unsqueeze(1), -1.0).max(dim=-1).values
+            ent_alpha = -(alpha * torch.log(alpha.clamp(min=1e-7))).sum(dim=-1)  # [B, 3]
+            n_valid_norm = ov_bool.float().sum(dim=-1) / float(max(k_ent, 1))
+
+            # 5. Pack 4 explicit SE(3)-invariant relation vectors -> [B, 4, slot_dim]
+            f_chiral = torch.stack(
+                [
+                    cos_chiral,
+                    sin_chiral,
+                    proj_fwd / 5.0,
+                    proj_right / 5.0,
+                    s_face.squeeze(-1),
+                    torch.log1p(d12),
+                    torch.log1p(d13),
+                    torch.log1p(d23),
+                    dz12 / 3.0,
+                    dz13 / 3.0,
+                    (h_norm_f.squeeze(-1) > 0.05).float(),
+                ],
+                dim=-1,
+            )  # [B, 11]
+            f_motion = torch.stack(
+                [
+                    cos_dyaw,
+                    sin_dyaw,
+                    cam_dist / 5.0,
+                    torch.log1p(cam_dist),
+                    cam_horiz / 5.0,
+                    cam_dz / 3.0,
+                    dt_fwd_a / 5.0,
+                    dt_left_a / 5.0,
+                    torch.log1p(c_to_o1_horiz),
+                    c_to_o1_dz / 3.0,
+                ],
+                dim=-1,
+            )  # [B, 10]
+            f_sizedist = torch.cat(
+                [
+                    torch.stack(
+                        [
+                            d12 / 5.0,
+                            torch.log1p(d12),
+                            gap12 / 5.0,
+                            torch.log1p(gap12),
+                            log_size_ratio.clamp(min=-4.0, max=4.0),
+                            size_diff.clamp(min=-3.0, max=3.0),
+                            torch.log1p(e1_max),
+                            torch.log1p(e2_max),
+                            d13 / 5.0,
+                            torch.log1p(d13),
+                        ],
+                        dim=-1,
+                    ),
+                    ext1,
+                    ext2,
+                ],
+                dim=-1,
+            )  # [B, 16]
+            f_count = torch.cat(
+                [
+                    torch.stack(
+                        [
+                            soft_count / 10.0,
+                            torch.log1p(soft_count),
+                            n_valid_norm,
+                            torch.log1p(c_to_o1_horiz),
+                        ],
+                        dim=-1,
+                    ),
+                    max_sem,
+                    ent_alpha / 3.8,
+                ],
+                dim=-1,
+            )  # [B, 10]
+
+            t0 = self.rel_chiral_proj(f_chiral) + self.rel_type_emb.weight[0]
+            t1 = self.rel_motion_proj(f_motion) + self.rel_type_emb.weight[1]
+            t2 = self.rel_sizedist_proj(f_sizedist) + self.rel_type_emb.weight[2]
+            t3 = self.rel_count_proj(f_count) + self.rel_type_emb.weight[3]
+            rel_tokens = self.rel_norm(torch.stack([t0, t1, t2, t3], dim=1))  # [B, 4, slot_dim]
+
+            return {
+                "rel_tokens": rel_tokens,
+                "alpha_logits": alpha_logits,
+                "alpha": alpha,
+                "beta_logits": beta_logits,
+                "beta": beta,
+                "s_face": s_face.squeeze(-1),
+                "cos_chiral": cos_chiral,
+                "sin_chiral": sin_chiral,
+                "proj_fwd": proj_fwd,
+                "proj_right": proj_right,
+                "cos_dyaw": cos_dyaw,
+                "sin_dyaw": sin_dyaw,
+                "log_size_ratio": log_size_ratio,
+                "cam_dist": cam_dist,
+                "d12": d12,
+                "gap12": gap12,
+                "c_to_o1_horiz": c_to_o1_horiz,
+                "soft_count": soft_count,
+                "ent_alpha": ent_alpha,
+            }
+
+
 class StructuredSE3ControlSlots(nn.Module):
     """Spatial-V2 v1.0 Structured SE(3) Control Slots (`implementation='structured_se3'`).
 
@@ -1652,6 +2024,21 @@ class StructuredSE3ControlSlots(nn.Module):
             nn.Linear(self.slot_dim, self.slot_dim),
         )
         self.stream_conf_head = nn.Linear(self.slot_dim, 1)
+
+        # Optional Spatial-V2 v1.1 QueryConditionedSE3RelationalSlots (+4 relational tokens -> 36 slots)
+        self.enable_relational_slots = bool(getattr(cfg, "enable_relational_slots", False))
+        if self.enable_relational_slots:
+            self.relational_slots: Optional[QueryConditionedSE3RelationalSlots] = QueryConditionedSE3RelationalSlots(
+                slot_dim=self.slot_dim,
+                d_prompt_in=self.slot_dim,
+                d_sem_in=self.slot_dim,
+                d_model=min(self.slot_dim, 128),
+                n_heads=min(int(cfg.num_heads), 4),
+                relational_topk_slots=int(getattr(cfg, "relational_topk_slots", 4)),
+                relational_tau_max=float(getattr(cfg, "relational_tau_max", 64.0)),
+            )
+        else:
+            self.relational_slots = None
 
     def _snapshot_fp32(self) -> Dict[str, torch.Tensor]:
         return {k: v.detach().float().clone() for k, v in self.state_dict().items() if torch.is_floating_point(v)}
@@ -1855,18 +2242,24 @@ class StructuredSE3ControlSlots(nn.Module):
         p_feat = self.patch_proj(p_in).reshape(bsz * n_views, h2 * w2, self.slot_dim)
 
         q_base = self.ordinary_queries.expand(bsz, -1, -1)
+        t_proj_for_rel: Optional[torch.Tensor] = None
+        t_mask_for_rel: Optional[torch.Tensor] = None
         if text_embeds is not None:
             t_proj = self.text_norm(self.text_proj(text_embeds.float()))
             if text_attention_mask is not None:
                 tm_bool = text_attention_mask.bool()
+                t_proj = t_proj * tm_bool.unsqueeze(-1).float()
                 has_tok = tm_bool.any(dim=-1, keepdim=True)
                 safe_tm = tm_bool.clone()
                 if not bool(has_tok.all().item()):
                     safe_tm[:, 0:1] = safe_tm[:, 0:1] | (~has_tok)
                 t_attn, _ = self.text_cross_attn(q_base, t_proj, t_proj, key_padding_mask=~safe_tm, need_weights=False)
                 t_attn = t_attn * has_tok.unsqueeze(-1).float()
+                t_mask_for_rel = tm_bool
             else:
                 t_attn, _ = self.text_cross_attn(q_base, t_proj, t_proj, need_weights=False)
+                t_mask_for_rel = torch.ones((bsz, text_embeds.shape[1]), dtype=torch.bool, device=device)
+            t_proj_for_rel = t_proj
             q_base = q_base + t_attn
 
         q_rep = q_base.unsqueeze(1).expand(bsz, n_views, self.num_entities, self.slot_dim).reshape(
@@ -2027,21 +2420,80 @@ class StructuredSE3ControlSlots(nn.Module):
         pos_ref0_causal = torch.einsum("bij,bnkj->bnki", R0, pos_causal) + t0[:, None, None, :]
         pos_ref0_causal = torch.where(base_valid[:, None, None, None], pos_causal, pos_ref0_causal)
 
-        pstat_clip = torch.full((bsz, self.num_entities), 1.0, device=device, dtype=torch.float32)
-        world_disp_4d = torch.zeros((bsz, self.num_entities, self.n_horiz, 3), device=device, dtype=torch.float32)
-        res_rot_flow = torch.zeros((bsz, self.num_entities, self.n_horiz), device=device, dtype=torch.float32)
+        # 5b. Differentiably pool 4D rigidity (`p_stat`) and ego-decoupled 3D flow (`delta_p_obj`)
+        #     through `boxes_all` + `mask_w_all` (ZERO `.detach()`, live gradients into `p_stat` & `delta_p_obj`!)
+        m_sz = mask_w_all.shape[-1]
+        grid_4d = build_differentiable_box_grid(boxes_all, mask_size=m_sz).reshape(
+            bsz * n_views, self.num_entities * m_sz, m_sz, 2
+        )
+        pstat_ch = geo_out.depth_out.p_stat.float().reshape(bsz * n_views, 1, h2, w2)
+        flow_ch = (
+            geo_out.depth_out.delta_p_obj.float()
+            .reshape(bsz * n_views, h2, w2, self.n_horiz * 3)
+            .permute(0, 3, 1, 2)
+        )
+        dyn_map = torch.cat([pstat_ch, flow_ch], dim=1)  # [B*N, 1 + 3*H, H2, W2]
+        sampled_dyn = F.grid_sample(dyn_map, grid_4d, mode="bilinear", padding_mode="border", align_corners=False)
+        sampled_dyn = (
+            sampled_dyn.reshape(bsz, n_views, 1 + self.n_horiz * 3, self.num_entities, m_sz, m_sz)
+            .permute(0, 1, 3, 2, 4, 5)
+            .contiguous()
+        )
+        s_pstat = sampled_dyn[:, :, :, 0:1].clamp(min=0.0, max=1.0)
+        s_flow = sampled_dyn[:, :, :, 1:].reshape(bsz, n_views, self.num_entities, self.n_horiz, 3, m_sz, m_sz)
+
+        w_m = mask_w_all.float().clamp(min=1e-6).unsqueeze(3)  # [B, N, E, 1, M, M]
+        w_m_norm = w_m / w_m.sum(dim=(-2, -1), keepdim=True).clamp(min=1e-6)
+        pstat_view = (w_m_norm * s_pstat).sum(dim=(-2, -1)).squeeze(-1)  # [B, N, E]
+        w_m_flow = w_m_norm.unsqueeze(3)  # [B, N, E, 1, 1, M, M]
+        disp4d_view = (w_m_flow * s_flow).sum(dim=(-2, -1))  # [B, N, E, H, 3]
+        res_flow = s_flow - disp4d_view[..., None, None]
+        res_rot_view = torch.sqrt(
+            (w_m_flow * (res_flow * res_flow)).sum(dim=(-3, -2, -1)).clamp(min=1e-6)
+        )  # [B, N, E, H]
+
+        vw_4d = (visibility_all + 1e-4) * vm_f.unsqueeze(-1)
+        cum_vw_4d = torch.cumsum(vw_4d, dim=1).clamp_min(1e-6)
+        pstat_causal = torch.cumsum(vw_4d * pstat_view, dim=1) / cum_vw_4d
+        disp4d_causal = torch.cumsum(vw_4d[:, :, :, None, None] * disp4d_view, dim=1) / cum_vw_4d[:, :, :, None, None]
+        res_rot_causal = torch.cumsum(vw_4d.unsqueeze(-1) * res_rot_view, dim=1) / cum_vw_4d.unsqueeze(-1)
+
+        if streaming_causal:
+            pstat_clip = pstat_causal[:, -1]
+            world_disp_4d = disp4d_causal[:, -1]
+            res_rot_flow = res_rot_causal[:, -1]
+        else:
+            vw_4d_norm = vw_4d / vw_4d.sum(dim=1, keepdim=True).clamp_min(1e-6)
+            pstat_clip = (vw_4d_norm * pstat_view).sum(dim=1)
+            world_disp_4d = (vw_4d_norm[:, :, :, None, None] * disp4d_view).sum(dim=1)
+            res_rot_flow = (vw_4d_norm.unsqueeze(-1) * res_rot_view).sum(dim=1)
+
+        if world_to_base_T is not None and bool(base_valid.any().item()):
+            Rb_4d = world_to_base_T.float()[:, :3, :3]
+            disp_b = torch.einsum("bij,bkhj->bkhi", Rb_4d, world_disp_4d)
+            world_disp_4d = torch.where(base_valid[:, None, None, None], disp_b, world_disp_4d)
+            disp_cb = torch.einsum("bij,bnkhj->bnkhi", Rb_4d, disp4d_causal)
+            disp4d_causal = torch.where(base_valid[:, None, None, None, None], disp_cb, disp4d_causal)
+
+        # SE(3)-invariant 4D motion magnitude + residual rotation flow (live gradients to BOTH p_stat & delta_p_obj!)
+        flow_cue_clip = torch.sqrt((world_disp_4d * world_disp_4d).sum(dim=-1) + 1e-6) + res_rot_flow
+        flow_cue_causal = torch.sqrt((disp4d_causal * disp4d_causal).sum(dim=-1) + 1e-6) + res_rot_causal
+
         vis_mean_clip = visibility_all.sum(dim=1) / vm_f.sum(dim=1, keepdim=True).clamp(min=1.0)
         vis_mean_causal = torch.cumsum(visibility_all, dim=1) / torch.cumsum(vm_f, dim=1).clamp(min=1.0).unsqueeze(-1)
+
+        cov_inv_clip = cov3_se3_invariants(cov_clip, eps=1e-5)
+        cov_inv_causal = cov3_se3_invariants(cov_causal, eps=1e-5)
 
         geo_inv_clip = torch.cat(
             [
                 pos_ref0_clip.clamp(-20.0, 20.0) / 5.0,
-                cov3_se3_invariants(cov_clip, eps=1e-5),
+                cov_inv_clip,
                 cov3_se3_invariants(cov_sp_clip, eps=1e-5),
                 extent_clip.clamp(0.0, 10.0) / 2.0,
                 vis_mean_clip.unsqueeze(-1),
                 pstat_clip.unsqueeze(-1),
-                res_rot_flow,
+                flow_cue_clip.clamp(0.0, 10.0),
             ],
             dim=-1,
         )
@@ -2055,12 +2507,12 @@ class StructuredSE3ControlSlots(nn.Module):
         geo_inv_causal = torch.cat(
             [
                 pos_ref0_causal.clamp(-20.0, 20.0) / 5.0,
-                cov3_se3_invariants(cov_causal, eps=1e-5),
+                cov_inv_causal,
                 cov3_se3_invariants(cov_sp_causal, eps=1e-5),
                 extent_causal.clamp(0.0, 10.0) / 2.0,
                 vis_mean_causal.unsqueeze(-1),
-                pstat_clip.unsqueeze(1).expand(bsz, n_views, self.num_entities).unsqueeze(-1),
-                res_rot_flow.unsqueeze(1).expand(bsz, n_views, self.num_entities, self.n_horiz),
+                pstat_causal.unsqueeze(-1),
+                flow_cue_causal.clamp(0.0, 10.0),
             ],
             dim=-1,
         )
@@ -2100,9 +2552,129 @@ class StructuredSE3ControlSlots(nn.Module):
                 self.cam_slot_enc(cam_feat_v.sum(dim=1) / vm_f.sum(dim=1, keepdim=True).clamp_min(1.0))
             )
 
-        slot_tokens = torch.cat([cam_slot_clip.unsqueeze(1), ent_slots_clip], dim=1)
-        slot_tokens_per_view = torch.cat([cam_slot_per_view.unsqueeze(2), ent_slots_per_view], dim=2)
+        # 6b. Optional Spatial-V2 v1.1 QueryConditionedSE3RelationalSlots (+4 tokens: 32 -> 36 slots!)
+        rel_tokens_out: Optional[torch.Tensor] = None
+        rel_alpha_out: Optional[torch.Tensor] = None
+        rel_beta_out: Optional[torch.Tensor] = None
+        rel_cos_out: Optional[torch.Tensor] = None
+        rel_sin_out: Optional[torch.Tensor] = None
+        if self.relational_slots is not None:
+            # FP64 camera centers and forward axes in canonical +Z-up world (or robot-base if transformed)
+            R_c2w_d = R_w2c.to(torch.float64).transpose(-1, -2)
+            cam_pos_d = -torch.einsum("bnij,bnj->bni", R_c2w_d, t_w2c.to(torch.float64))
+            cam_fwd_d = R_c2w_d[..., :, 2]  # OpenCV camera +Z axis in world frame
+            if world_to_base_T is not None and bool(base_valid.any().item()):
+                Tb_d = world_to_base_T.to(torch.float64)
+                Rb_d, tb_d = Tb_d[:, :3, :3], Tb_d[:, :3, 3]
+                cam_pos_b = torch.einsum("bij,bnj->bni", Rb_d, cam_pos_d) + tb_d[:, None, :]
+                cam_fwd_b = torch.einsum("bij,bnj->bni", Rb_d, cam_fwd_d)
+                cam_pos_d = torch.where(base_valid[:, None, None], cam_pos_b, cam_pos_d)
+                cam_fwd_d = torch.where(base_valid[:, None, None], cam_fwd_b, cam_fwd_d)
+            cam_pos_f = cam_pos_d.to(torch.float32)
+            cam_fwd_xy_f = cam_fwd_d[..., :2].to(torch.float32)
 
+            # Strictly SE(3)-invariant normalized time & camera metadata
+            if timestamps is not None:
+                ts_raw = timestamps.float()
+                ts_min = torch.where(vm, ts_raw, torch.full_like(ts_raw, 1e9)).min(dim=1, keepdim=True).values
+                ts_max = torch.where(vm, ts_raw, torch.full_like(ts_raw, -1e9)).max(dim=1, keepdim=True).values
+                f_norm = ((ts_raw - ts_min) / (ts_max - ts_min).clamp(min=1e-4)).clamp(0.0, 1.0)
+            else:
+                f_norm = torch.linspace(0.0, 1.0, n_views, device=device, dtype=torch.float32).unsqueeze(0).expand(bsz, -1)
+
+            # Entity temporal/vis/rigidity invariants [B, E, 5] (clip + strictly causal per-view!)
+            vw_rel = (visibility_all + 1e-4) * vm_f.unsqueeze(-1)
+            vw_rel_norm = vw_rel / vw_rel.sum(dim=1, keepdim=True).clamp(min=1e-6)
+            t_mean_clip = (vw_rel_norm * f_norm.unsqueeze(-1)).sum(dim=1)
+            t_var_clip = (vw_rel_norm * (f_norm.unsqueeze(-1) - t_mean_clip.unsqueeze(1)) ** 2).sum(dim=1)
+            t_std_clip = torch.sqrt(t_var_clip + 1e-6)
+            vis_max_clip = (visibility_all * vm_f.unsqueeze(-1)).max(dim=1).values
+            obj_temp_clip = torch.stack(
+                [vis_mean_clip, vis_max_clip, t_mean_clip, t_std_clip, pstat_clip], dim=-1
+            )  # [B, E, 5]
+
+            cum_vw_rel = torch.cumsum(vw_rel, dim=1).clamp(min=1e-6)
+            t_mean_causal = torch.cumsum(vw_rel * f_norm.unsqueeze(-1), dim=1) / cum_vw_rel
+            t_sq_causal = torch.cumsum(vw_rel * (f_norm.unsqueeze(-1) ** 2), dim=1) / cum_vw_rel
+            t_std_causal = torch.sqrt((t_sq_causal - t_mean_causal ** 2).clamp(min=0.0) + 1e-6)
+            vis_max_causal = torch.cummax(visibility_all * vm_f.unsqueeze(-1), dim=1).values
+            obj_temp_causal = torch.stack(
+                [vis_mean_causal, vis_max_causal, t_mean_causal, t_std_causal, pstat_causal], dim=-1
+            )  # [B, N, E, 5]
+
+            # Build ONE batched call [B * (1 + N)] -> slot 0 = clip, slots 1..N = causal prefixes 0..N-1!
+            # Guarantees identical single FSDP2 collective call regardless of streaming_causal / view_mask!
+            if t_proj_for_rel is None or t_mask_for_rel is None:
+                p_tok_rel = torch.zeros((bsz, 1, self.slot_dim), device=device, dtype=torch.float32)
+                p_msk_rel = torch.ones((bsz, 1), device=device, dtype=torch.bool)
+            else:
+                p_tok_rel = t_proj_for_rel
+                p_msk_rel = t_mask_for_rel
+
+            n_cat = 1 + n_views
+            p_tok_cat = p_tok_rel.unsqueeze(1).expand(bsz, n_cat, -1, -1).reshape(bsz * n_cat, p_tok_rel.shape[1], self.slot_dim)
+            p_msk_cat = p_msk_rel.unsqueeze(1).expand(bsz, n_cat, -1).reshape(bsz * n_cat, p_msk_rel.shape[1])
+
+            pos_cat = torch.cat([pos_clip.unsqueeze(1), pos_causal], dim=1).reshape(bsz * n_cat, self.num_entities, 3)
+            ext_cat = torch.cat([extent_clip.unsqueeze(1), extent_causal], dim=1).reshape(bsz * n_cat, self.num_entities, 3)
+            cov_cat = torch.cat([cov_inv_clip.unsqueeze(1), cov_inv_causal], dim=1).reshape(bsz * n_cat, self.num_entities, 4)
+            tmp_cat = torch.cat([obj_temp_clip.unsqueeze(1), obj_temp_causal], dim=1).reshape(bsz * n_cat, self.num_entities, 5)
+            sem_cat = torch.cat([sem_clip.unsqueeze(1), sem_causal], dim=1).reshape(bsz * n_cat, self.num_entities, self.slot_dim)
+            ov_cat = torch.ones((bsz * n_cat, self.num_entities), dtype=torch.bool, device=device)
+
+            # Strictly lower-triangular camera validity for causal prefixes 0..N-1 (no future view leakage!)
+            tril_n = torch.tril(torch.ones((n_views, n_views), dtype=torch.bool, device=device))  # [N, N]
+            cam_valid_causal = vm.unsqueeze(1) & tril_n.unsqueeze(0)  # [B, N, N]
+            cam_valid_all = torch.cat([vm.unsqueeze(1), cam_valid_causal], dim=1)  # [B, 1+N, N]
+
+            # Build per-prefix SE(3)-invariant camera metadata [is_valid, ord_01, f_norm, start_hint, end_hint]
+            cv_f = cam_valid_all.float()
+            cum_ord = torch.cumsum(cv_f, dim=-1) - 1.0  # [B, 1+N, N]
+            cnt_valid = cv_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            ord_01 = torch.where(cnt_valid > 1.0, (cum_ord / (cnt_valid - 1.0).clamp(min=1.0)).clamp(0.0, 1.0), torch.zeros_like(cum_ord))
+            ord_01 = ord_01 * cv_f
+            f_norm_all = f_norm.unsqueeze(1).expand(bsz, n_cat, n_views) * cv_f
+            start_hint_all = cv_f * (1.0 - ord_01)
+            end_hint_all = cv_f * ord_01
+            cam_meta_cat = torch.stack([cv_f, ord_01, f_norm_all, start_hint_all, end_hint_all], dim=-1).reshape(
+                bsz * n_cat, n_views, 5
+            )
+            cam_pos_cat = cam_pos_f.unsqueeze(1).expand(bsz, n_cat, n_views, 3).reshape(bsz * n_cat, n_views, 3)
+            cam_fwd_cat = cam_fwd_xy_f.unsqueeze(1).expand(bsz, n_cat, n_views, 2).reshape(bsz * n_cat, n_views, 2)
+            cam_valid_cat = cam_valid_all.reshape(bsz * n_cat, n_views)
+
+            rel_res = self.relational_slots(
+                prompt_tokens=p_tok_cat,
+                prompt_mask=p_msk_cat,
+                obj_pos=pos_cat,
+                obj_extent=ext_cat,
+                obj_cov_inv=cov_cat,
+                obj_temp=tmp_cat,
+                obj_sem=sem_cat,
+                obj_valid=ov_cat,
+                cam_pos=cam_pos_cat,
+                cam_fwd_xy=cam_fwd_cat,
+                cam_meta=cam_meta_cat,
+                cam_valid=cam_valid_cat,
+            )
+            rel_tok_all = rel_res["rel_tokens"].reshape(bsz, n_cat, 4, self.slot_dim)
+            rel_tok_pv = rel_tok_all[:, 1:, :, :]  # [B, N, 4, slot_dim] strictly causal!
+            clip_idx = n_cat - 1 if streaming_causal else 0
+            rel_tokens_out = rel_tok_all[:, clip_idx, :, :]  # [B, 4, slot_dim]
+            rel_alpha_out = rel_res["alpha"].reshape(bsz, n_cat, 3, self.num_entities)[:, clip_idx]
+            rel_beta_out = rel_res["beta"].reshape(bsz, n_cat, 2, n_views)[:, clip_idx]
+            rel_cos_out = rel_res["cos_chiral"].reshape(bsz, n_cat)[:, clip_idx]
+            rel_sin_out = rel_res["sin_chiral"].reshape(bsz, n_cat)[:, clip_idx]
+
+            slot_tokens = torch.cat([cam_slot_clip.unsqueeze(1), ent_slots_clip, rel_tokens_out], dim=1)  # [B, 36, D]
+            slot_tokens_per_view = torch.cat(
+                [cam_slot_per_view.unsqueeze(2), ent_slots_per_view, rel_tok_pv], dim=2
+            )  # [B, N, 36, D]
+        else:
+            slot_tokens = torch.cat([cam_slot_clip.unsqueeze(1), ent_slots_clip], dim=1)
+            slot_tokens_per_view = torch.cat([cam_slot_per_view.unsqueeze(2), ent_slots_per_view], dim=2)
+
+        n_out_slots = slot_tokens.shape[1]
         new_conf = torch.sigmoid(self.stream_conf_head(slot_tokens))
         if prev_state is not None:
             alpha = torch.sigmoid(
@@ -2112,7 +2684,7 @@ class StructuredSE3ControlSlots(nn.Module):
             )
             slot_tokens = (1.0 - alpha) * prev_state.slot_tokens.float() + alpha * slot_tokens
             p_exp = prev_state.slot_tokens.float().unsqueeze(1).expand_as(slot_tokens_per_view)
-            pc_exp = prev_state.slot_conf.float().unsqueeze(1).expand(bsz, n_views, self.num_slots, 1)
+            pc_exp = prev_state.slot_conf.float().unsqueeze(1).expand(bsz, n_views, n_out_slots, 1)
             new_conf_pv = torch.sigmoid(self.stream_conf_head(slot_tokens_per_view))
             alpha_pv = torch.sigmoid(self.stream_gate(torch.cat([p_exp, slot_tokens_per_view, pc_exp, new_conf_pv], dim=-1)))
             slot_tokens_per_view = (1.0 - alpha_pv) * p_exp + alpha_pv * slot_tokens_per_view
@@ -2171,5 +2743,10 @@ class StructuredSE3ControlSlots(nn.Module):
             cov_spatial_3x3=cov_sp_clip,
             qmg_bridge_out=bridge_out,
             entity_state=entity_state,
+            rel_tokens=rel_tokens_out,
+            rel_alpha=rel_alpha_out,
+            rel_beta=rel_beta_out,
+            rel_cos_chiral=rel_cos_out,
+            rel_sin_chiral=rel_sin_out,
         )
 

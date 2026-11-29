@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -88,7 +89,7 @@ from .geo_heads import (
     unproject_depth,
 )
 from .losses import DecoupledDepthLoss, PoseAnd4DLoss, SpatialForcing2Loss
-from .micro_grounder import QwenMicroGrounder, QwenMicroGrounderOutput
+from .micro_grounder import QwenMicroGrounder, QwenMicroGrounderOutput, compute_micro_grounder_loss
 from .native_depth import NativeGeometryOutput, NativeMetricDepthHead, NativePoseScaleGravityHead
 from .native_slots import (
     GatedSlotCrossAttention,
@@ -97,6 +98,7 @@ from .native_slots import (
     GeoSlotStreamState,
     PerViewLiftOutput,
     QMGSE3BridgeOutput,
+    QueryConditionedSE3RelationalSlots,
     StructuredSE3ControlSlots,
 )
 from .nav_head import FactorizedNavActionHead
@@ -1649,6 +1651,15 @@ class SpatialV2Stage2Model(nn.Module):
         canonical_contact_conditioning: bool = False,
         canonical_pair_consistency_weight: float = 0.35,
         canonical_contact_aux_weight: float = 0.50,
+        # Spatial-V2 v1.1 modular options (ALL default to legacy off -> 0 extra params, exact 0.0 legacy parity!)
+        enable_relational_slots: bool = False,
+        relational_topk_slots: int = 4,
+        relational_tau_max: float = 64.0,
+        slot_gate_init: float = 0.0,
+        whole_vis_mask_prob: float = 0.0,
+        qmg_loss_weight: float = 0.5,
+        zhi_loss_weight: float = 0.3,
+        qmg_ckpt: Optional[str | Path] = None,
     ) -> None:
         super().__init__()
         if frontend not in ("arm_c_native", "corresp_stem", "da3_nested"):
@@ -1698,6 +1709,13 @@ class SpatialV2Stage2Model(nn.Module):
         self.nav_v1_cfg = nav_v1_cfg if nav_v1_cfg is not None else NavV1Config(factorized_stop=False, native_spatial_conditioning=False)
         self.serving_cfg = serving_cfg if serving_cfg is not None else ServingConfig(cuda_graph=False, action_exit_layer=None)
         self.canonical_contact_conditioning = bool(canonical_contact_conditioning)
+        self.enable_relational_slots = bool(enable_relational_slots)
+        self.relational_topk_slots = int(relational_topk_slots)
+        self.relational_tau_max = float(relational_tau_max)
+        self.slot_gate_init = float(slot_gate_init)
+        self.whole_vis_mask_prob = float(whole_vis_mask_prob)
+        self.qmg_loss_weight = float(qmg_loss_weight)
+        self.zhi_loss_weight = float(zhi_loss_weight)
         self._skip_pretrained_load = bool(skip_pretrained_load)
         self.optimizer_steps: int = 0
         self.trained_subsystems: Dict[str, bool] = {
@@ -1741,6 +1759,11 @@ class SpatialV2Stage2Model(nn.Module):
                 flow_horizons=(-1, 1, 4, 16),
                 slot_inject_layers=self.slot_inject_layers,
                 implementation=self.slots_implementation,
+                enable_relational_slots=self.enable_relational_slots,
+                relational_topk_slots=self.relational_topk_slots,
+                relational_tau_max=self.relational_tau_max,
+                slot_gate_init=self.slot_gate_init,
+                whole_vis_mask_prob=self.whole_vis_mask_prob,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -1817,6 +1840,11 @@ class SpatialV2Stage2Model(nn.Module):
                 flow_horizons=(-1, 1, 4, 16),
                 slot_inject_layers=self.slot_inject_layers,
                 implementation=self.slots_implementation,
+                enable_relational_slots=self.enable_relational_slots,
+                relational_topk_slots=self.relational_topk_slots,
+                relational_tau_max=self.relational_tau_max,
+                slot_gate_init=self.slot_gate_init,
+                whole_vis_mask_prob=self.whole_vis_mask_prob,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -1981,7 +2009,7 @@ class SpatialV2Stage2Model(nn.Module):
         else:
             self.micro_grounder = None
 
-        # 4c. Zero-init gated residual slot cross-attention at LLM layers 16 & 24 (`use_geo_slots`)
+        # 4c. Gated residual slot cross-attention at LLM layers 16 & 24 (`use_geo_slots`)
         self.slot_cross_attns = nn.ModuleDict()
         if self.use_geo_slots:
             n_heads_slot = 4 if tiny else 8
@@ -1990,6 +2018,7 @@ class SpatialV2Stage2Model(nn.Module):
                     lm_hidden_size=d_lm,
                     slot_dim=self.geo_slots_cfg.slot_dim,
                     num_heads=n_heads_slot,
+                    gate_init=self.slot_gate_init,
                 )
 
         # 5. Front-End + Intermediate LLM Tap (`16`, `24`) GeoHeads & SpatialForcing^2 Probes
@@ -2060,6 +2089,11 @@ class SpatialV2Stage2Model(nn.Module):
                     f"Explicit stage1a_ckpt path does not exist (refusing silent skip): {stage1a_ckpt!r}"
                 )
             self.load_stage1a_checkpoint(stage1a_ckpt)
+
+        # v1.1: Fail-closed warm-start for QwenMicroGrounder (+ matching vision tail/merger LoRA!)
+        self.qmg_load_manifest: Optional[Dict[str, object]] = None
+        if qmg_ckpt is not None and str(qmg_ckpt) != "":
+            self.qmg_load_manifest = self.load_qmg_checkpoint(qmg_ckpt)
 
         # Cast non-protected submodules to param_dtype if requested while keeping protected tensors strict fp32
         if param_dtype is not None and param_dtype != torch.float32:
@@ -2316,6 +2350,114 @@ class SpatialV2Stage2Model(nn.Module):
         self.frontend.set_gate_zero()
         return loaded, skipped
 
+    def load_qmg_checkpoint(self, ckpt_path: str | Path) -> Dict[str, object]:
+        """Fail-closed warm-start for `self.micro_grounder` (+ matching vision tail & merger LoRA keys).
+
+        Supports both `work_qwen_micro_grounder/runs/ab_640_premerge_lora_last2/` (directory or
+        `best_ckpt.pt` containing `{"model": ..., "last2": ..., "merger": ...}`) and direct
+        `micro_grounder` state dicts, adapting 0-D `sim_logit_scale` -> 1-D `(1,)` cleanly.
+        """
+        if self.micro_grounder is None:
+            raise RuntimeError(
+                "load_qmg_checkpoint requires `micro_grounder` to be enabled (`micro_grounder_cfg.enabled=True`)."
+            )
+        p = Path(ckpt_path)
+        if p.is_dir():
+            cand = p / "best_ckpt.pt"
+            if cand.is_file():
+                p = cand
+        if not p.is_file():
+            raise FileNotFoundError(f"Explicit qmg_ckpt path does not exist (refusing silent skip): {p}")
+
+        raw = torch.load(str(p), map_location="cpu", weights_only=False)
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"Unrecognized QMG checkpoint format at {p}: expected dict, got {type(raw).__name__}")
+
+        if "model" in raw and isinstance(raw["model"], dict):
+            raw_qmg = raw["model"]
+        elif "micro_grounder" in raw and isinstance(raw["micro_grounder"], dict):
+            raw_qmg = raw["micro_grounder"]
+        else:
+            raw_qmg = raw
+
+        target_sd = self.micro_grounder.state_dict()
+        clean_qmg: Dict[str, torch.Tensor] = {}
+        for k, v in raw_qmg.items():
+            if not torch.is_tensor(v):
+                continue
+            nk = k[len("micro_grounder.") :] if k.startswith("micro_grounder.") else k
+            if nk == "sim_logit_scale" and v.ndim == 0 and nk in target_sd and target_sd[nk].ndim == 1:
+                v = v.reshape(1)
+            if nk not in target_sd:
+                raise RuntimeError(
+                    f"Unexpected key {k!r} in qmg_ckpt {p} (refusing silent drop; expected keys like {list(target_sd.keys())[:5]})."
+                )
+            if tuple(v.shape) != tuple(target_sd[nk].shape):
+                raise RuntimeError(
+                    f"Shape mismatch on qmg_ckpt key {nk!r}: ckpt={tuple(v.shape)} != model={tuple(target_sd[nk].shape)}"
+                )
+            clean_qmg[nk] = v.to(dtype=target_sd[nk].dtype)
+
+        missing_qmg = sorted(set(target_sd.keys()) - set(clean_qmg.keys()))
+        if missing_qmg:
+            raise RuntimeError(
+                f"Incomplete qmg_ckpt {p}: missing {len(missing_qmg)} micro_grounder keys ({missing_qmg[:8]})."
+            )
+        self.micro_grounder.load_state_dict(clean_qmg, strict=True)
+
+        # Load matching vision tail (`last2`) & `merger` LoRA weights into `self.lm.model.visual` when present
+        vis_lora_loaded = 0
+        vis_lora_expected = 0
+        visual = getattr(getattr(self.lm, "model", None), "visual", None)
+        vis_params: Dict[str, nn.Parameter] = dict(visual.named_parameters()) if visual is not None else {}
+
+        def _apply_vis_lora_sd(src_sd: Optional[Dict[str, Any]], kind: str) -> Tuple[int, int]:
+            if not isinstance(src_sd, dict):
+                return 0, 0
+            n_exp = 0
+            n_hit = 0
+            for raw_k, val in src_sd.items():
+                if not torch.is_tensor(val) or ("lora_a" not in raw_k and "lora_b" not in raw_k):
+                    continue
+                n_exp += 1
+                if kind == "last2":
+                    m = re.match(r"^block(\d+)\.(.*)$", raw_k)
+                    mapped = f"blocks.{m.group(1)}.{m.group(2)}" if m is not None else raw_k
+                else:
+                    mapped = raw_k if raw_k.startswith("merger.") else f"merger.{raw_k}"
+                cand_keys = [mapped]
+                if mapped.endswith(("lora_a", "lora_b")):
+                    cand_keys.append(f"{mapped}.weight")
+                matched_k = next((ck for ck in cand_keys if ck in vis_params), None)
+                if matched_k is None:
+                    if self.vision_lora_cfg.enabled:
+                        raise RuntimeError(
+                            f"qmg_ckpt {p} contains {kind} LoRA key {raw_k!r} (mapped={cand_keys}) "
+                            "missing from model.lm.model.visual (check vision_lora start_block/end_block/include_merger!)."
+                        )
+                    continue
+                param = vis_params[matched_k]
+                if tuple(val.shape) != tuple(param.shape):
+                    raise RuntimeError(
+                        f"Vision LoRA shape mismatch for {matched_k!r}: ckpt={tuple(val.shape)} != model={tuple(param.shape)}"
+                    )
+                with torch.no_grad():
+                    param.data.copy_(val.to(device=param.device, dtype=param.dtype))
+                n_hit += 1
+            return n_hit, n_exp
+
+        h_l2, e_l2 = _apply_vis_lora_sd(raw.get("last2"), "last2")
+        h_mg, e_mg = _apply_vis_lora_sd(raw.get("merger"), "merger")
+        vis_lora_loaded = h_l2 + h_mg
+        vis_lora_expected = e_l2 + e_mg
+
+        return {
+            "source_ckpt": str(p),
+            "qmg_keys_loaded": len(clean_qmg),
+            "vision_lora_keys_loaded": vis_lora_loaded,
+            "vision_lora_keys_in_ckpt": vis_lora_expected,
+        }
+
     def train(self, mode: bool = True) -> "SpatialV2Stage2Model":
         super().train(mode)
         # Critical fix from launch_orchard_vla_testl: explicitly force Qwen3_5TextModel & its layers
@@ -2358,8 +2500,9 @@ class SpatialV2Stage2Model(nn.Module):
                 "slot_conf": None,
                 "slot_tokens": None,
             }
-        slot_tokens_ent = slots_out.slot_tokens[:, 1:, :]  # [B, E, S] (skip slot 0 camera summary)
         slot_pos_base = slots_out.center_3d                # [B, E, 3] (already in robot-base frame when base_valid)
+        n_ent = int(slot_pos_base.shape[1])
+        slot_tokens_ent = slots_out.slot_tokens[:, 1 : 1 + n_ent, :]  # [B, E, S] (skip slot 0 cam & optional 4 rel slots)
         if slots_out.cov_3x3 is not None:
             trace_mean = (
                 slots_out.cov_3x3[..., 0, 0] + slots_out.cov_3x3[..., 1, 1] + slots_out.cov_3x3[..., 2, 2]
@@ -2622,6 +2765,14 @@ class SpatialV2Stage2Model(nn.Module):
         l_vis = n_views * hm * wm
         vis_flat = vis_fused.reshape(bsz, l_vis, self.cfg.hidden_size)
 
+        # WholeVisMask25 (v1.1): ONLY active in train() when whole_vis_mask_prob > 0.0 (STRICTLY off in eval()!).
+        # Independently per sample zeroes the visual prefix entering LLM L0 via FSDP2-safe `* keep_vis`
+        # while keeping StructuredSE3ControlSlots + QueryConditionedSE3RelationalSlots 100% live at L16/L24!
+        if self.training and self.whole_vis_mask_prob > 0.0:
+            drop_vis = torch.rand((bsz,), device=vis_flat.device) < float(self.whole_vis_mask_prob)
+            keep_vis = (~drop_vis).to(vis_flat.dtype).view(bsz, 1, 1)
+            vis_flat = vis_flat * keep_vis
+
         # 3. Concatenate visual prefix embeddings + text embeddings for Qwen3.5 language model
         inputs_embeds = torch.cat([vis_flat, text_embeds.to(vis_flat.dtype)], dim=1)
 
@@ -2678,6 +2829,7 @@ class SpatialV2Stage2Model(nn.Module):
         captured_taps: Dict[int, torch.Tensor] = {}
         slots_out = front_out.slots_out
         qmg_out: Optional[QwenMicroGrounderOutput] = None
+        qmg_sup_out: Optional[QwenMicroGrounderOutput] = None
         grounding_lid = int(self.micro_grounder_cfg.grounding_lm_layer)
         vis_per_view = hm * wm
 
@@ -2738,6 +2890,43 @@ class SpatialV2Stage2Model(nn.Module):
                     view_mask=vm_bool,
                     use_checkpoint=bool(self.gradient_checkpointing and self.training),
                 )
+                # Auxiliary direct QMG supervision branch (v1.1): gated strictly on schema presence
+                # (`"qmg_valid" in batch`, NEVER on `qmg_valid.any()`) so ALL FSDP2 ranks execute
+                # the exact same collective sequence even when ranks have asymmetric `qmg_valid`!
+                # GT boxes NEVER enter slots or actions; gold QA answer tokens NEVER enter QMG!
+                if batch is not None and "qmg_valid" in batch:
+                    qmg_gt_b = batch["qmg_box_cxcywh"].to(device=device)
+                    if qmg_gt_b.ndim == 3:
+                        qmg_gt_b = qmg_gt_b.unsqueeze(2)
+                    if "qmg_query_ids" in batch and "qmg_query_mask" in batch:
+                        q_ids = batch["qmg_query_ids"].to(device=device, dtype=torch.long)
+                        q_msk = batch["qmg_query_mask"].to(device=device).bool()
+                        q_emb = self.lm.model.language_model.embed_tokens(q_ids) * q_msk.unsqueeze(-1).to(text_embeds.dtype)
+                        qmg_sup_out = self.micro_grounder(
+                            vis_pre=vis_feats.x26norm,
+                            text_tokens=q_emb,
+                            text_mask=q_msk,
+                            vis_mid=vis_feats.x17,
+                            vis_merged=vis_base_2d,
+                            rgb_hr=rgb_qwen_in,
+                            text_tokens_aux=q_emb,
+                            view_mask=vm_bool,
+                            gt_boxes_cxcywh=qmg_gt_b,
+                            use_checkpoint=bool(self.gradient_checkpointing and self.training),
+                        )
+                    else:
+                        qmg_sup_out = self.micro_grounder(
+                            vis_pre=vis_feats.x26norm,
+                            text_tokens=slot_text_embeds,
+                            text_mask=slot_text_mask,
+                            vis_mid=vis_feats.x17,
+                            vis_merged=vis_base_2d,
+                            rgb_hr=rgb_qwen_in,
+                            text_tokens_aux=l8_prompt_tokens,
+                            view_mask=vm_bool,
+                            gt_boxes_cxcywh=qmg_gt_b,
+                            use_checkpoint=bool(self.gradient_checkpointing and self.training),
+                        )
                 if isinstance(self.frontend, ArmCNativeFrontend) and defer_slots:
                     assert front_out.trunk_out is not None and front_out.native_geo is not None
                     eff_attn_mode = (
@@ -2749,7 +2938,7 @@ class SpatialV2Stage2Model(nn.Module):
                         trunk_out=front_out.trunk_out,
                         geo_out=front_out.native_geo,
                         viewset=viewset,
-                        text_embeds=slot_text_embeds,
+                        text_embeds=l8_prompt_tokens,
                         text_attention_mask=slot_text_mask,
                         world_to_base_T=world_to_base_T,
                         base_transform_valid=base_transform_valid,
@@ -2930,6 +3119,7 @@ class SpatialV2Stage2Model(nn.Module):
                 proprio=proprio,
                 gripper_vel=gripper_vel,
                 t_goal=t_goal,
+                qmg_sup_out=qmg_sup_out,
             )
             return out, loss, loss_dict
 
@@ -3091,6 +3281,86 @@ class SpatialV2Stage2Model(nn.Module):
             t_goal[:, :3, 3] = tap24_out.pose_out.trans_canon[:, -1]
         return vla_taps, geo_toks, t_goal, flow_mem_mask
 
+    @staticmethod
+    def _compute_zhi_loss(
+        z_hi: torch.Tensor,
+        depth_gt: torch.Tensor,
+        depth_valid: torch.Tensor,
+        view_mask: torch.Tensor,
+        metric_scale_locked: Optional[torch.Tensor] = None,
+        depth_gt_hi: Optional[torch.Tensor] = None,
+        depth_valid_hi: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """280x280 DualDPT-guided native metric + per-view SI log-L1 loss on `out.geometry.z_hi` (v1.1)."""
+        bsz, n_views, h_hi, w_hi = z_hi.shape
+        device = z_hi.device
+
+        if (
+            depth_gt_hi is not None
+            and depth_valid_hi is not None
+            and tuple(depth_gt_hi.shape[-2:]) == (h_hi, w_hi)
+        ):
+            d_hi_raw = depth_gt_hi.to(device=device).float()
+            v_hi_raw = depth_valid_hi.to(device=device).bool()
+        else:
+            d_clean = torch.nan_to_num(depth_gt.to(device=device).float(), nan=0.0, posinf=0.0, neginf=0.0)
+            v_src = depth_valid.to(device=device).bool() & torch.isfinite(depth_gt.to(device=device))
+            d_clean = torch.where(v_src, d_clean, torch.zeros_like(d_clean))
+            d_hi_raw = F.interpolate(
+                d_clean.reshape(bsz * n_views, 1, d_clean.shape[-2], d_clean.shape[-1]),
+                size=(h_hi, w_hi),
+                mode="nearest",
+            ).reshape(bsz, n_views, h_hi, w_hi)
+            v_hi_raw = (
+                F.interpolate(
+                    v_src.float().reshape(bsz * n_views, 1, v_src.shape[-2], v_src.shape[-1]),
+                    size=(h_hi, w_hi),
+                    mode="nearest",
+                ).reshape(bsz, n_views, h_hi, w_hi)
+                > 0.5
+            )
+
+        vm_hi = view_mask.to(device=device).bool()[:, :, None, None]
+        gt_valid_hi = v_hi_raw & vm_hi & torch.isfinite(d_hi_raw) & (d_hi_raw > 0.05) & (d_hi_raw < 25.0)
+        if not bool(gt_valid_hi.any().item()):
+            return z_hi.float().sum() * 0.0
+
+        m = gt_valid_hi.float()
+        m_sum = m.sum(dim=(1, 2, 3))  # [B]
+        b_has = (m_sum >= 1.0).float()
+        safe_gt = torch.where(
+            gt_valid_hi,
+            torch.nan_to_num(d_hi_raw, nan=1.0, posinf=1.0, neginf=1.0).clamp(min=0.05, max=25.0),
+            torch.ones_like(d_hi_raw),
+        )
+        log_gt = torch.log(safe_gt)
+        z_pred = z_hi.float().clamp(min=0.05, max=25.0)
+        log_zh = torch.log(z_pred)
+
+        diff = (log_zh - log_gt) * m
+        if metric_scale_locked is not None:
+            msl = metric_scale_locked.to(device=device).float().reshape(bsz)
+        else:
+            msl = torch.ones((bsz,), device=device, dtype=torch.float32)
+        b_metric_w = b_has * msl
+        b_metric_den = b_metric_w.sum().clamp_min(1.0)
+
+        l_log = ((diff.abs().sum(dim=(1, 2, 3)) / m_sum.clamp_min(1.0)) * b_metric_w).sum() / b_metric_den
+
+        v_sum = m.sum(dim=(2, 3))  # [B, N]
+        v_has = (v_sum >= 4.0).float()
+        v_mean = diff.sum(dim=(2, 3)) / v_sum.clamp_min(1.0)  # [B, N]
+        v_metric_w = v_has * msl[:, None]
+        l_vscale = (v_mean.abs() * v_metric_w).sum() / v_metric_w.sum().clamp_min(1.0)
+
+        si_diff = (diff - v_mean[:, :, None, None]) * m
+        l_si = ((si_diff.abs().sum(dim=(2, 3)) / v_sum.clamp_min(1.0)) * v_has).sum() / v_has.sum().clamp_min(1.0)
+
+        absrel_pix = ((z_pred - safe_gt).abs() / safe_gt.clamp_min(0.10)) * m
+        l_ar = ((absrel_pix.sum(dim=(1, 2, 3)) / m_sum.clamp_min(1.0)) * b_metric_w).sum() / b_metric_den
+
+        return 0.25 * (1.5 * l_log + 1.5 * l_vscale + 2.0 * l_si + 1.0 * l_ar) + z_hi.float().sum() * 0.0
+
     def compute_joint_loss(
         self,
         out: Stage2ForwardOutput,
@@ -3106,6 +3376,7 @@ class SpatialV2Stage2Model(nn.Module):
         proprio: Optional[torch.Tensor] = None,
         gripper_vel: Optional[torch.Tensor] = None,
         t_goal: Optional[torch.Tensor] = None,
+        qmg_sup_out: Optional[QwenMicroGrounderOutput] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         metrics: Dict[str, torch.Tensor] = {}
         device = last_hidden.device
@@ -3370,11 +3641,66 @@ class SpatialV2Stage2Model(nn.Module):
                         ) * 0.0
         metrics["l_vla_aux"] = l_vla.detach()
 
+        # 5. L_zhi: Direct 280x280 DualDPT-guided native metric + SI log-L1 depth loss (v1.1)
+        if (
+            self.zhi_loss_weight > 0.0
+            and out.geometry is not None
+            and out.geometry.z_hi is not None
+            and batch is not None
+            and "depth_gt" in batch
+            and "depth_valid" in batch
+        ):
+            l_zhi = self._compute_zhi_loss(
+                z_hi=out.geometry.z_hi,
+                depth_gt=batch["depth_gt"],
+                depth_valid=batch["depth_valid"],
+                view_mask=view_mask,
+                metric_scale_locked=batch.get("metric_scale_locked"),
+                depth_gt_hi=batch.get("depth_gt_hi"),
+                depth_valid_hi=batch.get("depth_valid_hi"),
+            )
+        else:
+            l_zhi = last_hidden.new_zeros((), dtype=torch.float32)
+        metrics["l_zhi"] = l_zhi.detach()
+
+        # 6. L_qmg: Direct QwenMicroGrounder supervision loss (v1.1, FSDP2-safe zero-masked branch when inactive!)
+        if self.micro_grounder is not None and out.micro_grounder_out is not None:
+            mg_anchor = (
+                out.micro_grounder_out.hm_logits.float().sum()
+                + out.micro_grounder_out.ltrb_map.float().sum()
+                + out.micro_grounder_out.coarse_mask_logits.float().sum()
+                + out.micro_grounder_out.presence_logit.float().sum()
+                + out.micro_grounder_out.topk_boxes_xyxy.float().sum()
+                + out.micro_grounder_out.topk_mask_logits_28.float().sum()
+            ) * 0.0
+            if batch is not None and "qmg_valid" in batch and qmg_sup_out is not None:
+                qmg_losses = compute_micro_grounder_loss(
+                    qmg_sup_out,
+                    is_present=batch["qmg_is_present"],
+                    gt_boxes_cxcywh=batch["qmg_box_cxcywh"],
+                    gt_mask_28=batch["qmg_mask_28"],
+                    gt_mask_56=batch.get("qmg_mask_56"),
+                    qmg_valid=batch["qmg_valid"],
+                    is_micro=batch.get("qmg_is_micro"),
+                )
+                l_qmg = qmg_losses["loss"] + mg_anchor
+                metrics["qmg_hm"] = qmg_losses["loss_hm"]
+                metrics["qmg_box"] = qmg_losses["loss_box"]
+                metrics["qmg_pres"] = qmg_losses["loss_pres"]
+                metrics["qmg_mask28"] = qmg_losses["loss_mask28"]
+            else:
+                l_qmg = mg_anchor
+        else:
+            l_qmg = last_hidden.new_zeros((), dtype=torch.float32)
+        metrics["l_qmg"] = l_qmg.detach()
+
         total_loss = (
             self.lm_loss_weight * l_lm
             + self.geo_loss_weight * l_geo
             + self.sf2_loss_weight * l_sf2
             + (self.vla_loss_weight * l_vla if self.use_vla_aux else 0.0)
+            + (self.zhi_loss_weight * l_zhi if self.zhi_loss_weight > 0.0 else 0.0)
+            + (self.qmg_loss_weight * l_qmg if self.micro_grounder is not None else 0.0)
         )
         metrics["total_loss"] = total_loss.detach()
         metrics["fusion_gate"] = out.frontend_out.fusion_gate_value
@@ -3386,14 +3712,19 @@ class SpatialV2Stage2Model(nn.Module):
         frontend_lr: float = 5e-5,
         head_lr: float = 2e-4,
         weight_decay: float = 0.01,
+        slot_gate_lr_mult: float = 3.0,
     ) -> List[Dict[str, object]]:
-        """Build optimizer parameter groups isolating LM, front-end, and heads with weight_decay=0.0 guards."""
+        """Build optimizer parameter groups isolating LM, front-end, heads, and optional boosted slot gates."""
         no_wd_ids = set()
+        slot_gate_ids = set()
+        boost_slot_gates = bool(self.enable_relational_slots or self.slot_gate_init != 0.0)
         for p in self.frontend.no_weight_decay_parameters():
             no_wd_ids.add(id(p))
         for sca in self.slot_cross_attns.values():
             for p in sca.no_weight_decay_parameters():
                 no_wd_ids.add(id(p))
+                if boost_slot_gates:
+                    slot_gate_ids.add(id(p))
         if self.front_depth_head is not None:
             for p in self.front_depth_head.no_weight_decay_parameters():
                 no_wd_ids.add(id(p))
@@ -3411,6 +3742,7 @@ class SpatialV2Stage2Model(nn.Module):
             "frontend_no_decay": [],
             "head_decay": [],
             "head_no_decay": [],
+            "slot_gate_no_decay": [],
         }
         lrs = {
             "lm_decay": lm_lr,
@@ -3419,10 +3751,14 @@ class SpatialV2Stage2Model(nn.Module):
             "frontend_no_decay": frontend_lr,
             "head_decay": head_lr,
             "head_no_decay": head_lr,
+            "slot_gate_no_decay": head_lr * float(slot_gate_lr_mult),
         }
 
         for name, p in self.named_parameters():
             if not p.requires_grad:
+                continue
+            if id(p) in slot_gate_ids:
+                buckets["slot_gate_no_decay"].append(p)
                 continue
             is_no_wd = (
                 (id(p) in no_wd_ids)
@@ -3772,6 +4108,13 @@ class SpatialV2Stage2Model(nn.Module):
             "fast_deltanet_cfg": asdict(self.fast_deltanet_cfg),
             "nav_v1_cfg": asdict(self.nav_v1_cfg),
             "serving_cfg": asdict(self.serving_cfg),
+            "enable_relational_slots": bool(self.enable_relational_slots),
+            "relational_topk_slots": int(self.relational_topk_slots),
+            "relational_tau_max": float(self.relational_tau_max),
+            "slot_gate_init": float(self.slot_gate_init),
+            "whole_vis_mask_prob": float(self.whole_vis_mask_prob),
+            "qmg_loss_weight": float(self.qmg_loss_weight),
+            "zhi_loss_weight": float(self.zhi_loss_weight),
             "optimizer_steps": int(getattr(self, "optimizer_steps", 0)),
             "trained_subsystems": dict(
                 getattr(
@@ -3860,6 +4203,7 @@ class SpatialV2Stage2Model(nn.Module):
         )
 
         vla_cfg_d = cfg.get("vla_head_cfg", {}) if isinstance(cfg.get("vla_head_cfg"), dict) else {}
+        gs_cfg_d = cfg.get("geo_slots_cfg", {}) if isinstance(cfg.get("geo_slots_cfg"), dict) else {}
         model = cls(
             frontend=cfg["frontend"],
             init_ckpt=None,
@@ -3906,6 +4250,13 @@ class SpatialV2Stage2Model(nn.Module):
             canonical_contact_conditioning=bool(vla_cfg_d.get("canonical_contact_conditioning", False)),
             canonical_pair_consistency_weight=float(vla_cfg_d.get("canonical_pair_consistency_weight", 0.35)),
             canonical_contact_aux_weight=float(vla_cfg_d.get("canonical_contact_aux_weight", 0.50)),
+            enable_relational_slots=bool(cfg.get("enable_relational_slots", gs_cfg_d.get("enable_relational_slots", False))),
+            relational_topk_slots=int(cfg.get("relational_topk_slots", gs_cfg_d.get("relational_topk_slots", 4))),
+            relational_tau_max=float(cfg.get("relational_tau_max", gs_cfg_d.get("relational_tau_max", 64.0))),
+            slot_gate_init=float(cfg.get("slot_gate_init", gs_cfg_d.get("slot_gate_init", 0.0))),
+            whole_vis_mask_prob=float(cfg.get("whole_vis_mask_prob", gs_cfg_d.get("whole_vis_mask_prob", 0.0))),
+            qmg_loss_weight=float(cfg.get("qmg_loss_weight", 0.5)),
+            zhi_loss_weight=float(cfg.get("zhi_loss_weight", 0.3)),
         )
 
         # Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -3957,6 +4308,11 @@ class SpatialV2Stage2Model(nn.Module):
             canonical_contact_conditioning=cfg.vla_head.canonical_contact_conditioning,
             canonical_pair_consistency_weight=cfg.vla_head.canonical_pair_consistency_weight,
             canonical_contact_aux_weight=cfg.vla_head.canonical_contact_aux_weight,
+            enable_relational_slots=cfg.geo_slots.enable_relational_slots,
+            relational_topk_slots=cfg.geo_slots.relational_topk_slots,
+            relational_tau_max=cfg.geo_slots.relational_tau_max,
+            slot_gate_init=cfg.geo_slots.slot_gate_init,
+            whole_vis_mask_prob=cfg.geo_slots.whole_vis_mask_prob,
         )
         kwargs.update(overrides)
         return cls(**kwargs)  # type: ignore[arg-type]

@@ -33,9 +33,11 @@ from spatial_v2 import arm_c_loader as _acl
 from spatial_v2.arm_c_loader import (
     DEFAULT_DA3_DIR,
     ArmCPretrainedTrunk,
+    ArmCTrunkOutput,
     compute_file_sha256,
     compute_state_dict_sha256,
 )
+from spatial_v2.stream_state import ArmCKVCache
 
 # Non-invasive runtime guard if shared arm_c_loader.build_da3_anyview_from_config passes cam_enc=None
 _ORIG_BUILD_DA3_ANYVIEW = _acl.build_da3_anyview_from_config
@@ -1049,7 +1051,475 @@ def profile_latency_and_vram(
             "mean_ms": round(float(np.mean(arr)), 2),
             "peak_vram_gib": round(peak_gib, 3),
         }
+
+    # Also profile N=8 single-pass timestamp-causal and N=1 streaming KV step (cache=7->8)
+    x8 = torch.randn((1, 8, 3, img_hw[0], img_hw[1]), device=device, dtype=torch.float32)
+    ts8 = torch.arange(8, dtype=torch.float32, device=device).unsqueeze(0)
+    for _ in range(warmup):
+        t_c = trunk(x8, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts8)
+        _ = pose_head(t_c, depth_head, K_supplied=None, streaming_causal=True)
+    c_times: List[float] = []
+    for _ in range(iters):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        t_c = trunk(x8, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts8)
+        _ = pose_head(t_c, depth_head, K_supplied=None, streaming_causal=True)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        c_times.append((time.perf_counter() - t0) * 1000.0)
+    c_arr = np.asarray(c_times, dtype=np.float64)
+    out["causal_8v_single_pass"] = {
+        "p50_ms": round(float(np.percentile(c_arr, 50)), 2),
+        "p95_ms": round(float(np.percentile(c_arr, 95)), 2),
+        "mean_ms": round(float(np.mean(c_arr)), 2),
+    }
+
+    # Prefill 7 views into bounded FIFO KV cache (max_views=8), then time N=1 step (cache=7->8)
+    x7 = torch.randn((1, 7, 3, img_hw[0], img_hw[1]), device=device, dtype=torch.float32)
+    x1 = torch.randn((1, 1, 3, img_hw[0], img_hw[1]), device=device, dtype=torch.float32)
+    ts7 = torch.arange(7, dtype=torch.float32, device=device).unsqueeze(0)
+    ts1 = torch.tensor([[7.0]], dtype=torch.float32, device=device)
+    base_cache = ArmCKVCache.empty(max_views=8, episode_id="lat_prof")
+    t_pre = trunk(x7, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts7, kv_cache=base_cache)
+    warm_cache = t_pre.next_kv_cache
+    for _ in range(warmup):
+        t_kv = trunk(x1, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts1, kv_cache=warm_cache, frame_ids=[7])
+        _ = pose_head(t_kv, depth_head, K_supplied=None, streaming_causal=True)
+    kv_times: List[float] = []
+    for _ in range(iters):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t0 = time.perf_counter()
+        t_kv = trunk(x1, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts1, kv_cache=warm_cache, frame_ids=[7])
+        _ = pose_head(t_kv, depth_head, K_supplied=None, streaming_causal=True)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        kv_times.append((time.perf_counter() - t0) * 1000.0)
+    kv_arr = np.asarray(kv_times, dtype=np.float64)
+    out["kv_cached_n1_cache7to8"] = {
+        "p50_ms": round(float(np.percentile(kv_arr, 50)), 2),
+        "p95_ms": round(float(np.percentile(kv_arr, 95)), 2),
+        "mean_ms": round(float(np.mean(kv_arr)), 2),
+    }
     return out
+
+
+def _stack_trunk_outputs(touts: Sequence[ArmCTrunkOutput]) -> ArmCTrunkOutput:
+    """Concatenate per-step streaming ArmCTrunkOutputs along view dim=1 without recomputing trunk."""
+    return ArmCTrunkOutput(
+        patch_tokens=torch.cat([t.patch_tokens for t in touts], dim=1),
+        cam_tokens=torch.cat([t.cam_tokens for t in touts], dim=1),
+        r_base=torch.cat([t.r_base for t in touts], dim=1),
+        t_base=torch.cat([t.t_base for t in touts], dim=1),
+        log_fx_w_base=torch.cat([t.log_fx_w_base for t in touts], dim=1),
+        log_fy_h_base=torch.cat([t.log_fy_h_base for t in touts], dim=1),
+        cx_norm_base=torch.cat([t.cx_norm_base for t in touts], dim=1),
+        cy_norm_base=torch.cat([t.cy_norm_base for t in touts], dim=1),
+        z_rel=torch.cat([t.z_rel for t in touts], dim=1),
+        z_rel_conf=torch.cat([t.z_rel_conf for t in touts], dim=1),
+        ixts_raw=torch.cat([t.ixts_raw for t in touts], dim=1),
+        grid_hw=touts[0].grid_hw,
+        da3_metric_depth=None,
+        da3_metric_scale=None,
+        rel_depth_full=(
+            torch.cat([t.rel_depth_full for t in touts], dim=1)
+            if touts[0].rel_depth_full is not None
+            else None
+        ),
+        rel_conf_full=(
+            torch.cat([t.rel_conf_full for t in touts], dim=1)
+            if touts[0].rel_conf_full is not None
+            else None
+        ),
+        next_kv_cache=touts[-1].next_kv_cache,
+    )
+
+
+def _depth_hi_metrics(d_pred: torch.Tensor, d_gt: torch.Tensor, valid: torch.Tensor) -> Dict[str, float]:
+    """Compute exact metric & scale-invariant depth metrics on 280x280 high-res raster."""
+    dp_c = d_pred.detach().float().cpu()
+    dg_c = d_gt.detach().float().cpu()
+    v_c = valid.detach().bool().cpu()
+    m = v_c & (dg_c > 0.05) & (dg_c < 25.0) & torch.isfinite(dg_c) & torch.isfinite(dp_c) & (dp_c > 1e-4)
+    if not m.any():
+        return {
+            "zhi_absrel": float("nan"),
+            "zhi_si_absrel": float("nan"),
+            "zhi_si_rmse": float("nan"),
+            "zhi_delta1": float("nan"),
+            "zhi_scale_ratio": float("nan"),
+        }
+    p = dp_c[m].clamp_min(1e-4)
+    g = dg_c[m].clamp_min(1e-4)
+    r = p / g
+    s_med = float(torch.median(g / p).item())
+    log_diff = torch.log(p) - torch.log(g)
+    return {
+        "zhi_absrel": float(((p - g).abs() / g).mean().item()),
+        "zhi_si_absrel": float(((p * s_med - g).abs() / g).mean().item()),
+        "zhi_si_rmse": float(torch.sqrt(torch.mean((log_diff - log_diff.mean()) ** 2)).item()),
+        "zhi_delta1": float((torch.maximum(r, 1.0 / r.clamp_min(1e-6)) < 1.25).float().mean().item()),
+        "zhi_scale_ratio": float(torch.median(r).item()),
+    }
+
+
+@torch.no_grad()
+def evaluate_k1_v5_causal_kv_and_zhi(
+    trunk: ArmCPretrainedTrunk,
+    depth_head: NativeMetricDepthHead,
+    pose_head: NativePoseScaleGravityHead,
+    val_ds: LocalK1CaptureDataset,
+    device: torch.device,
+    grid_size: int = 20,
+    max_clips: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Full untouched K1-heldout (n=53) v5 suite: 16v bidir, 8v bidir, 8v causal, 8v KV-cached, z_final & z_hi."""
+    trunk.eval()
+    depth_head.eval()
+    pose_head.eval()
+    out_h, out_w = grid_size * 14, grid_size * 14
+    sel8 = [0, 2, 4, 6, 8, 10, 12, 14]
+    ts8 = torch.arange(8, dtype=torch.float32, device=device).unsqueeze(0)
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        "16v_bidir_raw": [],
+        "16v_bidir_fovfix": [],
+        "8v_bidir_raw": [],
+        "8v_bidir_fovfix": [],
+        "8v_causal_raw": [],
+        "8v_causal_fovfix": [],
+        "8v_kv_raw": [],
+        "8v_kv_fovfix": [],
+    }
+    by_ds_16b: Dict[str, List[Dict[str, Any]]] = {}
+    by_ds_8c: Dict[str, List[Dict[str, Any]]] = {}
+    kv_diffs_r: List[float] = []
+    kv_diffs_z: List[float] = []
+    kv_diffs_zhi: List[float] = []
+
+    n_eval = len(val_ds) if max_clips is None else min(len(val_ds), max_clips)
+    for idx in range(n_eval):
+        sample = val_ds[idx]
+        rec = val_ds.records[idx]
+        batch = collate_k1_batch([sample])
+
+        # Load exact native source depth for 280x280 z_hi ground truth (nearest resize, matching LocalK1CaptureDataset sel16)
+        with np.load(rec.gt_path, allow_pickle=False) as z:
+            d_all = z["depth"].astype(np.float32)
+            v_all = z["valid"].astype(bool)
+        sel16 = np.linspace(0, len(v_all) - 1, 16).round().astype(np.int64)
+        d_sel = torch.from_numpy(d_all[sel16])  # [16, H_src, W_src]
+        d_hi_16 = F.interpolate(d_sel.unsqueeze(1), size=(out_h, out_w), mode="nearest").squeeze(1)
+        vm16_cpu = batch["view_mask"][0].bool()
+        d_hi_val_16 = torch.isfinite(d_hi_16) & (d_hi_16 > 0.05) & (d_hi_16 < 25.0) & vm16_cpu[:, None, None]
+
+        rgb16 = batch["rgb_da3"].to(device)
+        vm16 = batch["view_mask"].to(device)
+        K16 = batch["K_fine"].to(device)
+        ds_name = str(batch["dataset"][0])
+
+        def _score_one(geo, sl, d_hi_gt, d_hi_v):
+            m = compute_clip_geometry_metrics(
+                rot_pred=geo.pose_out.rot_canon[0],
+                trans_pred=geo.pose_out.trans_canon[0],
+                depth_pred=geo.z_final[0],
+                gravity_pred=geo.pose_out.gravity[0],
+                log_fx_w_pred=geo.pose_out.log_fx_w[0],
+                rot_gt=batch["rot_gt"][0, sl],
+                trans_gt=batch["trans_gt"][0, sl],
+                depth_gt=batch["depth_gt"][0, sl],
+                depth_valid=batch["depth_valid"][0, sl],
+                gravity_gt=batch["gravity_gt"][0, sl],
+                log_fx_w_gt=batch["log_fx_w_gt"][0, sl],
+                view_mask=batch["view_mask"][0, sl],
+            )
+            # Also add z_final SI-RMSE
+            dv_s = batch["depth_valid"][0, sl].bool() & (batch["depth_gt"][0, sl] > 1e-4) & batch["view_mask"][0, sl].bool()[:, None, None]
+            if dv_s.any():
+                dp_v = geo.z_final[0].detach().float().cpu()[dv_s].clamp_min(1e-4)
+                dg_v = batch["depth_gt"][0, sl].float()[dv_s].clamp_min(1e-4)
+                ld = torch.log(dp_v) - torch.log(dg_v)
+                m["si_rmse"] = float(torch.sqrt(torch.mean((ld - ld.mean()) ** 2)).item())
+            else:
+                m["si_rmse"] = float("nan")
+            if geo.z_hi is not None:
+                m.update(_depth_hi_metrics(geo.z_hi[0], d_hi_gt, d_hi_v))
+            m["capture_id"] = str(batch["capture_id"][0])
+            m["dataset"] = ds_name
+            return m
+
+        # 1. 16v bidir
+        sl16 = list(range(16))
+        t16 = trunk(rgb16, streaming_causal=False, attention_mode="bidirectional", view_mask=vm16)
+        g16_r = pose_head(t16, depth_head, K_supplied=None, view_mask=vm16, streaming_causal=False)
+        g16_f = pose_head(t16, depth_head, K_supplied=K16, K_ref_hw=(grid_size, grid_size), view_mask=vm16, streaming_causal=False)
+        m16_r = _score_one(g16_r, sl16, d_hi_16, d_hi_val_16)
+        buckets["16v_bidir_raw"].append(m16_r)
+        buckets["16v_bidir_fovfix"].append(_score_one(g16_f, sl16, d_hi_16, d_hi_val_16))
+        by_ds_16b.setdefault(ds_name, []).append(m16_r)
+
+        # 2. 8v bidir
+        rgb8 = rgb16[:, sel8]
+        vm8 = vm16[:, sel8]
+        K8 = K16[:, sel8]
+        d_hi_8 = d_hi_16[sel8]
+        d_hi_val_8 = d_hi_val_16[sel8]
+        t8b = trunk(rgb8, streaming_causal=False, attention_mode="bidirectional", view_mask=vm8)
+        g8b_r = pose_head(t8b, depth_head, K_supplied=None, view_mask=vm8, streaming_causal=False)
+        g8b_f = pose_head(t8b, depth_head, K_supplied=K8, K_ref_hw=(grid_size, grid_size), view_mask=vm8, streaming_causal=False)
+        buckets["8v_bidir_raw"].append(_score_one(g8b_r, sel8, d_hi_8, d_hi_val_8))
+        buckets["8v_bidir_fovfix"].append(_score_one(g8b_f, sel8, d_hi_8, d_hi_val_8))
+
+        # 3. 8v single-pass timestamp-causal
+        t8c = trunk(rgb8, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts8, view_mask=vm8)
+        g8c_r = pose_head(t8c, depth_head, K_supplied=None, view_mask=vm8, streaming_causal=True)
+        g8c_f = pose_head(t8c, depth_head, K_supplied=K8, K_ref_hw=(grid_size, grid_size), view_mask=vm8, streaming_causal=True)
+        m8c_r = _score_one(g8c_r, sel8, d_hi_8, d_hi_val_8)
+        buckets["8v_causal_raw"].append(m8c_r)
+        buckets["8v_causal_fovfix"].append(_score_one(g8c_f, sel8, d_hi_8, d_hi_val_8))
+        by_ds_8c.setdefault(ds_name, []).append(m8c_r)
+
+        # 4. 8v streaming KV-cached (8 incremental N=1 steps -> stacked causal head)
+        cache = ArmCKVCache.empty(max_views=8, episode_id=f"k1_{idx}")
+        t_steps: List[ArmCTrunkOutput] = []
+        for t_i in range(8):
+            tt = trunk(
+                rgb8[:, t_i : t_i + 1],
+                streaming_causal=True,
+                attention_mode="timestamp_causal",
+                timestamps=ts8[:, t_i : t_i + 1],
+                view_mask=vm8[:, t_i : t_i + 1],
+                kv_cache=cache,
+                frame_ids=[t_i],
+            )
+            cache = tt.next_kv_cache
+            t_steps.append(tt)
+        t8_kv = _stack_trunk_outputs(t_steps)
+        g8kv_r = pose_head(t8_kv, depth_head, K_supplied=None, view_mask=vm8, streaming_causal=True)
+        g8kv_f = pose_head(t8_kv, depth_head, K_supplied=K8, K_ref_hw=(grid_size, grid_size), view_mask=vm8, streaming_causal=True)
+        buckets["8v_kv_raw"].append(_score_one(g8kv_r, sel8, d_hi_8, d_hi_val_8))
+        buckets["8v_kv_fovfix"].append(_score_one(g8kv_f, sel8, d_hi_8, d_hi_val_8))
+
+        kv_diffs_r.append(float((t8_kv.r_base - t8c.r_base).abs().max().item()))
+        kv_diffs_z.append(float((g8kv_r.z_final - g8c_r.z_final).abs().max().item()))
+        if g8kv_r.z_hi is not None and g8c_r.z_hi is not None:
+            kv_diffs_zhi.append(float((g8kv_r.z_hi - g8c_r.z_hi).abs().max().item()))
+
+    agg = {k: aggregate_k1_strict(v, fail_on_nan=(max_clips is None)) for k, v in buckets.items()}
+    b8 = agg["8v_bidir_raw"]
+    c8 = agg["8v_causal_raw"]
+    kv8 = agg["8v_kv_raw"]
+    kv_gates = {
+        "delta_d1_8v_causal_minus_bidir_pp": round((c8["delta1"] - b8["delta1"]) * 100.0, 3),
+        "delta_d1_8v_kv_minus_bidir_pp": round((kv8["delta1"] - b8["delta1"]) * 100.0, 3),
+        "delta_zhi_d1_8v_causal_minus_bidir_pp": round((c8["zhi_delta1"] - b8["zhi_delta1"]) * 100.0, 3),
+        "delta_zhi_d1_8v_kv_minus_bidir_pp": round((kv8["zhi_delta1"] - b8["zhi_delta1"]) * 100.0, 3),
+        "delta_rot_8v_causal_minus_bidir_deg": round(c8["rot_med_deg"] - b8["rot_med_deg"], 3),
+        "delta_rot_8v_kv_minus_bidir_deg": round(kv8["rot_med_deg"] - b8["rot_med_deg"], 3),
+        "kv_parity_max_r_base_diff": float(np.max(kv_diffs_r)),
+        "kv_parity_max_z_final_diff": float(np.max(kv_diffs_z)),
+        "kv_parity_max_z_hi_diff": float(np.max(kv_diffs_zhi)) if kv_diffs_zhi else float("nan"),
+        "pass_depth_le_1pp_causal": bool((c8["delta1"] - b8["delta1"]) * 100.0 >= -1.0),
+        "pass_depth_le_1pp_kv": bool((kv8["delta1"] - b8["delta1"]) * 100.0 >= -1.0),
+        "pass_rot_le_0p5deg_causal": bool((c8["rot_med_deg"] - b8["rot_med_deg"]) <= 0.5),
+        "pass_rot_le_0p5deg_kv": bool((kv8["rot_med_deg"] - b8["rot_med_deg"]) <= 0.5),
+    }
+    return {
+        "num_clips": n_eval,
+        "modes": agg,
+        "by_dataset_16v_bidir_raw": {ds: aggregate_k1_strict(rs, fail_on_nan=(max_clips is None)) for ds, rs in sorted(by_ds_16b.items())},
+        "by_dataset_8v_causal_raw": {ds: aggregate_k1_strict(rs, fail_on_nan=(max_clips is None)) for ds, rs in sorted(by_ds_8c.items())},
+        "codex_kv_admission_gates": kv_gates,
+    }
+
+
+@torch.no_grad()
+def evaluate_habitat_e0_v5_zhi_and_kv(
+    trunk: ArmCPretrainedTrunk,
+    depth_head: NativeMetricDepthHead,
+    pose_head: NativePoseScaleGravityHead,
+    device: torch.device,
+    npz_path: str | Path = DEFAULT_HABITAT_E0_NPZ,
+    meta_path: str | Path = DEFAULT_HABITAT_E0_META,
+    grid_size: int = 20,
+    hfov_deg: float = 90.0,
+) -> Dict[str, Any]:
+    """Full Habitat 90 deg E0 v5 suite: N=5 bidir & causal_prefix (z_final & z_hi) + N=1 cold vs warm-KV (cache=7->8)."""
+    trunk.eval()
+    depth_head.eval()
+    pose_head.eval()
+
+    npz = np.load(str(npz_path), allow_pickle=True)
+    rgbs = npz["rgb"]
+    gt_depths = npz["depth"] if "depth" in npz.files else npz["gt_depth"]
+    meta_records = json.loads(Path(meta_path).read_text())["records"]
+
+    img_hw = (grid_size * 14, grid_size * 14)
+    fx_frac = 1.0 / (2.0 * math.tan(math.radians(hfov_deg) * 0.5))
+    K_unit = torch.tensor(
+        [
+            [fx_frac * grid_size, 0.0, 0.5 * grid_size],
+            [0.0, fx_frac * grid_size, 0.5 * grid_size],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+
+    by_ep: Dict[int, List[int]] = {}
+    for i, rec in enumerate(meta_records):
+        by_ep.setdefault(int(rec["ep_idx"]), []).append(i)
+    episodes = sorted(by_ep.items())
+
+    def _eval_tensor_frames(z_t: torch.Tensor, ep_idx: int, idxs: Sequence[int]) -> List[Tuple[int, Dict[str, float]]]:
+        d512 = F.interpolate(z_t.unsqueeze(1), size=(512, 512), mode="bilinear", align_corners=False).squeeze(1).cpu().numpy()
+        rows: List[Tuple[int, Dict[str, float]]] = []
+        for k, gi in enumerate(idxs):
+            m_rec = meta_records[gi]
+            r = _eval_habitat_frame_512(
+                d512[k], gt_depths[gi], float(m_rec["u_click"]), float(m_rec["v_click"]),
+                float(m_rec["d_gt_click_m"]), float(m_rec["leg_gt_click_m"]), hfov_deg=hfov_deg,
+            )
+            if r:
+                rows.append((ep_idx, r))
+        return rows
+
+    # 1. N=5 bidir vs N=5 causal_prefix (both z_final 20x20 AND z_hi 280x280, both raw & fovfix!)
+    b5_raw_zf, b5_fix_zf, b5_raw_zh, b5_fix_zh = [], [], [], []
+    c5_raw_zf, c5_fix_zf, c5_raw_zh, c5_fix_zh = [], [], [], []
+    hfov_b5, hfov_c5 = [], []
+
+    for ep_idx, idxs in episodes:
+        rgb_t = _norm_rgb_batch(rgbs[idxs], img_hw, device)
+        n_v = rgb_t.shape[1]
+        K_sup = K_unit.view(1, 1, 3, 3).expand(1, n_v, 3, 3)
+        ts = torch.arange(n_v, dtype=torch.float32, device=device).unsqueeze(0)
+
+        # N=5 bidir
+        tb = trunk(rgb_t, streaming_causal=False, attention_mode="bidirectional")
+        gb_r = pose_head(tb, depth_head, K_supplied=None, streaming_causal=False)
+        gb_f = pose_head(tb, depth_head, K_supplied=K_sup, K_ref_hw=(grid_size, grid_size), streaming_causal=False)
+        hfov_b5.extend(np.degrees(2.0 * np.arctan(0.5 / np.clip(torch.exp(gb_r.pose_out.log_fx_w[0]).cpu().numpy(), 1e-3, 10.0))).tolist())
+        b5_raw_zf.extend(_eval_tensor_frames(gb_r.z_final[0], ep_idx, idxs))
+        b5_fix_zf.extend(_eval_tensor_frames(gb_f.z_final[0], ep_idx, idxs))
+        if gb_r.z_hi is not None:
+            b5_raw_zh.extend(_eval_tensor_frames(gb_r.z_hi[0], ep_idx, idxs))
+            b5_fix_zh.extend(_eval_tensor_frames(gb_f.z_hi[0], ep_idx, idxs))
+
+        # N=5 timestamp-causal (identical to KV-cached online causal_prefix t=1..5!)
+        tc = trunk(rgb_t, streaming_causal=True, attention_mode="timestamp_causal", timestamps=ts)
+        gc_r = pose_head(tc, depth_head, K_supplied=None, streaming_causal=True)
+        gc_f = pose_head(tc, depth_head, K_supplied=K_sup, K_ref_hw=(grid_size, grid_size), streaming_causal=True)
+        hfov_c5.extend(np.degrees(2.0 * np.arctan(0.5 / np.clip(torch.exp(gc_r.pose_out.log_fx_w[0]).cpu().numpy(), 1e-3, 10.0))).tolist())
+        c5_raw_zf.extend(_eval_tensor_frames(gc_r.z_final[0], ep_idx, idxs))
+        c5_fix_zf.extend(_eval_tensor_frames(gc_f.z_final[0], ep_idx, idxs))
+        if gc_r.z_hi is not None:
+            c5_raw_zh.extend(_eval_tensor_frames(gc_r.z_hi[0], ep_idx, idxs))
+            c5_fix_zh.extend(_eval_tensor_frames(gc_f.z_hi[0], ep_idx, idxs))
+
+    # 2. N=1 cold-start (cache=0->1) vs N=1 warm-KV (cache=7->8) on matched same-scene frames (3 scenes x 18 = 54 frames)
+    by_scene: Dict[str, List[int]] = {}
+    for i, rec in enumerate(meta_records):
+        by_scene.setdefault(str(rec.get("scene", "unknown")), []).append(i)
+    scenes_ge8 = {s: idxs for s, idxs in sorted(by_scene.items()) if len(idxs) >= 8}
+
+    cold_raw_zf, cold_fix_zf, cold_raw_zh, cold_fix_zh = [], [], [], []
+    warm_full_raw_zf, warm_full_fix_zf, warm_full_raw_zh, warm_full_fix_zh = [], [], [], []
+    warm_1v_raw_zf, warm_1v_fix_zf, warm_1v_raw_zh, warm_1v_fix_zh = [], [], [], []
+    hfov_cold, hfov_warm = [], []
+
+    for sc_name, sc_idxs in sorted(scenes_ge8.items()):
+        # Stream all frames of this scene incrementally through bounded ArmCKVCache(max_views=8)
+        cache = ArmCKVCache.empty(max_views=8, episode_id=f"hab_{sc_name}")
+        window_touts: List[ArmCTrunkOutput] = []
+        for pos_i, gi in enumerate(sc_idxs):
+            rgb1 = _norm_rgb_batch(rgbs[[gi]], img_hw, device)
+            ts1 = torch.tensor([[float(pos_i)]], dtype=torch.float32, device=device)
+            K1 = K_unit.view(1, 1, 3, 3)
+            ep_idx = int(meta_records[gi]["ep_idx"])
+
+            t_step = trunk(
+                rgb1,
+                streaming_causal=True,
+                attention_mode="timestamp_causal",
+                timestamps=ts1,
+                kv_cache=cache,
+                frame_ids=[pos_i],
+            )
+            cache = t_step.next_kv_cache
+            window_touts.append(t_step)
+            if len(window_touts) > 8:
+                window_touts = window_touts[-8:]
+
+            # Evaluate once KV cache is warm (cache=7->8, i.e., pos_i >= 7) vs cold-start N=1 on exact same frame!
+            if pos_i >= 7:
+                # Cold-start N=1 (cache=0->1)
+                t_cold = trunk(rgb1, streaming_causal=True, attention_mode="timestamp_causal", timestamps=torch.zeros((1, 1), device=device))
+                gc1_r = pose_head(t_cold, depth_head, K_supplied=None, streaming_causal=True)
+                gc1_f = pose_head(t_cold, depth_head, K_supplied=K1, K_ref_hw=(grid_size, grid_size), streaming_causal=True)
+                hfov_cold.append(float(np.degrees(2.0 * np.arctan(0.5 / max(float(torch.exp(gc1_r.pose_out.log_fx_w[0, 0]).item()), 1e-3)))))
+                cold_raw_zf.extend(_eval_tensor_frames(gc1_r.z_final[0], ep_idx, [gi]))
+                cold_fix_zf.extend(_eval_tensor_frames(gc1_f.z_final[0], ep_idx, [gi]))
+                if gc1_r.z_hi is not None:
+                    cold_raw_zh.extend(_eval_tensor_frames(gc1_r.z_hi[0], ep_idx, [gi]))
+                    cold_fix_zh.extend(_eval_tensor_frames(gc1_f.z_hi[0], ep_idx, [gi]))
+
+                # Warm-KV N=1 single-frame head (trunk has 7 cached views, head sees current frame only)
+                gw1_r = pose_head(t_step, depth_head, K_supplied=None, streaming_causal=True)
+                gw1_f = pose_head(t_step, depth_head, K_supplied=K1, K_ref_hw=(grid_size, grid_size), streaming_causal=True)
+                hfov_warm.append(float(np.degrees(2.0 * np.arctan(0.5 / max(float(torch.exp(gw1_r.pose_out.log_fx_w[0, 0]).item()), 1e-3)))))
+                warm_1v_raw_zf.extend(_eval_tensor_frames(gw1_r.z_final[0], ep_idx, [gi]))
+                warm_1v_fix_zf.extend(_eval_tensor_frames(gw1_f.z_final[0], ep_idx, [gi]))
+                if gw1_r.z_hi is not None:
+                    warm_1v_raw_zh.extend(_eval_tensor_frames(gw1_r.z_hi[0], ep_idx, [gi]))
+                    warm_1v_fix_zh.extend(_eval_tensor_frames(gw1_f.z_hi[0], ep_idx, [gi]))
+
+                # Warm-KV full causal streaming head (trunk has 7 cached views + causal running head over 8-frame window)
+                t_win = _stack_trunk_outputs(window_touts)
+                K8 = K_unit.view(1, 1, 3, 3).expand(1, len(window_touts), 3, 3)
+                gwf_r = pose_head(t_win, depth_head, K_supplied=None, streaming_causal=True)
+                gwf_f = pose_head(t_win, depth_head, K_supplied=K8, K_ref_hw=(grid_size, grid_size), streaming_causal=True)
+                warm_full_raw_zf.extend(_eval_tensor_frames(gwf_r.z_final[0, -1:], ep_idx, [gi]))
+                warm_full_fix_zf.extend(_eval_tensor_frames(gwf_f.z_final[0, -1:], ep_idx, [gi]))
+                if gwf_r.z_hi is not None:
+                    warm_full_raw_zh.extend(_eval_tensor_frames(gwf_r.z_hi[0, -1:], ep_idx, [gi]))
+                    warm_full_fix_zh.extend(_eval_tensor_frames(gwf_f.z_hi[0, -1:], ep_idx, [gi]))
+
+    return {
+        "n5_bidir": {
+            "pred_hfov_deg_median": round(float(np.median(hfov_b5)), 2),
+            "z_final_raw": _summarize_habitat_arm(b5_raw_zf),
+            "z_final_fovfix": _summarize_habitat_arm(b5_fix_zf),
+            "z_hi_raw": _summarize_habitat_arm(b5_raw_zh),
+            "z_hi_fovfix": _summarize_habitat_arm(b5_fix_zh),
+        },
+        "n5_causal_prefix": {
+            "pred_hfov_deg_median": round(float(np.median(hfov_c5)), 2),
+            "z_final_raw": _summarize_habitat_arm(c5_raw_zf),
+            "z_final_fovfix": _summarize_habitat_arm(c5_fix_zf),
+            "z_hi_raw": _summarize_habitat_arm(c5_raw_zh),
+            "z_hi_fovfix": _summarize_habitat_arm(c5_fix_zh),
+        },
+        "n1_cold_vs_warm_kv_cache7to8": {
+            "num_matched_frames": len(cold_raw_zf),
+            "scenes": {s: len(v) - 7 for s, v in sorted(scenes_ge8.items())},
+            "pred_hfov_cold_median": round(float(np.median(hfov_cold)), 2) if hfov_cold else float("nan"),
+            "pred_hfov_warm_kv_median": round(float(np.median(hfov_warm)), 2) if hfov_warm else float("nan"),
+            "cold_n1_z_final_raw": _summarize_habitat_arm(cold_raw_zf),
+            "cold_n1_z_final_fovfix": _summarize_habitat_arm(cold_fix_zf),
+            "cold_n1_z_hi_raw": _summarize_habitat_arm(cold_raw_zh),
+            "cold_n1_z_hi_fovfix": _summarize_habitat_arm(cold_fix_zh),
+            "warm_kv_1vhead_z_final_raw": _summarize_habitat_arm(warm_1v_raw_zf),
+            "warm_kv_1vhead_z_final_fovfix": _summarize_habitat_arm(warm_1v_fix_zf),
+            "warm_kv_1vhead_z_hi_raw": _summarize_habitat_arm(warm_1v_raw_zh),
+            "warm_kv_1vhead_z_hi_fovfix": _summarize_habitat_arm(warm_1v_fix_zh),
+            "warm_kv_causalhead_z_final_raw": _summarize_habitat_arm(warm_full_raw_zf),
+            "warm_kv_causalhead_z_final_fovfix": _summarize_habitat_arm(warm_full_fix_zf),
+            "warm_kv_causalhead_z_hi_raw": _summarize_habitat_arm(warm_full_raw_zh),
+            "warm_kv_causalhead_z_hi_fovfix": _summarize_habitat_arm(warm_full_fix_zh),
+        },
+    }
 
 
 def compute_g1_verdict(k1_res: Dict[str, Any], hab_res: Dict[str, Any]) -> Dict[str, Any]:
@@ -1128,6 +1598,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--skip-causal-prefix", action="store_true")
     ap.add_argument("--skip-view-ablation", action="store_true")
     ap.add_argument("--also-eval-grid28", action="store_true", help="Also run Habitat E0 at 28x28 (392x392)")
+    ap.add_argument(
+        "--eval-v5-suite",
+        action="store_true",
+        help="Run full v5 causal/KV admission & 280x280 z_hi suite on K1-heldout + Habitat 90 deg E0",
+    )
     ap.add_argument("--out-json", type=str, required=True)
     return ap.parse_args()
 
@@ -1223,6 +1698,28 @@ def main() -> None:
                 view_counts=(1, 5, 16),
             )
 
+    v5_k1_suite = None
+    v5_hab_suite = None
+    if args.eval_v5_suite:
+        v5_k1_suite = evaluate_k1_v5_causal_kv_and_zhi(
+            trunk=trunk,
+            depth_head=depth_head,
+            pose_head=pose_head,
+            val_ds=val_ds,
+            device=device,
+            grid_size=args.grid_size,
+            max_clips=args.max_clips,
+        )
+        v5_hab_suite = evaluate_habitat_e0_v5_zhi_and_kv(
+            trunk=trunk,
+            depth_head=depth_head,
+            pose_head=pose_head,
+            device=device,
+            npz_path=args.habitat_npz,
+            meta_path=args.habitat_meta,
+            grid_size=args.grid_size,
+        )
+
     parity = verify_signed_fx_and_focal_parity(depth_head, device)
     latency = None
     if not args.skip_latency:
@@ -1243,6 +1740,8 @@ def main() -> None:
         "habitat_e0": hab_res,
         "habitat_e0_view_ablation": hab_view_ablation,
         "habitat_e0_grid28": hab_res_28,
+        "v5_k1_causal_kv_zhi": v5_k1_suite,
+        "v5_habitat_zhi_kv": v5_hab_suite,
         "signed_fx_and_focal_parity": parity,
         "latency_profile": latency,
     }

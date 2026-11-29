@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -648,19 +648,18 @@ class QwenMicroGrounder(nn.Module):
     def forward(
         self,
         vis_pre: torch.Tensor,                          # [B, N, Hv, Wv, vis_dim]
-        text_tokens: torch.Tensor,                      # [B, P, text_dim] (strictly P0.5 prompt-only L0!)
-        text_mask: torch.Tensor,                        # [B, P] bool
+        text_tokens: torch.Tensor,                      # [B, P, text_dim] OR [B, N, P, text_dim] (strictly P0.5 prompt-only!)
+        text_mask: torch.Tensor,                        # [B, P] OR [B, N, P] bool
         *,
         vis_mid: Optional[torch.Tensor] = None,         # [B, N, Hv, Wv, vis_dim]
         vis_merged: Optional[torch.Tensor] = None,      # [B, N, Hm, Wm, merged_dim]
         rgb_hr: Optional[torch.Tensor] = None,          # [B, N, 3, H_rgb, W_rgb]
-        text_tokens_aux: Optional[torch.Tensor] = None, # [B, P, text_dim] (strictly P0.5 prompt-only L8!)
+        text_tokens_aux: Optional[torch.Tensor] = None, # [B, P, text_dim] OR [B, N, P, text_dim] (strictly P0.5 prompt-only L8!)
         view_mask: Optional[torch.Tensor] = None,       # [B, N] bool
         gt_boxes_cxcywh: Optional[torch.Tensor] = None, # Optional aux training branch ONLY
         use_checkpoint: bool = False,
     ) -> QwenMicroGrounderOutput:
         bsz, n_views, hv, wv, d_v = vis_pre.shape
-        p_len = text_tokens.shape[1]
         bn = bsz * n_views
 
         vp_f = vis_pre.reshape(bn, hv, wv, d_v)
@@ -671,13 +670,20 @@ class QwenMicroGrounder(nn.Module):
             else None
         )
         rgb_f = rgb_hr.reshape(bn, rgb_hr.shape[2], rgb_hr.shape[3], rgb_hr.shape[4]) if rgb_hr is not None else None
-        txt_f = text_tokens.unsqueeze(1).expand(bsz, n_views, p_len, self.text_dim).reshape(bn, p_len, self.text_dim)
-        taux_f = (
-            text_tokens_aux.unsqueeze(1).expand(bsz, n_views, p_len, self.text_dim).reshape(bn, p_len, self.text_dim)
-            if text_tokens_aux is not None
-            else None
-        )
-        tmask_f = text_mask.bool().unsqueeze(1).expand(bsz, n_views, p_len).reshape(bn, p_len)
+        if text_tokens.ndim == 4:
+            p_len = text_tokens.shape[2]
+            txt_f = text_tokens.reshape(bn, p_len, self.text_dim)
+            taux_f = text_tokens_aux.reshape(bn, p_len, self.text_dim) if text_tokens_aux is not None else None
+            tmask_f = text_mask.bool().reshape(bn, p_len)
+        else:
+            p_len = text_tokens.shape[1]
+            txt_f = text_tokens.unsqueeze(1).expand(bsz, n_views, p_len, self.text_dim).reshape(bn, p_len, self.text_dim)
+            taux_f = (
+                text_tokens_aux.unsqueeze(1).expand(bsz, n_views, p_len, self.text_dim).reshape(bn, p_len, self.text_dim)
+                if text_tokens_aux is not None
+                else None
+            )
+            tmask_f = text_mask.bool().unsqueeze(1).expand(bsz, n_views, p_len).reshape(bn, p_len)
         gtb_f = (
             gt_boxes_cxcywh.reshape(bn, gt_boxes_cxcywh.shape[2], 4)
             if gt_boxes_cxcywh is not None
@@ -715,16 +721,16 @@ class QwenMicroGrounder(nn.Module):
                 if gtb_f is not None:
                     out_keys = out_keys + (("gt_mask_logits_28", "roi_refined_jit_xyxy") if self.cfg.use_roi_refine else ("gt_mask_logits_28",))
 
-                def _ckpt_call(_vp, _txt, _tm):
+                def _ckpt_call(_vp, _txt, _tm, _s=s, _e=e):
                     d_out = self._forward_flat(
                         _vp,
                         _txt,
                         _tm,
-                        vmid_f[s:e] if vmid_f is not None else None,
-                        vmer_f[s:e] if vmer_f is not None else None,
-                        rgb_f[s:e] if rgb_f is not None else None,
-                        taux_f[s:e] if taux_f is not None else None,
-                        gtb_f[s:e] if gtb_f is not None else None,
+                        vmid_f[_s:_e] if vmid_f is not None else None,
+                        vmer_f[_s:_e] if vmer_f is not None else None,
+                        rgb_f[_s:_e] if rgb_f is not None else None,
+                        taux_f[_s:_e] if taux_f is not None else None,
+                        gtb_f[_s:_e] if gtb_f is not None else None,
                     )
                     return tuple(d_out[k] for k in out_keys)
 
@@ -773,3 +779,395 @@ class QwenMicroGrounder(nn.Module):
             gt_mask_logits_28=_unflat(raw["gt_mask_logits_28"]) if "gt_mask_logits_28" in raw else None,
             roi_refined_jit_xyxy=_unflat(raw["roi_refined_jit_xyxy"]) if "roi_refined_jit_xyxy" in raw else None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Direct QwenMicroGrounder Training Loss (Spatial-V2 v1.1, FSDP2-Safe)
+# ---------------------------------------------------------------------------
+
+
+def build_anisotropic_gaussian_targets(
+    boxes_xyxy_list: List[List[Tuple[float, float, float, float]]],
+    hf: int,
+    wf: int,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build CenterNet anisotropic Gaussian heatmap + FCOS dense box targets on `(hf, wf)`."""
+    bsz = len(boxes_xyxy_list)
+    hm_target = torch.zeros((bsz, 1, hf, wf), device=device, dtype=torch.float32)
+    box_target = torch.zeros((bsz, 4, hf, wf), device=device, dtype=torch.float32)
+    pos_mask = torch.zeros((bsz, hf, wf), device=device, dtype=torch.bool)
+    pos_weight = torch.zeros((bsz, hf, wf), device=device, dtype=torch.float32)
+
+    ys = (torch.arange(hf, device=device, dtype=torch.float32) + 0.5) / float(hf)
+    xs = (torch.arange(wf, device=device, dtype=torch.float32) + 0.5) / float(wf)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+
+    cell_dx = 1.0 / float(wf)
+    cell_dy = 1.0 / float(hf)
+
+    for bi, boxes in enumerate(boxes_xyxy_list):
+        if not boxes:
+            continue
+        best_area = torch.full((hf, wf), 1e9, device=device, dtype=torch.float32)
+        for (x1, y1, x2, y2) in boxes:
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            bw = max(1e-4, x2 - x1)
+            bh = max(1e-4, y2 - y1)
+            area = bw * bh
+
+            sig_x = max(0.65 * cell_dx, bw / 4.5)
+            sig_y = max(0.65 * cell_dy, bh / 4.5)
+            g = torch.exp(-0.5 * (((gx - cx) / sig_x) ** 2 + ((gy - cy) / sig_y) ** 2))
+            ix = max(0, min(wf - 1, int(cx * wf)))
+            iy = max(0, min(hf - 1, int(cy * hf)))
+            g[iy, ix] = 1.0
+            hm_target[bi, 0] = torch.maximum(hm_target[bi, 0], g)
+
+            inside = (gx >= x1) & (gx <= x2) & (gy >= y1) & (gy <= y2)
+            if bw > 4.0 * cell_dx and bh > 4.0 * cell_dy:
+                rx = max(1.5 * cell_dx, 0.35 * bw)
+                ry = max(1.5 * cell_dy, 0.35 * bh)
+                inside = inside & ((gx - cx).abs() <= rx) & ((gy - cy).abs() <= ry)
+            inside[iy, ix] = True
+
+            assign = inside & (area < best_area)
+            if assign.any():
+                best_area[assign] = area
+                pos_mask[bi] = pos_mask[bi] | assign
+                pos_weight[bi, assign] = g.clamp(min=0.25)[assign]
+                box_target[bi, 0, assign] = x1
+                box_target[bi, 1, assign] = y1
+                box_target[bi, 2, assign] = x2
+                box_target[bi, 3, assign] = y2
+
+    return hm_target, box_target, pos_mask, pos_weight
+
+
+def centernet_focal_loss(hm_logits: torch.Tensor, hm_target: torch.Tensor) -> torch.Tensor:
+    """Modified CornerNet/CenterNet focal loss with `(1 - Y)^4` Gaussian penalty decay."""
+    log_p = F.logsigmoid(hm_logits.float())
+    log_1mp = F.logsigmoid(-hm_logits.float())
+    p = log_p.exp()
+
+    pos_inds = hm_target.eq(1.0)
+    neg_inds = ~pos_inds
+    neg_weights = torch.pow(1.0 - hm_target, 4.0)
+
+    pos_loss = -torch.pow(1.0 - p, 2.0) * log_p * pos_inds.float()
+    neg_loss = -torch.pow(p, 2.0) * log_1mp * neg_weights * neg_inds.float()
+
+    num_pos = pos_inds.float().sum().clamp(min=1.0)
+    denom = torch.maximum(num_pos, torch.tensor(float(hm_logits.shape[0]), device=hm_logits.device))
+    return (pos_loss.sum() + neg_loss.sum()) / denom
+
+
+def dice_bce_mask_loss(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Combined BCE + soft Dice loss on `[M, H, W]` eroded masklet predictions."""
+    logits_f = logits.float()
+    target_f = target.float()
+    bce = F.binary_cross_entropy_with_logits(logits_f, target_f, reduction="mean")
+    prob = torch.sigmoid(logits_f)
+    dims = tuple(range(1, prob.ndim))
+    inter = (prob * target_f).sum(dim=dims)
+    denom = prob.sum(dim=dims) + target_f.sum(dim=dims)
+    dice = 1.0 - (2.0 * inter + 1.0) / (denom + 1.0)
+    return bce + dice.mean()
+
+
+def project_mask28_batch_to_56(
+    masks_28: torch.Tensor,
+    boxes_xyxy: torch.Tensor,
+    is_present: torch.Tensor,
+    size: int = 56,
+) -> torch.Tensor:
+    """Project `[M, 28, 28]` box-canonical masks onto `[M, size, size]` full-frame canvas targets."""
+    m_cnt = masks_28.shape[0]
+    device = masks_28.device
+    ys = (torch.arange(size, device=device, dtype=torch.float32) + 0.5) / float(size)
+    xs = (torch.arange(size, device=device, dtype=torch.float32) + 0.5) / float(size)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+
+    x1 = boxes_xyxy[:, 0:1, None].float()
+    y1 = boxes_xyxy[:, 1:2, None].float()
+    bw = (boxes_xyxy[:, 2:3, None].float() - x1).clamp(min=1e-4)
+    bh = (boxes_xyxy[:, 3:4, None].float() - y1).clamp(min=1e-4)
+    u = ((gx[None, :, :] - x1) / bw) * 2.0 - 1.0
+    v = ((gy[None, :, :] - y1) / bh) * 2.0 - 1.0
+    grid = torch.stack([u, v], dim=-1)  # [M, size, size, 2]
+    proj = F.grid_sample(
+        masks_28.float().unsqueeze(1), grid, mode="bilinear", padding_mode="zeros", align_corners=False
+    ).squeeze(1)
+    pres_m = (is_present.float() > 0.5).float().view(m_cnt, 1, 1)
+    return (proj * pres_m).clamp(0.0, 1.0)
+
+
+def compute_micro_grounder_loss(
+    outputs: QwenMicroGrounderOutput | Dict[str, torch.Tensor],
+    *,
+    is_present: torch.Tensor,
+    gt_boxes_cxcywh: Optional[torch.Tensor] = None,
+    gt_boxes_xyxy: Optional[torch.Tensor] = None,
+    gt_mask_28: torch.Tensor,
+    gt_mask_56: Optional[torch.Tensor] = None,
+    qmg_valid: Optional[torch.Tensor] = None,
+    is_micro: Optional[torch.Tensor] = None,
+    boxes_xyxy_list: Optional[List[List[Tuple[float, float, float, float]]]] = None,
+) -> Dict[str, torch.Tensor]:
+    """Direct `QwenMicroGrounder` training loss (ported cleanly from `work_qwen_micro_grounder/model.py`).
+
+    Supports both multi-view `QwenMicroGrounderOutput` (`[B, N, ...]`) and flat dict outputs, with
+    strict per-view/per-sample `qmg_valid` masking so inactive samples/ranks return an FSDP2-safe
+    `0.0 * sum(...)` graph-attached zero without breaking distributed collectives!
+    """
+    if isinstance(outputs, QwenMicroGrounderOutput):
+        hm_all = outputs.hm_logits
+        ltrb_all = outputs.ltrb_map
+        coarse_all = outputs.coarse_mask_logits
+        pres_all = outputs.presence_logit
+        s1_boxes_all = outputs.stage1_boxes_xyxy
+        topk_boxes_all = outputs.topk_boxes_xyxy
+        topk_m28_all = outputs.topk_mask_logits_28
+        gt_m28_all = outputs.gt_mask_logits_28
+        roi_jit_all = outputs.roi_refined_jit_xyxy
+    else:
+        hm_all = outputs["hm_logits"]
+        ltrb_all = outputs["ltrb_map"]
+        coarse_all = outputs["coarse_mask_logits"]
+        pres_all = outputs["presence_logit"]
+        s1_boxes_all = outputs["stage1_boxes_xyxy"]
+        topk_boxes_all = outputs["topk_boxes_xyxy"]
+        topk_m28_all = outputs["topk_mask_logits_28"]
+        gt_m28_all = outputs.get("gt_mask_logits_28")
+        roi_jit_all = outputs.get("roi_refined_jit_xyxy")
+
+    # Flatten leading batch/view dims -> [M, ...]
+    is_multiview = hm_all.ndim == 5
+    if is_multiview:
+        bsz, n_views, _, hf, wf = hm_all.shape
+        m_tot = bsz * n_views
+        hm_flat = hm_all.reshape(m_tot, 1, hf, wf)
+        ltrb_flat = ltrb_all.reshape(m_tot, 4, hf, wf)
+        coarse_flat = coarse_all.reshape(m_tot, 1, hf, wf)
+        pres_flat = pres_all.reshape(m_tot)
+        s1_flat = s1_boxes_all.reshape(m_tot, s1_boxes_all.shape[2], 4)
+        topk_flat = topk_boxes_all.reshape(m_tot, topk_boxes_all.shape[2], 4)
+        topk_m28_flat = topk_m28_all.reshape(m_tot, topk_m28_all.shape[2], topk_m28_all.shape[3], topk_m28_all.shape[4])
+        gt_m28_pred_flat = (
+            gt_m28_all.reshape(m_tot, gt_m28_all.shape[2], gt_m28_all.shape[3], gt_m28_all.shape[4])
+            if gt_m28_all is not None
+            else None
+        )
+        roi_jit_flat = (
+            roi_jit_all.reshape(m_tot, roi_jit_all.shape[2], 4) if roi_jit_all is not None else None
+        )
+    else:
+        m_tot, _, hf, wf = hm_all.shape
+        hm_flat = hm_all
+        ltrb_flat = ltrb_all
+        coarse_flat = coarse_all
+        pres_flat = pres_all.reshape(m_tot)
+        s1_flat = s1_boxes_all
+        topk_flat = topk_boxes_all
+        topk_m28_flat = topk_m28_all
+        gt_m28_pred_flat = gt_m28_all
+        roi_jit_flat = roi_jit_all
+
+    device = hm_flat.device
+
+    # FSDP2-safe zero-weight anchor attaching EVERY head output tensor on all ranks!
+    anchor_zero = (
+        hm_flat.float().sum()
+        + ltrb_flat.float().sum()
+        + coarse_flat.float().sum()
+        + pres_flat.float().sum()
+        + topk_flat.float().sum()
+        + topk_m28_flat.float().sum()
+    ) * 0.0
+    if gt_m28_pred_flat is not None:
+        anchor_zero = anchor_zero + gt_m28_pred_flat.float().sum() * 0.0
+    if roi_jit_flat is not None:
+        anchor_zero = anchor_zero + roi_jit_flat.float().sum() * 0.0
+
+    valid_flat = (
+        qmg_valid.to(device=device).bool().reshape(m_tot)
+        if qmg_valid is not None
+        else torch.ones((m_tot,), dtype=torch.bool, device=device)
+    )
+    if not bool(valid_flat.any().item()):
+        z0 = anchor_zero.detach()
+        return {
+            "loss": anchor_zero,
+            "loss_hm": z0,
+            "loss_empty_peak": z0,
+            "loss_box": z0,
+            "loss_roi": z0,
+            "loss_pres": z0,
+            "loss_coarse": z0,
+            "loss_mask28": z0,
+        }
+
+    # Resolve flat targets
+    pres_tgt_all = is_present.to(device=device).float().reshape(m_tot)
+    m28_tgt_all = gt_mask_28.to(device=device).float().reshape(m_tot, gt_mask_28.shape[-2], gt_mask_28.shape[-1])
+    if gt_boxes_xyxy is not None:
+        boxes_xyxy_all = gt_boxes_xyxy.to(device=device).float().reshape(m_tot, 4)
+    elif gt_boxes_cxcywh is not None:
+        boxes_xyxy_all = cxcywh_to_xyxy(gt_boxes_cxcywh.to(device=device).float().reshape(m_tot, 4))
+    else:
+        boxes_xyxy_all = torch.tensor([0.45, 0.45, 0.55, 0.55], device=device, dtype=torch.float32).unsqueeze(0).expand(m_tot, 4)
+
+    if gt_mask_56 is not None:
+        m56_tgt_all = gt_mask_56.to(device=device).float().reshape(m_tot, gt_mask_56.shape[-2], gt_mask_56.shape[-1])
+    else:
+        m56_tgt_all = project_mask28_batch_to_56(m28_tgt_all, boxes_xyxy_all, pres_tgt_all, size=56)
+
+    if is_micro is not None:
+        micro_all = is_micro.to(device=device).bool().reshape(m_tot)
+    else:
+        areas = (boxes_xyxy_all[:, 2] - boxes_xyxy_all[:, 0]).clamp(min=0.0) * (
+            boxes_xyxy_all[:, 3] - boxes_xyxy_all[:, 1]
+        ).clamp(min=0.0)
+        micro_all = (pres_tgt_all > 0.5) & (areas < 0.01)
+
+    # Slice strictly to active `qmg_valid` rows
+    idx_valid = valid_flat.nonzero(as_tuple=False).squeeze(-1)
+    hm_logits = hm_flat[idx_valid]
+    ltrb_map = ltrb_flat[idx_valid]
+    coarse_logits = coarse_flat[idx_valid]
+    pres_logit = pres_flat[idx_valid]
+    s1_valid = s1_flat[idx_valid]
+    topk_valid = topk_flat[idx_valid]
+    gt_m28_pred_v = gt_m28_pred_flat[idx_valid] if gt_m28_pred_flat is not None else None
+    roi_jit_v = roi_jit_flat[idx_valid] if roi_jit_flat is not None else None
+
+    pres_v = pres_tgt_all[idx_valid]
+    m28_v = m28_tgt_all[idx_valid]
+    m56_v = m56_tgt_all[idx_valid]
+    xyxy_v = boxes_xyxy_all[idx_valid]
+    micro_v = micro_all[idx_valid]
+    n_act = hm_logits.shape[0]
+
+    if boxes_xyxy_list is not None:
+        valid_idx_list = idx_valid.detach().cpu().tolist()
+        active_boxes_list = [boxes_xyxy_list[i] for i in valid_idx_list]
+    else:
+        active_boxes_list = []
+        xyxy_cpu = xyxy_v.detach().cpu().tolist()
+        pres_cpu = pres_v.detach().cpu().tolist()
+        for p_flag, bx in zip(pres_cpu, xyxy_cpu):
+            if p_flag > 0.5:
+                active_boxes_list.append([(float(bx[0]), float(bx[1]), float(bx[2]), float(bx[3]))])
+            else:
+                active_boxes_list.append([])
+
+    hm_target, box_target_xyxy, pos_mask, pos_weight = build_anisotropic_gaussian_targets(
+        active_boxes_list, hf, wf, device
+    )
+
+    # 1. CenterNet focal heatmap loss + hard-negative max-peak veto on empty frames
+    loss_hm = centernet_focal_loss(hm_logits, hm_target)
+    empty_mask = pres_v < 0.5
+    if empty_mask.any():
+        empty_max_hm = hm_logits[empty_mask].flatten(1).max(dim=1).values
+        loss_empty_peak = F.softplus(empty_max_hm.float() + 1.5).mean()
+    else:
+        loss_empty_peak = hm_logits.new_zeros((), dtype=torch.float32)
+
+    # 2. Scale-invariant FCOS GIoU + L1 box loss
+    if pos_mask.any():
+        ys = (torch.arange(hf, device=device, dtype=torch.float32) + 0.5) / float(hf)
+        xs = (torch.arange(wf, device=device, dtype=torch.float32) + 0.5) / float(wf)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        ltrb_f = ltrb_map.float()
+        pred_x1 = (gx[None] - ltrb_f[:, 0]).clamp(0.0, 1.0)
+        pred_y1 = (gy[None] - ltrb_f[:, 1]).clamp(0.0, 1.0)
+        pred_x2 = (gx[None] + ltrb_f[:, 2]).clamp(0.0, 1.0)
+        pred_y2 = (gy[None] + ltrb_f[:, 3]).clamp(0.0, 1.0)
+        pred_xyxy = torch.stack([pred_x1, pred_y1, pred_x2, pred_y2], dim=-1)
+        gt_xyxy_grid = box_target_xyxy.permute(0, 2, 3, 1)
+
+        row_scale = torch.where(micro_v.view(n_act, 1, 1), 1.5, 1.0)
+        w_eff = (pos_weight * row_scale)[pos_mask]
+        w_sum = w_eff.sum().clamp(min=1e-6)
+
+        _, giou = box_iou_and_giou(pred_xyxy[pos_mask], gt_xyxy_grid[pos_mask])
+        loss_giou = ((1.0 - giou) * w_eff).sum() / w_sum
+        loss_l1 = (F.l1_loss(pred_xyxy[pos_mask], gt_xyxy_grid[pos_mask], reduction="none").sum(dim=-1) * w_eff).sum() / w_sum
+        loss_box = 2.0 * loss_giou + 5.0 * loss_l1
+    else:
+        loss_box = ltrb_map.new_zeros((), dtype=torch.float32)
+
+    # 2b. Stage-2 Cascade RoI box refiner loss (jittered GT + Stage-1 Top-1 high-overlap proposals)
+    pos_rows = pres_v > 0.5
+    if pos_rows.any() and roi_jit_v is not None:
+        ref_j = roi_jit_v[pos_rows, 0].float()
+        gt_p = xyxy_v[pos_rows].float()
+        _, giou_r = box_iou_and_giou(ref_j, gt_p)
+        loss_roi = 2.0 * (1.0 - giou_r).mean() + 5.0 * F.l1_loss(ref_j, gt_p, reduction="mean")
+        s1_top1 = s1_valid[pos_rows, 0].float().detach()
+        iou_s1, _ = box_iou_and_giou(s1_top1, gt_p)
+        good_s1 = iou_s1 >= 0.20
+        if good_s1.any():
+            ref_s1 = topk_valid[pos_rows, 0][good_s1].float()
+            _, giou_s1r = box_iou_and_giou(ref_s1, gt_p[good_s1])
+            loss_roi = loss_roi + 1.0 * (1.0 - giou_s1r).mean() + 2.5 * F.l1_loss(ref_s1, gt_p[good_s1], reduction="mean")
+    else:
+        loss_roi = hm_logits.new_zeros((), dtype=torch.float32)
+
+    # 3. Calibrated presence BCE + pairwise tail-ranking loss
+    pres_f = pres_logit.float()
+    pres_w = torch.where(empty_mask, 1.50, 1.0).to(device=device, dtype=torch.float32)
+    loss_pres_bce = (F.binary_cross_entropy_with_logits(pres_f, pres_v.float(), reduction="none") * pres_w).mean()
+    loss_pres_reg = 0.004 * pres_f.square().mean()
+    if pos_rows.any() and empty_mask.any():
+        p_pos = pres_f[pos_rows]
+        p_neg = pres_f[empty_mask]
+        diff_mat = p_neg[:, None] - p_pos[None, :] + 1.5
+        loss_pres_rank = F.softplus(diff_mat).mean()
+    else:
+        loss_pres_rank = pres_f.new_zeros((), dtype=torch.float32)
+    loss_pres = loss_pres_bce + 0.5 * loss_pres_rank + loss_pres_reg
+
+    # 4. Full-frame 56x56 coarse eroded mask loss
+    coarse_56 = F.interpolate(coarse_logits.float(), size=(56, 56), mode="bilinear", align_corners=False).squeeze(1)
+    loss_coarse_bce = F.binary_cross_entropy_with_logits(coarse_56, m56_v.float(), reduction="mean")
+    if pos_rows.any():
+        p_c = torch.sigmoid(coarse_56[pos_rows])
+        t_c = m56_v[pos_rows].float()
+        inter = (p_c * t_c).sum(dim=(1, 2))
+        denom = p_c.sum(dim=(1, 2)) + t_c.sum(dim=(1, 2))
+        loss_coarse_dice = (1.0 - (2.0 * inter + 1.0) / (denom + 1.0)).mean()
+    else:
+        loss_coarse_dice = coarse_56.new_zeros((), dtype=torch.float32)
+    loss_coarse = loss_coarse_bce + loss_coarse_dice
+
+    # 5. Box-canonical 28x28 eroded masklet loss on positive rows
+    if pos_rows.any() and gt_m28_pred_v is not None:
+        pred_m28 = gt_m28_pred_v[pos_rows, 0]
+        tgt_m28 = m28_v[pos_rows].float()
+        loss_mask28 = dice_bce_mask_loss(pred_m28, tgt_m28)
+    else:
+        loss_mask28 = hm_logits.new_zeros((), dtype=torch.float32)
+
+    total = (
+        1.0 * loss_hm
+        + 0.5 * loss_empty_peak
+        + 1.5 * loss_box
+        + 1.0 * loss_roi
+        + 2.0 * loss_pres
+        + 1.0 * loss_coarse
+        + 1.5 * loss_mask28
+        + anchor_zero
+    )
+    return {
+        "loss": total,
+        "loss_hm": loss_hm.detach(),
+        "loss_empty_peak": loss_empty_peak.detach(),
+        "loss_box": loss_box.detach(),
+        "loss_roi": loss_roi.detach(),
+        "loss_pres": loss_pres.detach(),
+        "loss_coarse": loss_coarse.detach(),
+        "loss_mask28": loss_mask28.detach(),
+    }

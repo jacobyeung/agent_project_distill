@@ -337,11 +337,24 @@ def select_stop_threshold(
 
 def run_calibrate(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    param_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     blocked = get_blocked_eval_scenes(args.split_manifest)
     dev_scenes = [s.strip() for s in args.dev_scenes.split(",") if s.strip()]
+    eff_bundle_dir = Path(args.spatial_v2_bundle) if args.spatial_v2_bundle else args.bundle_dir
 
     t0 = time.time()
-    policy, meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=torch.bfloat16)
+    from spatial_v2_nav_bridge import is_spatial_v2_bundle, load_any_nav_policy_bundle, update_bundle_stop_threshold
+
+    if args.spatial_v2_bundle or is_spatial_v2_bundle(eff_bundle_dir):
+        policy, meta = load_any_nav_policy_bundle(
+            eff_bundle_dir,
+            device=device,
+            param_dtype=param_dtype,
+            fast_deltanet_backend=(args.fast_deltanet_backend or None),  # type: ignore[arg-type]
+            action_exit_layer=args.action_exit_layer,
+        )
+    else:
+        policy, meta = load_nav_policy_bundle(eff_bundle_dir, device=device, param_dtype=param_dtype)
     policy.eval()
     fp32_n = int(meta["verified_fp32_count"])
 
@@ -433,11 +446,8 @@ def run_calibrate(args: argparse.Namespace) -> None:
         objective=args.cal_objective,
         max_premature_stop_rate=args.max_premature_stop_rate,
     )
-    # Freeze calibrated threshold directly in bundle nav_policy_config.json!
-    cfg_path = args.bundle_dir / "nav_policy_config.json"
-    cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
-    cfg_json["stop_threshold"] = chosen_tau
-    cfg_path.write_text(json.dumps(cfg_json, indent=2) + "\n", encoding="utf-8")
+    # Freeze calibrated threshold directly in bundle config (Spatial-V2 or legacy Qwen35NavPolicy)!
+    update_bundle_stop_threshold(eff_bundle_dir, chosen_tau)
 
     # Compute stop prob distribution stats
     pos_sp = [sp for sp, g in zip(clean["stop_probs"], clean["gts"]) if g == 0]
@@ -445,7 +455,7 @@ def run_calibrate(args: argparse.Namespace) -> None:
 
     out = {
         "status": "CALIBRATED",
-        "bundle_dir": str(args.bundle_dir),
+        "bundle_dir": str(eff_bundle_dir),
         "verified_fp32_count": fp32_n,
         "dev_scenes": sc_keys,
         "num_dev_episodes": len(ep_groups),
@@ -478,6 +488,14 @@ def main() -> None:
     ap.add_argument("--mode", type=str, required=True, choices=["overfit128", "calibrate"])
     ap.add_argument("--init-ckpt", type=str, default="/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights")
     ap.add_argument("--bundle-dir", type=Path, default=Path(""))
+    ap.add_argument("--spatial-v2-bundle", type=str, default="", help="Optional Spatial-V2 Nav-VLA bundle directory")
+    ap.add_argument(
+        "--fast-deltanet-backend",
+        type=str,
+        default="",
+        choices=["", "reference", "solve_triangular", "triton_fwdsub"],
+    )
+    ap.add_argument("--action-exit-layer", type=int, default=None)
     ap.add_argument("--shard-dir", type=Path, default=Path("/scratch/jjyeung/orch_home_distill/work_nav_e2e_vla/out/shards_train_10pct_s0"))
     ap.add_argument("--split-manifest", type=Path, default=DEFAULT_SPLIT_MANIFEST)
     ap.add_argument("--dev-scenes", type=str, default=DEFAULT_DEV_SCENES)

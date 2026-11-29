@@ -1,0 +1,1212 @@
+"""Single-Checkpoint End-to-End Spatial-V2 Stage-4b R2R-CE Navigation VLA Bridge.
+
+Connects any sealed Spatial-V2 bundle — unified (`bundle_config.json` + `model.safetensors`)
+OR consolidated (`model_config.json` + `dtype_manifest.json` + `model_consolidated.safetensors`) —
+directly into the verified `work_nav_e2e_vla/` N1_v3 navigation recipe:
+  - 100% single end-to-end differentiable checkpoint (`SpatialV2Stage2Model`):
+    Qwen3.5 ViT + native Arm C (`pmap_cam_latest`) + `QwenMicroGrounder` (L8) +
+    `StructuredSE3ControlSlots` (`slot_tokens`, L16/L24) + `FactorizedNavActionHead`
+    (`factorized_stop=True`, `native_spatial_conditioning=True`, `detach_backbone=False`).
+  - ZERO external depth, detector, pose, or pixel-click subprocesses at train or rollout.
+  - Strictly admissible `--proprio-mode none` & zero `prev_action` (0.0 sensitivity to simulator state).
+  - Causal `4-global + 4-recent` (`hybrid_4g4r`) multi-view history right-aligned so
+    `pmap_cam[:, -1]` ALWAYS corresponds to the exact current observation `step_t`, while
+    masked slots are zeroed prior to ViT and Arm C encoding (0.0 future/padding leakage).
+  - Strict 72/72 FP32 `GatedDeltaNet` (`linear_attn.{A_log, dt_bias, norm.weight}`) protection,
+    `apply_fsdp2_mixed_precision` multi-GPU training, single-checkpoint `export_consolidated_bundle`,
+    and fast inference serving (`--fast-deltanet-backend triton_fwdsub`, `--action-exit-layer 24`).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file as safetensors_load_file
+from transformers import AutoTokenizer
+from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
+
+from nav_dataset import (
+    AUX_POLAR_DIM,
+    NUM_ACTIONS,
+    PROPRIO_DIM,
+    select_causal_history_indices,
+)
+from nav_policy import (
+    EXPECTED_DELTANET_FP32_COUNT,
+    _SurrogateHashTokenizer,
+    load_nav_policy_bundle,
+)
+from spatial_v2.config import (
+    ArmCV1Config,
+    FastDeltaNetConfig,
+    MicroGrounderConfig,
+    NavV1Config,
+    ServingConfig,
+    VisionLoRAConfig,
+)
+from spatial_v2.fast_deltanet import DeltaNetBackend, install_fast_deltanet_backend
+from spatial_v2.nav_head import FactorizedNavActionHead
+from spatial_v2.stage2_model import (
+    SpatialV2Stage2Model,
+    apply_fsdp2_mixed_precision,
+    collect_fp32_dtype_manifest,
+    verify_gated_deltanet_fp32,
+)
+from spatial_v2.train_stage2 import export_consolidated_bundle as _export_s2_consolidated_bundle
+
+BundleFormat = Literal["consolidated", "unified", "legacy_nav"]
+
+
+@dataclass
+class SpatialV2NavConfig:
+    """Configuration for the Spatial-V2 Stage-4b Navigation VLA bridge wrapper."""
+
+    backbone_type: str = "spatial_v2"
+    arm_name: str = "V2"
+    spatial_v2_bundle: str = ""
+    history_frames: int = 8
+    history_mode: str = "hybrid_4g4r"
+    image_size: int = 256
+    da3_size_hw: Optional[Tuple[int, int]] = None
+    max_text_tokens: int = 96
+    num_actions: int = NUM_ACTIONS
+    proprio_dim: int = PROPRIO_DIM
+    aux_polar_dim: int = AUX_POLAR_DIM
+    proprio_mode: str = "none"
+    drop_prev_action: bool = True
+    factorized_stop_head: bool = True
+    subgoal_cond_move: bool = True
+    native_spatial_conditioning: bool = True
+    use_aux_polar: bool = True
+    aux_polar_weight: float = 0.25
+    stop_threshold: float = 0.5
+    action_exit_layer: Optional[int] = 24
+    fast_deltanet_backend: str = "reference"
+    detach_backbone: bool = False
+    tiny: bool = False
+    requires_teacher_files: bool = False
+
+
+def detect_bundle_format(bundle_dir: str | Path) -> BundleFormat:
+    """Auto-detect Spatial-V2 consolidated, Spatial-V2 unified, or legacy Qwen35NavPolicy bundle."""
+    bdir = Path(bundle_dir)
+    if (bdir / "model_config.json").is_file() and (bdir / "dtype_manifest.json").is_file():
+        return "consolidated"
+    if (bdir / "bundle_config.json").is_file() and (bdir / "model.safetensors").is_file():
+        return "unified"
+    if (bdir / "nav_policy_config.json").is_file():
+        return "legacy_nav"
+    raise FileNotFoundError(
+        f"Unrecognized bundle directory {bdir}: expected model_config.json+dtype_manifest.json "
+        "(Spatial-V2 consolidated), bundle_config.json+model.safetensors (Spatial-V2 unified), "
+        "or nav_policy_config.json (legacy Qwen35NavPolicy)."
+    )
+
+
+def is_spatial_v2_bundle(bundle_dir: str | Path) -> bool:
+    """Return True if `bundle_dir` is a Spatial-V2 unified or consolidated bundle."""
+    bdir = Path(bundle_dir)
+    if not bdir.is_dir():
+        return False
+    return (
+        ((bdir / "model_config.json").is_file() and (bdir / "dtype_manifest.json").is_file())
+        or ((bdir / "bundle_config.json").is_file() and (bdir / "model.safetensors").is_file())
+    )
+
+
+def _sha256_file(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def _log1mexp(log_p: torch.Tensor) -> torch.Tensor:
+    """Numerically stable `log(1 - exp(log_p))` for `log_p < 0` in FP32."""
+    x = log_p.float().clamp(max=-1e-7)
+    # Threshold at -log(2) ~= -0.69314718056 for optimal precision across (-inf, 0)
+    return torch.where(
+        x > -0.6931471805599453,
+        torch.log((-torch.expm1(x)).clamp_min(1e-30)),
+        torch.log1p((-torch.exp(x)).clamp(min=-1.0 + 1e-7)),
+    )
+
+
+def decompose_factorized_nav_logits(nav_logits: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Recover exact FP32 `(stop_logit [B], move_logits [B, A-1])` from factorized log-probabilities.
+
+    `FactorizedNavActionHead` emits:
+      - `nav_logits[:, 0] = log_sigmoid(stop_logit)`
+      - `nav_logits[:, 1:] = log_sigmoid(-stop_logit) + log_softmax(move_logits)`
+    Therefore:
+      - `stop_logit = log_p_stop - log(1 - p_stop)` (exact inverse of `log_sigmoid`)
+      - `move_log_probs = nav_logits[:, 1:] - log(1 - p_stop)` (exact `log_softmax(move_logits)`).
+    """
+    log_p_stop = nav_logits[:, 0].float().clamp(max=-1e-7)
+    log_not_stop = _log1mexp(log_p_stop)
+    stop_logit = log_p_stop - log_not_stop
+    move_log_probs = nav_logits[:, 1:].float() - log_not_stop.unsqueeze(-1)
+    return stop_logit, move_log_probs
+
+
+def nav_dataset_to_s2_polar(aux_polar: torch.Tensor) -> torch.Tensor:
+    """Convert `[..., 3]` polar targets from `nav_dataset` `[log1p(r), sin, cos]` -> Spatial-V2 `[sin, cos, log1p(r)]`."""
+    return aux_polar[..., [1, 2, 0]]
+
+
+def s2_to_nav_dataset_polar(s2_polar: torch.Tensor) -> torch.Tensor:
+    """Convert `[..., 3]` polar predictions from Spatial-V2 `[sin, cos, log1p(r)]` -> `nav_dataset` `[log1p(r), sin, cos]`."""
+    return s2_polar[..., [2, 0, 1]]
+
+
+def right_align_valid_history(
+    rgb_history: torch.Tensor,
+    frame_mask: torch.Tensor,
+    trim_leading_all_false: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Right-align chronological valid frames per sample so slot `-1` is ALWAYS the current observation `step_t`.
+
+    Args:
+        rgb_history: `[B, K, 3, H, W]` uint8 or float frames (masked slots ignored & zeroed).
+        frame_mask: `[B, K]` bool mask (`True` for valid causal frames `<= step_t`).
+        trim_leading_all_false: drop leading columns that are `False` for every sample in the batch
+            (accelerates batch-1 early rollout steps `t < K-1` and guarantees exact 0.0 parity
+            between `forward()` and `act_step_cached()`).
+    Returns:
+        `(aligned_rgb [B, N, 3, H, W], aligned_mask [B, N] bool, timestamps [B, N] float32)`
+    """
+    if rgb_history.ndim != 5:
+        raise ValueError(f"Expected rgb_history [B, K, 3, H, W], got {tuple(rgb_history.shape)}")
+    bsz, k_frames = frame_mask.shape
+    device = rgb_history.device
+    fmask_b = frame_mask.to(device=device, dtype=torch.bool)
+
+    aligned_rgb = torch.zeros_like(rgb_history)
+    aligned_mask = torch.zeros((bsz, k_frames), device=device, dtype=torch.bool)
+    timestamps = torch.zeros((bsz, k_frames), device=device, dtype=torch.float32)
+
+    for b in range(bsz):
+        valid_pos = torch.nonzero(fmask_b[b], as_tuple=False).squeeze(-1)
+        n_val = int(valid_pos.numel())
+        if n_val == 0:
+            raise ValueError(f"Sample {b} has 0 valid frames in frame_mask.")
+        start = k_frames - n_val
+        aligned_rgb[b, start:] = rgb_history[b].index_select(0, valid_pos)
+        aligned_mask[b, start:] = True
+        timestamps[b, start:] = torch.arange(n_val, device=device, dtype=torch.float32)
+
+    if trim_leading_all_false and k_frames > 1:
+        col_any = aligned_mask.any(dim=0)
+        first_valid_col = int(torch.nonzero(col_any, as_tuple=False)[0].item())
+        if first_valid_col > 0:
+            aligned_rgb = aligned_rgb[:, first_valid_col:].contiguous()
+            aligned_mask = aligned_mask[:, first_valid_col:].contiguous()
+            timestamps = timestamps[:, first_valid_col:].contiguous()
+
+    return aligned_rgb, aligned_mask, timestamps
+
+
+def preprocess_rgb_for_spatial_v2(
+    rgb: torch.Tensor,
+    valid: Optional[torch.Tensor],
+    out_dtype: torch.dtype,
+    target_image_size: Optional[int] = None,
+    da3_size_hw: Optional[Tuple[int, int]] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Normalize and grid-align `[B, N, 3, H, W]` RGB strictly matching `SpatialV2Stage2Model.forward_unified`.
+
+    Applies separate Qwen (`mean=0.5, std=0.5`) and ImageNet (`mean=(0.485,0.456,0.406), std=(0.229,0.224,0.225)`)
+    normalizations while zeroing invalid pixels BEFORE scaling so masked views never leak into stats or features.
+    """
+    bsz, n_views, c, h, w = rgb.shape
+    device = rgb.device
+    qwen_mean = torch.tensor((0.5, 0.5, 0.5), device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+    qwen_std = torch.tensor((0.5, 0.5, 0.5), device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+    img_mean = torch.tensor((0.485, 0.456, 0.406), device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+    img_std = torch.tensor((0.229, 0.224, 0.225), device=device, dtype=torch.float32).view(1, 1, 3, 1, 1)
+
+    val_b = valid.to(device=device, dtype=torch.bool) if valid is not None else None
+    if val_b is not None and bool(val_b.any().item()):
+        rgb_stats_src = rgb[val_b].detach()
+        rgb_clean = torch.where(val_b[:, :, None, None, None], rgb, torch.zeros_like(rgb))
+    elif val_b is not None:
+        rgb_stats_src = rgb.detach()
+        rgb_clean = torch.zeros_like(rgb)
+    else:
+        rgb_stats_src = rgb.detach()
+        rgb_clean = rgb
+
+    if rgb.dtype == torch.uint8:
+        rgb_unit = rgb_clean.float() / 255.0
+    else:
+        r_min = float(rgb_stats_src.min().item()) if rgb_stats_src.numel() > 0 else 0.0
+        r_max = float(rgb_stats_src.max().item()) if rgb_stats_src.numel() > 0 else 0.0
+        if r_min >= 0.0 and r_max > 1.5 and r_max <= 255.0:
+            rgb_unit = rgb_clean.float() / 255.0
+        elif r_min >= 0.0 and r_max <= 1.0:
+            rgb_unit = rgb_clean.float()
+        else:
+            rgb_unit = (rgb_clean.float() * qwen_std + qwen_mean).clamp(0.0, 1.0)
+
+    rgb_q_src = ((rgb_unit - qwen_mean) / qwen_std).to(out_dtype)
+    rgb_d_src = ((rgb_unit - img_mean) / img_std).to(out_dtype)
+    if val_b is not None and not bool(val_b.all().item()):
+        vm_f = val_b[:, :, None, None, None].to(out_dtype)
+        rgb_q_src = rgb_q_src * vm_f
+        rgb_d_src = rgb_d_src * vm_f
+
+    ref_h = int(target_image_size) if target_image_size is not None else h
+    ref_w = int(target_image_size) if target_image_size is not None else w
+    if ref_h % 32 == 0 and ref_w % 32 == 0:
+        grid_h, grid_w = ref_h // 16, ref_w // 16
+    else:
+        grid_h = max(2, int(round(ref_h / 32.0)) * 2)
+        grid_w = max(2, int(round(ref_w / 32.0)) * 2)
+    q_h, q_w = grid_h * 16, grid_w * 16
+
+    if h == q_h and w == q_w:
+        rgb_qwen = rgb_q_src
+    else:
+        rgb_qwen = (
+            F.interpolate(
+                rgb_q_src.reshape(bsz * n_views, c, h, w).float(),
+                size=(q_h, q_w),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            .reshape(bsz, n_views, c, q_h, q_w)
+            .to(out_dtype)
+        )
+
+    if da3_size_hw is not None:
+        da3_h, da3_w = int(da3_size_hw[0]), int(da3_size_hw[1])
+    else:
+        da3_h, da3_w = grid_h * 14, grid_w * 14
+
+    if h == da3_h and w == da3_w:
+        rgb_da3 = rgb_d_src
+    else:
+        rgb_da3 = (
+            F.interpolate(
+                rgb_d_src.reshape(bsz * n_views, c, h, w).float(),
+                size=(da3_h, da3_w),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+            .reshape(bsz, n_views, c, da3_h, da3_w)
+            .to(out_dtype)
+        )
+
+    if val_b is not None and not bool(val_b.all().item()):
+        vm_f = val_b[:, :, None, None, None].to(out_dtype)
+        rgb_qwen = rgb_qwen * vm_f
+        rgb_da3 = rgb_da3 * vm_f
+
+    return rgb_qwen, rgb_da3
+
+
+def _build_s2_from_config_dict(
+    cfg: Dict[str, Any],
+    param_dtype: Optional[torch.dtype],
+    gradient_checkpointing: bool,
+) -> SpatialV2Stage2Model:
+    """Instantiate `SpatialV2Stage2Model` forwarding ALL v1.0 & v1.1 fields from `model_config.json` / `bundle_config.json`."""
+    qwen_cfg = (
+        Qwen3_5Config.from_dict(cfg["qwen_config"])
+        if isinstance(cfg.get("qwen_config"), dict)
+        else None
+    )
+    mg_cfg = MicroGrounderConfig(**cfg["micro_grounder_cfg"]) if isinstance(cfg.get("micro_grounder_cfg"), dict) else None
+    vl_cfg = VisionLoRAConfig(**cfg["vision_lora_cfg"]) if isinstance(cfg.get("vision_lora_cfg"), dict) else None
+    ac_cfg = ArmCV1Config(**cfg["arm_c_v1_cfg"]) if isinstance(cfg.get("arm_c_v1_cfg"), dict) else None
+    fd_cfg = FastDeltaNetConfig(**cfg["fast_deltanet_cfg"]) if isinstance(cfg.get("fast_deltanet_cfg"), dict) else None
+    nv_cfg = NavV1Config(**cfg["nav_v1_cfg"]) if isinstance(cfg.get("nav_v1_cfg"), dict) else None
+    sv_cfg = ServingConfig(**cfg["serving_cfg"]) if isinstance(cfg.get("serving_cfg"), dict) else None
+
+    vla_cfg_d = cfg.get("vla_head_cfg", {}) if isinstance(cfg.get("vla_head_cfg"), dict) else {}
+    gs_cfg_d = cfg.get("geo_slots_cfg", {}) if isinstance(cfg.get("geo_slots_cfg"), dict) else {}
+    slots_impl = cfg.get("slots_implementation", gs_cfg_d.get("implementation", "legacy"))
+
+    return SpatialV2Stage2Model(
+        frontend=cfg["frontend"],
+        init_ckpt=None,
+        qwen_visual_ckpt=None,
+        da3_ckpt=None,
+        da3_arch_config=cfg.get("da3_arch_config"),
+        qwen_config=qwen_cfg,
+        stage1a_ckpt=None,
+        arm_c_ckpt=None,
+        teacher_dim=int(cfg.get("teacher_dim", 64 if cfg.get("tiny") else 3072)),
+        tap_layers=tuple(int(x) for x in cfg.get("tap_layers", (16, 24))),
+        slot_inject_layers=tuple(int(x) for x in cfg.get("slot_inject_layers", (16, 24))),
+        freeze_scale_donor=bool(cfg.get("freeze_scale_donor", True)),
+        scale_donor_enabled=bool(cfg.get("scale_donor_loaded", False)),
+        freeze_qwen_vision=bool(cfg.get("freeze_qwen_vision", False)),
+        lora_rank=int(cfg.get("lora_rank", 16)),
+        lora_alpha=float(cfg.get("lora_alpha", 32.0)),
+        lora_start_block=int(cfg.get("lora_start_block", 24)),
+        unfreeze_last_k=int(cfg.get("unfreeze_last_k", 4)),
+        arm_c_trunk_mode=cfg.get("arm_c_trunk_mode", "last4"),
+        rope_max_coord=int(cfg.get("rope_max_coord", 27)),
+        use_geo_slots=bool(cfg.get("use_geo_slots", True)),
+        depth_fov_norm=bool(cfg.get("depth_fov_norm", True)),
+        use_scale_anchor=bool(cfg.get("use_scale_anchor", True)),
+        use_4d_flow=bool(cfg.get("use_4d_flow", True)),
+        use_vla_aux=bool(cfg.get("use_vla_aux", False)),
+        vla_head_mode=cfg.get("vla_head_mode", "none"),
+        vla_chunk_size=cfg.get("vla_chunk_size"),
+        vla_action_dim=cfg.get("vla_action_dim"),
+        vla_proprio_dim=cfg.get("vla_proprio_dim"),
+        detach_vla_backbone=bool(cfg.get("detach_vla_backbone", False)),
+        allow_compact_fallback=bool(cfg.get("tiny", False)),
+        skip_pretrained_load=True,
+        gradient_checkpointing=gradient_checkpointing,
+        tiny=bool(cfg.get("tiny", False)),
+        param_dtype=param_dtype,
+        micro_grounder_cfg=mg_cfg,
+        vision_lora_cfg=vl_cfg,
+        slots_implementation=slots_impl,
+        arm_c_v1_cfg=ac_cfg,
+        fast_deltanet_cfg=fd_cfg,
+        nav_v1_cfg=nv_cfg,
+        serving_cfg=sv_cfg,
+        canonical_contact_conditioning=bool(vla_cfg_d.get("canonical_contact_conditioning", False)),
+        canonical_pair_consistency_weight=float(vla_cfg_d.get("canonical_pair_consistency_weight", 0.35)),
+        canonical_contact_aux_weight=float(vla_cfg_d.get("canonical_contact_aux_weight", 0.50)),
+        enable_relational_slots=bool(cfg.get("enable_relational_slots", gs_cfg_d.get("enable_relational_slots", False))),
+        relational_topk_slots=int(cfg.get("relational_topk_slots", gs_cfg_d.get("relational_topk_slots", 4))),
+        relational_tau_max=float(cfg.get("relational_tau_max", gs_cfg_d.get("relational_tau_max", 64.0))),
+        slot_gate_init=float(cfg.get("slot_gate_init", gs_cfg_d.get("slot_gate_init", 0.0))),
+        whole_vis_mask_prob=float(cfg.get("whole_vis_mask_prob", gs_cfg_d.get("whole_vis_mask_prob", 0.0))),
+        qmg_loss_weight=float(cfg.get("qmg_loss_weight", 0.5)),
+        zhi_loss_weight=float(cfg.get("zhi_loss_weight", 0.3)),
+    )
+
+
+def cold_load_spatial_v2_model(
+    bundle_dir: str | Path,
+    device: str | torch.device = "cpu",
+    param_dtype: Optional[torch.dtype] = None,
+    gradient_checkpointing: bool = False,
+    offline: bool = True,
+    verify_sha256: bool = True,
+) -> Tuple[SpatialV2Stage2Model, Dict[str, Any]]:
+    """Cold-load ANY sealed Spatial-V2 bundle (consolidated OR unified) 100% offline with 72/72 FP32 verification."""
+    bdir = Path(bundle_dir)
+    fmt = detect_bundle_format(bdir)
+    if fmt == "legacy_nav":
+        raise ValueError(f"{bdir} is a legacy Qwen35NavPolicy bundle, not a Spatial-V2 bundle.")
+
+    prev_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+    prev_tf_offline = os.environ.get("TRANSFORMERS_OFFLINE")
+    try:
+        if offline:
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+        if fmt == "consolidated":
+            model_cfg = json.loads((bdir / "model_config.json").read_text(encoding="utf-8"))
+            manifest = json.loads((bdir / "dtype_manifest.json").read_text(encoding="utf-8"))
+            weights_path = bdir / str(manifest["weights_file"])
+            if not weights_path.is_file():
+                raise FileNotFoundError(f"Missing consolidated weights at {weights_path}")
+            if verify_sha256 and "weights_sha256" in manifest:
+                actual_sha = _sha256_file(weights_path)
+                expected_sha = str(manifest["weights_sha256"])
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Consolidated bundle SHA256 mismatch for {weights_path}: expected {expected_sha}, got {actual_sha}"
+                    )
+            model = _build_s2_from_config_dict(
+                model_cfg,
+                param_dtype=param_dtype,
+                gradient_checkpointing=gradient_checkpointing,
+            )
+            model.enforce_gated_deltanet_fp32()
+            sd = safetensors_load_file(str(weights_path), device="cpu")
+            forbidden = [k for k in sd.keys() if "da3_metric" in k]
+            if forbidden:
+                raise RuntimeError(f"Consolidated bundle contains forbidden da3_metric weights: {forbidden[:5]}")
+            model.load_state_dict(sd, strict=True)
+            model.optimizer_steps = int(model_cfg.get("optimizer_steps", 0))
+            if isinstance(model_cfg.get("trained_subsystems"), dict):
+                model.trained_subsystems = {k: bool(v) for k, v in model_cfg["trained_subsystems"].items()}
+            if param_dtype is not None:
+                model = model.to(device=device, dtype=param_dtype)
+            else:
+                model = model.to(device=device)
+            if model.scale_donor.log_gamma_donor is not None:
+                model.scale_donor.log_gamma_donor.data = model.scale_donor.log_gamma_donor.data.float()
+            model.enforce_gated_deltanet_fp32()
+
+            exp_cnt = int(manifest.get("gated_deltanet_fp32_count", EXPECTED_DELTANET_FP32_COUNT))
+            actual_cnt, _ = verify_gated_deltanet_fp32(model, expected_count=exp_cnt)
+            loaded_manifest = collect_fp32_dtype_manifest(model)
+            if loaded_manifest != manifest.get("gated_deltanet_fp32_tensors", loaded_manifest):
+                raise RuntimeError("Reloaded GatedDeltaNet fp32 tensor manifest does not match exported manifest.")
+            meta: Dict[str, Any] = {
+                "format": "consolidated",
+                "model_config": model_cfg,
+                "dtype_manifest": manifest,
+                "verified_fp32_count": actual_cnt,
+            }
+            return model, meta
+
+        # Unified bundle (`bundle_config.json` + `model.safetensors`)
+        bundle_cfg = json.loads((bdir / "bundle_config.json").read_text(encoding="utf-8"))
+        model = SpatialV2Stage2Model.load_unified_bundle(
+            bdir,
+            device=device,
+            param_dtype=param_dtype,
+            gradient_checkpointing=gradient_checkpointing,
+            strict=True,
+        )
+        lm_layers = model.lm.model.language_model.layers
+        exp_cnt = 3 * sum(1 for lyr in lm_layers if getattr(lyr, "linear_attn", None) is not None)
+        actual_cnt, _ = verify_gated_deltanet_fp32(model, expected_count=exp_cnt)
+        fp32_manifest = (
+            json.loads((bdir / "fp32_manifest.json").read_text(encoding="utf-8"))
+            if (bdir / "fp32_manifest.json").is_file()
+            else {}
+        )
+        return model, {
+            "format": "unified",
+            "model_config": bundle_cfg,
+            "fp32_manifest": fp32_manifest,
+            "verified_fp32_count": actual_cnt,
+        }
+    finally:
+        if offline:
+            if prev_hf_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_hf_offline
+            if prev_tf_offline is None:
+                os.environ.pop("TRANSFORMERS_OFFLINE", None)
+            else:
+                os.environ["TRANSFORMERS_OFFLINE"] = prev_tf_offline
+
+
+def _load_bundle_tokenizer(
+    bundle_dir: str | Path,
+    vocab_size: int,
+    allow_surrogate: bool = False,
+) -> object:
+    bdir = Path(bundle_dir)
+    for cand in (bdir / "tokenizer", bdir):
+        surrogate_f = cand / "surrogate_vocab.json"
+        if surrogate_f.is_file():
+            info = json.loads(surrogate_f.read_text(encoding="utf-8"))
+            return _SurrogateHashTokenizer(vocab_size=int(info["vocab_size"]))
+        if (cand / "tokenizer.json").is_file() or (cand / "tokenizer_config.json").is_file():
+            return AutoTokenizer.from_pretrained(str(cand), local_files_only=True)
+    if allow_surrogate:
+        return _SurrogateHashTokenizer(vocab_size=int(vocab_size))
+    raise FileNotFoundError(
+        f"Spatial-V2 bundle at {bdir} is missing tokenizer files (expected {bdir}/tokenizer or {bdir}/tokenizer.json)."
+    )
+
+
+def attach_factorized_nav_head(
+    s2_model: SpatialV2Stage2Model,
+    stop_threshold: float = 0.5,
+    native_spatial_conditioning: bool = True,
+    init_spatial_gate: float = 0.1,
+    detach_backbone: bool = False,
+) -> bool:
+    """Attach `FactorizedNavActionHead` onto a QA-sealed Spatial-V2 model (`vla_head_mode='none'`).
+
+    If `s2_model.nav_action_head` is ALREADY a `FactorizedNavActionHead` with matching
+    `native_spatial_conditioning`, preserves its trained weights untouched and returns `False`.
+    Returns `True` when a new `FactorizedNavActionHead` was attached.
+    """
+    existing = getattr(s2_model, "nav_action_head", None)
+    if (
+        isinstance(existing, FactorizedNavActionHead)
+        and bool(existing.nav_cfg.native_spatial_conditioning) == bool(native_spatial_conditioning)
+    ):
+        s2_model.vla_head_mode = "nav_head"
+        s2_model.use_vla_aux = True
+        s2_model.detach_vla_backbone = bool(detach_backbone)
+        s2_model.vla_head_cfg.vla_head_mode = "nav_head"
+        s2_model.vla_head_cfg.detach_backbone = bool(detach_backbone)
+        s2_model.nav_v1_cfg.stop_threshold = float(stop_threshold)
+        existing.nav_cfg.stop_threshold = float(stop_threshold)
+        return False
+
+    # Clear any non-nav VLA head if present before attaching FactorizedNavActionHead
+    s2_model.qwen_oft_head = None
+    s2_model.flow_expert = None
+
+    s2_model.vla_head_mode = "nav_head"
+    s2_model.use_vla_aux = True
+    s2_model.detach_vla_backbone = bool(detach_backbone)
+    s2_model.vla_loss_weight = 1.0
+    s2_model.vla_head_cfg.vla_head_mode = "nav_head"
+    s2_model.vla_head_cfg.detach_backbone = bool(detach_backbone)
+    s2_model.vla_head_cfg.nav_num_actions = NUM_ACTIONS
+
+    # Ensure tap layers are valid for this LM depth (default (12, 16, 24) for 32L Qwen3.5)
+    n_layers = int(s2_model.lm.model.language_model.config.num_hidden_layers)
+    valid_taps = tuple(lid for lid in s2_model.vla_head_cfg.tap_layers if 1 <= int(lid) <= n_layers)
+    if not valid_taps:
+        valid_taps = tuple(lid for lid in (12, 16, 24) if lid <= n_layers) or (n_layers,)
+    s2_model.vla_head_cfg.tap_layers = valid_taps
+
+    s2_model.nav_v1_cfg = NavV1Config(
+        factorized_stop=True,
+        native_spatial_conditioning=bool(native_spatial_conditioning),
+        stop_threshold=float(stop_threshold),
+    )
+
+    ref_p = s2_model.lm.model.language_model.embed_tokens.weight
+    nav_head = FactorizedNavActionHead(
+        cfg=s2_model.vla_head_cfg,
+        lm_hidden_size=int(s2_model.cfg.hidden_size),
+        nav_cfg=s2_model.nav_v1_cfg,
+        slot_dim=int(s2_model.geo_slots_cfg.slot_dim),
+    ).to(device=ref_p.device, dtype=ref_p.dtype)
+
+    if nav_head.spatial_gate is not None and init_spatial_gate != 0.0:
+        with torch.no_grad():
+            nav_head.spatial_gate.fill_(float(init_spatial_gate))
+
+    s2_model.nav_action_head = nav_head
+    s2_model.enforce_gated_deltanet_fp32()
+    return True
+
+
+class SpatialV2NavPolicy(nn.Module):
+    """Drop-in single-checkpoint Spatial-V2 Navigation VLA wrapper matching `work_nav_e2e_vla/`'s train & eval API."""
+
+    def __init__(
+        self,
+        cfg: SpatialV2NavConfig,
+        s2_model: SpatialV2Stage2Model,
+        tokenizer: object,
+    ) -> None:
+        super().__init__()
+        if cfg.proprio_mode != "none":
+            raise ValueError(
+                f"SpatialV2NavPolicy enforces strictly admissible --proprio-mode none; got {cfg.proprio_mode!r}"
+            )
+        if not isinstance(s2_model.nav_action_head, FactorizedNavActionHead):
+            raise RuntimeError("SpatialV2NavPolicy requires an attached FactorizedNavActionHead on s2_model.")
+        self.cfg = cfg
+        self.s2 = s2_model
+        self.tokenizer = tokenizer
+        self.s2.enforce_gated_deltanet_fp32()
+
+    @property
+    def lm(self) -> nn.Module:
+        return self.s2.lm
+
+    @property
+    def nav_head(self) -> FactorizedNavActionHead:
+        assert isinstance(self.s2.nav_action_head, FactorizedNavActionHead)
+        return self.s2.nav_action_head
+
+    @classmethod
+    def from_sealed_bundle(
+        cls,
+        bundle_dir: str | Path,
+        cfg: Optional[SpatialV2NavConfig] = None,
+        device: str | torch.device = "cpu",
+        param_dtype: Optional[torch.dtype] = None,
+        gradient_checkpointing: bool = False,
+        init_spatial_gate: float = 0.1,
+        offline: bool = True,
+        verify_sha256: bool = True,
+    ) -> Tuple["SpatialV2NavPolicy", Dict[str, Any]]:
+        """Cold-load any sealed Spatial-V2 bundle (unified or consolidated) and attach `FactorizedNavActionHead`."""
+        bdir = Path(bundle_dir)
+        s2_model, load_meta = cold_load_spatial_v2_model(
+            bdir,
+            device=device,
+            param_dtype=param_dtype,
+            gradient_checkpointing=gradient_checkpointing,
+            offline=offline,
+            verify_sha256=verify_sha256,
+        )
+        eff_cfg = cfg if cfg is not None else SpatialV2NavConfig(spatial_v2_bundle=str(bdir))
+        eff_cfg.spatial_v2_bundle = str(bdir)
+        eff_cfg.tiny = bool(s2_model.tiny)
+        eff_cfg.proprio_mode = "none"
+        eff_cfg.drop_prev_action = True
+        eff_cfg.factorized_stop_head = True
+        eff_cfg.subgoal_cond_move = True
+
+        attached_new = attach_factorized_nav_head(
+            s2_model,
+            stop_threshold=eff_cfg.stop_threshold,
+            native_spatial_conditioning=eff_cfg.native_spatial_conditioning,
+            init_spatial_gate=init_spatial_gate,
+            detach_backbone=eff_cfg.detach_backbone,
+        )
+
+        # Configure serving early-exit layer & fast DeltaNet backend
+        if eff_cfg.action_exit_layer is not None:
+            max_tap = max(int(l) for l in s2_model.vla_head_cfg.tap_layers)
+            if int(eff_cfg.action_exit_layer) < max_tap:
+                raise ValueError(
+                    f"action_exit_layer={eff_cfg.action_exit_layer} < max nav tap_layer={max_tap}"
+                )
+            s2_model.serving_cfg.action_exit_layer = int(eff_cfg.action_exit_layer)
+
+        if eff_cfg.fast_deltanet_backend and eff_cfg.fast_deltanet_backend != "reference":
+            patched = install_fast_deltanet_backend(
+                s2_model.lm,
+                backend=eff_cfg.fast_deltanet_backend,  # type: ignore[arg-type]
+                chunk_size=s2_model.fast_deltanet_cfg.chunk_size,
+            )
+            s2_model.fast_deltanet_cfg.backend = eff_cfg.fast_deltanet_backend  # type: ignore[assignment]
+            s2_model.fast_deltanet_layers_patched = patched
+
+        tokenizer = _load_bundle_tokenizer(
+            bdir,
+            vocab_size=int(s2_model.lm.config.text_config.vocab_size),
+            allow_surrogate=bool(s2_model.tiny),
+        )
+        policy = cls(cfg=eff_cfg, s2_model=s2_model, tokenizer=tokenizer)
+        load_meta["attached_new_nav_head"] = attached_new
+        return policy, load_meta
+
+    @classmethod
+    def load_bundle(
+        cls,
+        bundle_dir: str | Path,
+        device: str | torch.device = "cpu",
+        param_dtype: Optional[torch.dtype] = None,
+        fast_deltanet_backend: Optional[DeltaNetBackend] = None,
+        action_exit_layer: Optional[int] = None,
+        offline: bool = True,
+        verify_sha256: bool = True,
+    ) -> Tuple["SpatialV2NavPolicy", Dict[str, Any]]:
+        """Cold-load a trained Spatial-V2 Nav-VLA consolidated/unified bundle offline with inference overrides."""
+        bdir = Path(bundle_dir)
+        s2_model, load_meta = cold_load_spatial_v2_model(
+            bdir,
+            device=device,
+            param_dtype=param_dtype,
+            gradient_checkpointing=False,
+            offline=offline,
+            verify_sha256=verify_sha256,
+        )
+
+        bridge_cfg_path = bdir / "nav_bridge_config.json"
+        if bridge_cfg_path.is_file():
+            raw_bcfg = json.loads(bridge_cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_bcfg.get("da3_size_hw"), list):
+                raw_bcfg["da3_size_hw"] = tuple(int(x) for x in raw_bcfg["da3_size_hw"])
+            known_fields = set(SpatialV2NavConfig.__dataclass_fields__.keys())
+            cfg = SpatialV2NavConfig(**{k: v for k, v in raw_bcfg.items() if k in known_fields})
+        else:
+            cfg = SpatialV2NavConfig(
+                spatial_v2_bundle=str(bdir),
+                stop_threshold=float(getattr(s2_model.nav_v1_cfg, "stop_threshold", 0.5)),
+                native_spatial_conditioning=bool(getattr(s2_model.nav_v1_cfg, "native_spatial_conditioning", True)),
+                action_exit_layer=getattr(s2_model.serving_cfg, "action_exit_layer", 24),
+                fast_deltanet_backend=str(getattr(s2_model.fast_deltanet_cfg, "backend", "reference")),
+                tiny=bool(s2_model.tiny),
+            )
+
+        # If loading a QA-sealed bundle directly for smoke eval, attach FactorizedNavActionHead cleanly
+        if not isinstance(s2_model.nav_action_head, FactorizedNavActionHead):
+            attach_factorized_nav_head(
+                s2_model,
+                stop_threshold=cfg.stop_threshold,
+                native_spatial_conditioning=cfg.native_spatial_conditioning,
+                init_spatial_gate=0.1,
+                detach_backbone=cfg.detach_backbone,
+            )
+
+        # Sync stop_threshold if model_config.json was updated by calibrate_and_overfit_v3.py
+        if not bridge_cfg_path.is_file():
+            cfg.stop_threshold = float(s2_model.nav_v1_cfg.stop_threshold)
+        else:
+            s2_model.nav_v1_cfg.stop_threshold = float(cfg.stop_threshold)
+            assert isinstance(s2_model.nav_action_head, FactorizedNavActionHead)
+            s2_model.nav_action_head.nav_cfg.stop_threshold = float(cfg.stop_threshold)
+
+        tokenizer = _load_bundle_tokenizer(
+            bdir,
+            vocab_size=int(s2_model.lm.config.text_config.vocab_size),
+            allow_surrogate=bool(s2_model.tiny),
+        )
+        policy = cls(cfg=cfg, s2_model=s2_model, tokenizer=tokenizer)
+
+        if action_exit_layer is not None:
+            policy.set_action_exit_layer(int(action_exit_layer))
+        elif cfg.action_exit_layer is not None:
+            policy.set_action_exit_layer(int(cfg.action_exit_layer))
+
+        if fast_deltanet_backend is not None:
+            policy.set_fast_deltanet_backend(fast_deltanet_backend)
+        elif cfg.fast_deltanet_backend != "reference":
+            policy.set_fast_deltanet_backend(cfg.fast_deltanet_backend)  # type: ignore[arg-type]
+
+        load_meta["arm"] = cfg.arm_name
+        load_meta["bridge_config"] = asdict(cfg)
+        return policy, load_meta
+
+    def set_fast_deltanet_backend(self, backend: DeltaNetBackend) -> int:
+        patched = install_fast_deltanet_backend(
+            self.s2.lm,
+            backend=backend,
+            chunk_size=self.s2.fast_deltanet_cfg.chunk_size,
+        )
+        self.s2.fast_deltanet_cfg.backend = backend
+        self.s2.fast_deltanet_layers_patched = patched
+        self.cfg.fast_deltanet_backend = str(backend)
+        return patched
+
+    def set_action_exit_layer(self, layer: Optional[int]) -> None:
+        if layer is not None:
+            max_tap = max(int(l) for l in self.s2.vla_head_cfg.tap_layers)
+            if int(layer) < max_tap:
+                raise ValueError(f"action_exit_layer={layer} < max nav tap_layer={max_tap}")
+            self.s2.serving_cfg.action_exit_layer = int(layer)
+            self.cfg.action_exit_layer = int(layer)
+        else:
+            self.s2.serving_cfg.action_exit_layer = None
+            self.cfg.action_exit_layer = None
+
+    def enforce_gated_deltanet_fp32(self) -> int:
+        self.s2.enforce_gated_deltanet_fp32()
+        return len(collect_fp32_dtype_manifest(self.s2))
+
+    def verify_fp32_deltanet(
+        self,
+        expected_count: Optional[int] = EXPECTED_DELTANET_FP32_COUNT,
+    ) -> Tuple[int, List[str]]:
+        return verify_gated_deltanet_fp32(self.s2, expected_count=expected_count)
+
+    def to(self, *args, **kwargs) -> "SpatialV2NavPolicy":  # type: ignore[override]
+        self.s2.to(*args, **kwargs)
+        return self
+
+    def bfloat16(self) -> "SpatialV2NavPolicy":  # type: ignore[override]
+        self.s2.bfloat16()
+        return self
+
+    def apply_fsdp2(
+        self,
+        mesh: Optional[object] = None,
+        reshard_after_forward: bool = True,
+    ) -> Dict[str, int]:
+        """Shard `self.s2` via Spatial-V2's uniform-dtype FP32/BF16 FSDP2 helper."""
+        return apply_fsdp2_mixed_precision(
+            self.s2,
+            mesh=mesh,
+            reshard_after_forward=reshard_after_forward,
+        )
+
+    def set_trainable_scope(self, scope: str = "full") -> Dict[str, int]:
+        """Configure trainable parameters cleanly for Orchard 4x H100 `full` FT, `top_taps`, or `head_only`.
+
+        Freezes Stage-2 QA/SF2/aux-tap heads (`tap_pose_heads`, `tap_depth_heads`, `tap_cam_projs`,
+        `sf2_loss`, `front_sf2_probe`, `scale_donor`, `lm_head`, `layers[max_tap:]`) that do not
+        participate in navigation action supervision, while keeping ALL active navigation subsystems
+        (`FactorizedNavActionHead`, `StructuredSE3ControlSlots`, `slot_cross_attns`, `QwenMicroGrounder`,
+        `ArmCNativeFrontend` geometry/trunk, `lm` layers `0..max_tap-1` + `visual`) end-to-end differentiable!
+        """
+        max_tap = max(int(l) for l in self.s2.vla_head_cfg.tap_layers)
+        lm_text = self.s2.lm.model.language_model
+
+        if scope == "full":
+            for p in self.s2.parameters():
+                p.requires_grad = True
+            # Respect any frozen LoRA base weights installed by Spatial-V2 (Arm C / Qwen Vision LoRA)
+            for mod in self.s2.modules():
+                if hasattr(mod, "base") and (hasattr(mod, "lora_a") or hasattr(mod, "lora_A")):
+                    mod.base.requires_grad_(False)
+            # Freeze unused Stage-2 QA / SF2 / aux-tap heads not in the navigation forward graph
+            for attr in ("tap_pose_heads", "tap_depth_heads", "tap_cam_projs", "sf2_loss", "front_sf2_probe", "scale_donor"):
+                sub = getattr(self.s2, attr, None)
+                if sub is not None:
+                    sub.requires_grad_(False)
+            for idx in range(max_tap, len(lm_text.layers)):
+                lm_text.layers[idx].requires_grad_(False)
+            lm_text.norm.requires_grad_(False)
+            if hasattr(self.s2.lm, "lm_head"):
+                self.s2.lm.lm_head.requires_grad_(False)
+            # Ensure core nav geometry + slots + micro_grounder + nav_action_head are trainable
+            self.nav_head.requires_grad_(True)
+            self.s2.slot_cross_attns.requires_grad_(True)
+            if self.s2.micro_grounder is not None:
+                self.s2.micro_grounder.requires_grad_(True)
+            if hasattr(self.s2.frontend, "geo_slots") and self.s2.frontend.geo_slots is not None:
+                self.s2.frontend.geo_slots.requires_grad_(True)
+            if hasattr(self.s2.frontend, "depth_head") and self.s2.frontend.depth_head is not None:
+                self.s2.frontend.depth_head.requires_grad_(True)
+            if hasattr(self.s2.frontend, "pose_head") and self.s2.frontend.pose_head is not None:
+                self.s2.frontend.pose_head.requires_grad_(True)
+        elif scope == "top_taps":
+            for p in self.s2.parameters():
+                p.requires_grad = False
+            if hasattr(self.s2.lm.model.visual, "merger"):
+                self.s2.lm.model.visual.merger.requires_grad_(True)
+            for lid in self.s2.vla_head_cfg.tap_layers:
+                for idx in (int(lid) - 2, int(lid) - 1):
+                    if 0 <= idx < len(lm_text.layers):
+                        lm_text.layers[idx].requires_grad_(True)
+            self.s2.slot_cross_attns.requires_grad_(True)
+            if self.s2.micro_grounder is not None:
+                self.s2.micro_grounder.requires_grad_(True)
+            if hasattr(self.s2.frontend, "geo_slots") and self.s2.frontend.geo_slots is not None:
+                self.s2.frontend.geo_slots.requires_grad_(True)
+            if hasattr(self.s2.frontend, "depth_head") and self.s2.frontend.depth_head is not None:
+                self.s2.frontend.depth_head.requires_grad_(True)
+            self.nav_head.requires_grad_(True)
+        elif scope == "head_only":
+            for p in self.s2.parameters():
+                p.requires_grad = False
+            self.nav_head.requires_grad_(True)
+        else:
+            raise ValueError(f"Unknown trainable scope: {scope!r}")
+
+        total = sum(p.numel() for p in self.s2.parameters())
+        trainable = sum(p.numel() for p in self.s2.parameters() if p.requires_grad)
+        return {"total_params": total, "trainable_params": trainable}
+
+    def build_optimizer_param_groups(
+        self,
+        lm_lr: float = 1.5e-5,
+        frontend_lr: float = 5e-5,
+        head_lr: float = 2e-4,
+        weight_decay: float = 0.01,
+    ) -> List[Dict[str, object]]:
+        """Build Spatial-V2 optimizer param groups separating LM, Arm C frontend, and nav/slot heads."""
+        return self.s2.build_param_groups(
+            lm_lr=lm_lr,
+            frontend_lr=frontend_lr,
+            head_lr=head_lr,
+            weight_decay=weight_decay,
+        )
+
+    def tokenize_instructions(
+        self,
+        instructions: Sequence[str],
+        device: torch.device,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        prompts = [f"Navigate: {ins.strip()}\nAction:" for ins in instructions]
+        if isinstance(self.tokenizer, _SurrogateHashTokenizer):
+            ids, mask = self.tokenizer.encode_batch(prompts, max_length=self.cfg.max_text_tokens)
+            return ids.to(device), mask.to(device)
+        enc = self.tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=self.cfg.max_text_tokens,
+        )
+        return enc["input_ids"].to(device), enc["attention_mask"].to(device).bool()
+
+    def forward(
+        self,
+        rgb_history: torch.Tensor,
+        frame_mask: torch.Tensor,
+        instructions: Sequence[str],
+        proprio: Optional[torch.Tensor] = None,
+        action_gt: Optional[torch.Tensor] = None,
+        aux_polar_gt: Optional[torch.Tensor] = None,
+        polar_valid: Optional[torch.Tensor] = None,
+        aux_polar_weight: Optional[float] = None,
+        action_class_weights: Optional[torch.Tensor] = None,
+        return_s2_out: bool = False,
+    ) -> Dict[str, object]:
+        """Single-checkpoint forward pass over causal `[B, K, 3, H, W]` RGB history + instruction text.
+
+        Completely ignores `proprio` (enforcing `--proprio-mode none` and zero `prev_action`).
+        """
+        _ = proprio  # Deliberately unused: strictly admissible vision + language + native SE(3) geometry
+        device = next(self.s2.parameters()).device
+        vis_mod = self.s2.lm.model.visual
+        out_dtype = (
+            vis_mod.patch_embed.proj.weight.dtype
+            if hasattr(vis_mod, "patch_embed")
+            else self.s2.lm.model.language_model.embed_tokens.weight.dtype
+        )
+
+        # 1. Right-align valid frames so `pmap_cam[:, -1]` is ALWAYS exact `step_t`, and zero masked slots
+        rgb_dev = rgb_history.to(device=device)
+        fmask_dev = frame_mask.to(device=device, dtype=torch.bool)
+        aligned_rgb, aligned_mask, timestamps = right_align_valid_history(
+            rgb_dev,
+            fmask_dev,
+            trim_leading_all_false=True,
+        )
+        rgb_qwen, rgb_da3 = preprocess_rgb_for_spatial_v2(
+            aligned_rgb,
+            valid=aligned_mask,
+            out_dtype=out_dtype,
+            target_image_size=self.cfg.image_size,
+            da3_size_hw=self.cfg.da3_size_hw,
+        )
+
+        # 2. Tokenize prompt-only navigation instructions (P0.5 prompt mask)
+        input_ids, text_mask = self.tokenize_instructions(instructions, device=device)
+
+        # 3. Single-checkpoint end-to-end forward through Qwen3.5 + Arm C + QMG + SE(3) slots + FactorizedNavActionHead
+        # IMPORTANT: call `self.s2(...)` (NEVER `self.s2.forward(...)`) so FSDP2 root pre-forward unshard hooks fire!
+        eff_exit = None if self.training else self.cfg.action_exit_layer
+        s2_out = self.s2(
+            rgb_qwen=rgb_qwen,
+            rgb_da3=rgb_da3,
+            input_ids=input_ids,
+            attention_mask=text_mask.long(),
+            prompt_attention_mask=text_mask,
+            labels=None,
+            timestamps=timestamps,
+            view_mask=aligned_mask,
+            batch=None,
+            return_logits=False,
+            return_action_distribution=True,
+            allow_full_prompt_slots=True,
+            action_exit_layer=eff_exit,
+            run_aux_tap_heads=False,
+        )
+        assert not isinstance(s2_out, tuple)
+        dist_out = s2_out.action_distribution
+        assert dist_out is not None and dist_out.nav_logits is not None and dist_out.nav_polar_subgoal is not None
+
+        nav_logits = dist_out.nav_logits.float()            # [B, 4] exact factorized log-probabilities
+        nav_polar_s2 = dist_out.nav_polar_subgoal.float()   # [B, 3] [sin, cos, log1p(r)]
+        aux_polar = s2_to_nav_dataset_polar(nav_polar_s2)   # [B, 3] [log1p(r), sin, cos]
+        stop_logit, move_logits = decompose_factorized_nav_logits(nav_logits)
+
+        result: Dict[str, object] = {
+            "action_logits": nav_logits,
+            "nav_logits": nav_logits,
+            "stop_logit": stop_logit,
+            "move_logits": move_logits,
+            "aux_polar": aux_polar,
+            "nav_polar_subgoal": nav_polar_s2,
+            "text_len": int(input_ids.shape[1]),
+        }
+        if return_s2_out:
+            result["s2_out"] = s2_out
+
+        # 4. Compute exact factorized navigation loss + masked auxiliary polar subgoal loss
+        if action_gt is not None:
+            action_gt_dev = action_gt.to(device=device, dtype=torch.long)
+            per_sample_nll = F.nll_loss(nav_logits, action_gt_dev, reduction="none")
+            if action_class_weights is not None:
+                w_dev = action_class_weights.to(device=device, dtype=torch.float32)
+                action_loss = (per_sample_nll * w_dev[action_gt_dev]).mean()
+            else:
+                action_loss = per_sample_nll.mean()
+
+            # Diagnostic decomposition matching N1_v3 logs
+            with torch.no_grad():
+                is_stop_gt = (action_gt_dev == 0).float()
+                stop_loss = F.binary_cross_entropy_with_logits(stop_logit.detach(), is_stop_gt)
+                non_stop = action_gt_dev != 0
+                if bool(non_stop.any().item()):
+                    move_loss = F.nll_loss(move_logits[non_stop].detach(), action_gt_dev[non_stop] - 1)
+                else:
+                    move_loss = torch.zeros((), device=device, dtype=torch.float32)
+
+            w_polar = self.cfg.aux_polar_weight if aux_polar_weight is None else float(aux_polar_weight)
+            if self.cfg.use_aux_polar and aux_polar_gt is not None and w_polar > 0.0:
+                s2_polar_gt = nav_dataset_to_s2_polar(aux_polar_gt.to(device=device, dtype=torch.float32))
+                per_elem = F.smooth_l1_loss(
+                    nav_polar_s2,
+                    s2_polar_gt,
+                    reduction="none",
+                    beta=0.25,
+                ).mean(dim=-1)
+                if polar_valid is not None:
+                    pv = polar_valid.to(device=device, dtype=torch.float32)
+                    polar_loss = (per_elem * pv).sum() / pv.sum().clamp(min=1.0)
+                else:
+                    polar_loss = per_elem.mean()
+                total_loss = action_loss + w_polar * polar_loss
+            else:
+                polar_loss = torch.zeros((), device=device, dtype=torch.float32)
+                total_loss = action_loss
+
+            result["loss"] = total_loss
+            result["action_loss"] = action_loss
+            result["stop_loss"] = stop_loss
+            result["move_loss"] = move_loss
+            result["polar_loss"] = polar_loss
+
+        return result
+
+    @torch.no_grad()
+    def act_step_cached(
+        self,
+        rgb_hwc: np.ndarray,
+        instruction: str,
+        proprio_cur: np.ndarray,
+        episode_cache: Dict[str, object],
+        temperature: float = 0.0,
+    ) -> Dict[str, object]:
+        """Batch-1 causal closed-loop action selection using `4-global + 4-recent` window and early exit."""
+        _ = proprio_cur  # Admissible vision+language+native-geometry only (`--proprio-mode none`)
+        device = next(self.s2.parameters()).device
+        rgb_t = torch.from_numpy(np.ascontiguousarray(rgb_hwc)).permute(2, 0, 1).contiguous()  # [3, H, W] uint8
+
+        rgb_list: List[torch.Tensor] = episode_cache.setdefault("rgb_frames", [])  # type: ignore[assignment]
+        rgb_list.append(rgb_t)
+        step_t = len(rgb_list) - 1
+        hist_idxs = select_causal_history_indices(
+            step_t,
+            self.cfg.history_frames,
+            mode=self.cfg.history_mode,
+        )
+        k_valid = len(hist_idxs)
+
+        rgb_hist = torch.stack([rgb_list[i] for i in hist_idxs], dim=0).unsqueeze(0).to(device=device)  # [1, k_valid, 3, H, W]
+        fmask = torch.ones((1, k_valid), device=device, dtype=torch.bool)
+
+        out = self.forward(
+            rgb_history=rgb_hist,
+            frame_mask=fmask,
+            instructions=[instruction],
+            proprio=None,
+        )
+        nav_logits = out["action_logits"].float()[0]  # type: ignore[index]
+        stop_logit_0 = out["stop_logit"].float()[0]   # type: ignore[index]
+        move_logits_0 = out["move_logits"].float()[0] # type: ignore[index]
+
+        stop_prob = float(torch.sigmoid(stop_logit_0).item())
+        move_probs = F.softmax(move_logits_0, dim=-1)
+        probs = torch.cat(
+            [torch.tensor([stop_prob], device=move_probs.device, dtype=torch.float32), (1.0 - stop_prob) * move_probs],
+            dim=0,
+        )
+        if temperature > 0.0:
+            action_id = int(torch.multinomial(F.softmax(nav_logits / temperature, dim=-1), num_samples=1).item())
+        else:
+            if stop_prob >= float(self.cfg.stop_threshold):
+                action_id = 0
+            else:
+                action_id = 1 + int(torch.argmax(move_logits_0).item())
+
+        aux_polar = out["aux_polar"]
+        polar_list = aux_polar.float()[0].cpu().tolist() if aux_polar is not None else None  # type: ignore[union-attr]
+        return {
+            "action_id": action_id,
+            "stop_prob": stop_prob,
+            "action_probs": probs.cpu().tolist(),
+            "action_logits": nav_logits.cpu().tolist(),
+            "aux_polar": polar_list,
+            "history_len": k_valid,
+        }
+
+    def export_consolidated_bundle(
+        self,
+        bundle_dir: str | Path,
+        metrics: Optional[Dict[str, object]] = None,
+        is_dist: bool = False,
+        sharding: str = "none",
+        rank: int = 0,
+        extra_metadata: Optional[Dict[str, object]] = None,
+        optimizer_steps: Optional[int] = None,
+    ) -> Dict[str, object]:
+        """Export one self-contained offline Spatial-V2 Nav-VLA bundle (must be called on ALL ranks under FSDP2!)."""
+        self.s2.nav_v1_cfg.stop_threshold = float(self.cfg.stop_threshold)
+        self.s2.serving_cfg.action_exit_layer = self.cfg.action_exit_layer
+        self.s2.fast_deltanet_cfg.backend = self.cfg.fast_deltanet_backend  # type: ignore[assignment]
+
+        hf_tok = None if isinstance(self.tokenizer, _SurrogateHashTokenizer) else self.tokenizer
+        export_info = _export_s2_consolidated_bundle(
+            bundle_dir=bundle_dir,
+            model=self.s2,
+            tokenizer=hf_tok,
+            metrics=metrics,
+            is_dist=is_dist,
+            sharding=sharding,
+            rank=rank,
+            extra_metadata=extra_metadata,
+            optimizer_steps=optimizer_steps,
+        )
+
+        if is_dist and rank != 0:
+            return export_info
+
+        out_dir = Path(bundle_dir)
+        bridge_cfg = asdict(self.cfg)
+        if isinstance(bridge_cfg.get("da3_size_hw"), tuple):
+            bridge_cfg["da3_size_hw"] = list(bridge_cfg["da3_size_hw"])
+        bridge_cfg["requires_teacher_files"] = False
+        (out_dir / "nav_bridge_config.json").write_text(json.dumps(bridge_cfg, indent=2) + "\n", encoding="utf-8")
+
+        if isinstance(self.tokenizer, _SurrogateHashTokenizer):
+            tok_dir = out_dir / "tokenizer"
+            tok_dir.mkdir(parents=True, exist_ok=True)
+            (tok_dir / "surrogate_vocab.json").write_text(
+                json.dumps({"vocab_size": int(self.tokenizer.vocab_size)}) + "\n",
+                encoding="utf-8",
+            )
+
+        weights_p = Path(str(export_info["weights_path"]))
+        export_info["weights_bytes"] = weights_p.stat().st_size if weights_p.is_file() else 0
+        export_info["bridge_config_path"] = str(out_dir / "nav_bridge_config.json")
+        return export_info
+
+
+def update_bundle_stop_threshold(bundle_dir: str | Path, stop_threshold: float) -> Path:
+    """Freeze a calibrated `stop_threshold` into EITHER a Spatial-V2 Nav bundle or legacy Qwen35NavPolicy bundle."""
+    bdir = Path(bundle_dir)
+    tau = float(stop_threshold)
+    if is_spatial_v2_bundle(bdir):
+        bcfg_p = bdir / "nav_bridge_config.json"
+        if bcfg_p.is_file():
+            bcfg = json.loads(bcfg_p.read_text(encoding="utf-8"))
+            bcfg["stop_threshold"] = tau
+            bcfg_p.write_text(json.dumps(bcfg, indent=2) + "\n", encoding="utf-8")
+        mcfg_p = bdir / "model_config.json"
+        if mcfg_p.is_file():
+            mcfg = json.loads(mcfg_p.read_text(encoding="utf-8"))
+            if isinstance(mcfg.get("nav_v1_cfg"), dict):
+                mcfg["nav_v1_cfg"]["stop_threshold"] = tau
+            else:
+                mcfg["nav_v1_cfg"] = {"factorized_stop": True, "native_spatial_conditioning": True, "stop_threshold": tau}
+            mcfg_p.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+        return bcfg_p if bcfg_p.is_file() else mcfg_p
+
+    cfg_path = bdir / "nav_policy_config.json"
+    cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_json["stop_threshold"] = tau
+    cfg_path.write_text(json.dumps(cfg_json, indent=2) + "\n", encoding="utf-8")
+    return cfg_path
+
+
+def load_any_nav_policy_bundle(
+    bundle_dir: str | Path,
+    device: str | torch.device = "cuda",
+    param_dtype: torch.dtype = torch.bfloat16,
+    fast_deltanet_backend: Optional[DeltaNetBackend] = None,
+    action_exit_layer: Optional[int] = None,
+    offline: bool = True,
+    verify_sha256: bool = True,
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Auto-detect and cold-load either a Spatial-V2 Nav-VLA bundle or legacy `Qwen35NavPolicy` bundle offline."""
+    if is_spatial_v2_bundle(bundle_dir):
+        return SpatialV2NavPolicy.load_bundle(
+            bundle_dir=bundle_dir,
+            device=device,
+            param_dtype=param_dtype,
+            fast_deltanet_backend=fast_deltanet_backend,
+            action_exit_layer=action_exit_layer,
+            offline=offline,
+            verify_sha256=verify_sha256,
+        )
+    return load_nav_policy_bundle(bundle_dir=bundle_dir, device=device, param_dtype=param_dtype)

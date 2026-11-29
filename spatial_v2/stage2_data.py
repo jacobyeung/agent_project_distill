@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset
 
 from .data_k1_local import (
@@ -1290,6 +1291,122 @@ def load_clean_e05_traces(
 
 
 # ---------------------------------------------------------------------------
+# Spatial-V2 v1.1 Multi-Stream Helpers (QMG Dense Masks, Habitat Multi-FOV, Dyn4D)
+# ---------------------------------------------------------------------------
+
+DEFAULT_STAGE1B_MASK_DIR = "/scratch/jjyeung/orch_home_distill/stage1b_mask_targets"
+DEFAULT_HAB_MULTIFOV_DIR = "/scratch/jjyeung/orch_home_distill/work_hab_multifov_train/out"
+
+# Hardcoded R2R-CE MP3D evaluation holdouts (zero-leak mirror of `work_hab_multifov_train/out/leak_audit.json`).
+R2RCE_VAL_UNSEEN_MP3D_SCENES: frozenset[str] = frozenset(
+    {
+        "2azQ1b91cZZ",
+        "8194nk5LbLH",
+        "EU6Fwq7SyZv",
+        "QUCTc6BB5sX",
+        "TbHJrupSAjP",
+        "X7HyMhZNoso",
+        "Z6MFQCViBuw",
+        "oLBMNvg9in8",
+        "pLe4wQe7qrG",
+        "x8F5xyUWy9e",
+        "zsNo4HB9uLZ",
+    }
+)
+R2RCE_TEST_MP3D_SCENES: frozenset[str] = frozenset(
+    {
+        "2t7WUuJeko7",
+        "5ZKStnWn8Zo",
+        "ARNzJeq3xxb",
+        "RPmz2sHmrrY",
+        "UwV83HsGsw3",
+        "Vt2qJdWjCF2",
+        "WYY7iVyf5p8",
+        "YFuZgdQ5vWj",
+        "YVUC4YcDtcY",
+        "fzynW3qQPVF",
+        "gYvKGZ5eRqb",
+        "gxdoqLR6rwA",
+        "jtcxE69GiFV",
+        "pa4otMbVnkk",
+        "q9vSo1VnCiC",
+        "rqfALeAoiTq",
+        "wc2JMjhGNzB",
+        "yqstnuAEVhm",
+    }
+)
+
+
+def _encode_qmg_query_text(
+    query_text: str,
+    tokenizer: object,
+    qmg_query_len: int = 16,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Tokenize a short Stage-1B grounding query (`query_text`) to fixed `[qmg_query_len]` tensors."""
+    pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+    if pad_id < 0:
+        pad_id = 0
+    try:
+        raw_ids = list(tokenizer.encode(str(query_text), add_special_tokens=False))  # type: ignore[union-attr]
+    except TypeError:
+        raw_ids = list(tokenizer.encode(str(query_text)))  # type: ignore[union-attr]
+    ids = [int(t) for t in raw_ids[: int(qmg_query_len)]]
+    q_ids = torch.full((int(qmg_query_len),), pad_id, dtype=torch.long)
+    q_mask = torch.zeros((int(qmg_query_len),), dtype=torch.bool)
+    if ids:
+        q_ids[: len(ids)] = torch.tensor(ids, dtype=torch.long)
+        q_mask[: len(ids)] = True
+    else:
+        q_mask[0] = True
+    return q_ids, q_mask
+
+
+def _empty_qmg_targets(
+    num_views: int,
+    qmg_query_len: int = 16,
+    pad_id: int = 0,
+) -> Dict[str, torch.Tensor]:
+    """Uniform FSDP2-safe zero-masked QMG target dict (all views inactive: `qmg_valid=False`)."""
+    p_id = max(0, int(pad_id))
+    q_mask = torch.zeros((num_views, int(qmg_query_len)), dtype=torch.bool)
+    q_mask[:, 0] = True  # Keep >=1 non-masked slot so inactive SDPA rows never produce NaN
+    return {
+        "qmg_valid": torch.zeros((num_views,), dtype=torch.bool),
+        "qmg_is_present": torch.zeros((num_views,), dtype=torch.float32),
+        "qmg_is_micro": torch.zeros((num_views,), dtype=torch.bool),
+        "qmg_box_cxcywh": torch.tensor([0.5, 0.5, 0.1, 0.1], dtype=torch.float32)
+        .unsqueeze(0)
+        .expand(num_views, 4)
+        .clone(),
+        "qmg_mask_28": torch.zeros((num_views, 28, 28), dtype=torch.float32),
+        "qmg_mask_56": torch.zeros((num_views, 56, 56), dtype=torch.float32),
+        "qmg_query_ids": torch.full((num_views, int(qmg_query_len)), p_id, dtype=torch.long),
+        "qmg_query_mask": q_mask,
+    }
+
+
+def _normalize_rgb_array(
+    rgb_arr: np.ndarray,
+    height: int,
+    width: int,
+    mean: Tuple[float, float, float],
+    std: Tuple[float, float, float],
+) -> torch.Tensor:
+    """Convert `[N, H, W, 3]` RGB array (uint8 or float) into normalized `[N, 3, height, width]` float32 tensor."""
+    arr = np.asarray(rgb_arr)
+    if arr.dtype == np.uint8 or float(arr.max()) > 1.5:
+        t = torch.from_numpy(arr.astype(np.float32) / 255.0)
+    else:
+        t = torch.from_numpy(arr.astype(np.float32))
+    t = t.permute(0, 3, 1, 2).contiguous()  # [N, 3, H, W]
+    if t.shape[-2] != height or t.shape[-1] != width:
+        t = F.interpolate(t, size=(height, width), mode="bilinear", align_corners=False)
+    m = torch.tensor(mean, dtype=torch.float32).view(1, 3, 1, 1)
+    s = torch.tensor(std, dtype=torch.float32).view(1, 3, 1, 1)
+    return (t - m) / s
+
+
+# ---------------------------------------------------------------------------
 # Stage-2 Unified Spatial Dataset (K1 3D + E05 Multi-Turn Traces + 4D Masking)
 # ---------------------------------------------------------------------------
 
@@ -1323,6 +1440,9 @@ class Stage2SpatialDataset(Dataset):
         use_gauge_twins: bool = False,
         gauge_twin_modes: Tuple[str, ...] = ("intrinsics", "mirror", "reversal", "reference_change"),
         return_gauge_twin_pair: bool = False,
+        stage1b_mask_dir: Optional[str | Path] = None,
+        qmg_query_len: int = 16,
+        emit_qmg_schema: Optional[bool] = None,
     ) -> None:
         super().__init__()
         if grid_h % 2 != 0 or grid_w % 2 != 0:
@@ -1347,6 +1467,18 @@ class Stage2SpatialDataset(Dataset):
         self.use_gauge_twins = bool(use_gauge_twins)
         self.gauge_twin_modes = tuple(gauge_twin_modes)
         self.return_gauge_twin_pair = bool(return_gauge_twin_pair)
+        self.qmg_query_len = int(qmg_query_len)
+        self.stage1b_mask_dir: Optional[Path] = Path(stage1b_mask_dir) if stage1b_mask_dir is not None else None
+        self.emit_qmg_schema: bool = (
+            (self.stage1b_mask_dir is not None) if emit_qmg_schema is None else bool(emit_qmg_schema)
+        )
+        self.stage1b_masks_by_cap_frame: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        self.stage1b_mask_stats: Dict[str, Any] = {
+            "enabled": False,
+            "total_rows": 0,
+            "matched_cap_frames": 0,
+            "unique_captures": 0,
+        }
         self.join_stats: Dict[str, Any] = {
             "matched": 0,
             "rejected": 0,
@@ -1400,6 +1532,89 @@ class Stage2SpatialDataset(Dataset):
 
         # Deterministic pre-validation of ALL E05 rows on the main process BEFORE DataLoader workers spawn (P0.6)
         self._prevalidate_e05_joins()
+
+        # Optional Stage-1B dense mask targets (`stage1b_mask_targets/`) for direct QwenMicroGrounder supervision (v1.1)
+        if self.stage1b_mask_dir is not None:
+            self._load_stage1b_mask_targets(self.stage1b_mask_dir)
+
+    def _load_stage1b_mask_targets(self, mask_dir: Path) -> None:
+        """Index `stage1b_mask_targets/manifest_train.jsonl` with fail-closed room guard & Orchard path rebasing."""
+        if mask_dir.is_file():
+            manifest_p = mask_dir
+            root_dir = mask_dir.parent
+        else:
+            root_dir = mask_dir
+            manifest_p = root_dir / "manifest_train.jsonl"
+        if not manifest_p.is_file():
+            raise FileNotFoundError(f"stage1b_mask_targets manifest not found: {manifest_p}")
+        masks_sub = root_dir / "masks"
+        if not masks_sub.is_dir():
+            raise FileNotFoundError(f"stage1b_mask_targets masks/ directory not found: {masks_sub}")
+
+        by_cf: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        total_rows = 0
+        caps: set[str] = set()
+        with manifest_p.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                row = json.loads(s)
+                cap_id = str(row.get("capture_id", row.get("scene_id", ""))).strip()
+                room_id = str(row.get("room_id", cap_id)).strip()
+                if self.split == "train":
+                    self.guard.assert_room_allowed_for_train(cap_id, room_id)
+                raw_npz = str(row["mask_28x28_npz"])
+                rebased_npz = masks_sub / Path(raw_npz).name
+                if not rebased_npz.is_file():
+                    raise FileNotFoundError(
+                        f"Rebased stage1b mask .npz missing for {cap_id!r}: {rebased_npz} (orig={raw_npz!r})"
+                    )
+                q_txt = str(row.get("query_text", "")).strip()
+                if not q_txt:
+                    raise ValueError(f"Empty query_text in stage1b_mask_targets row for {cap_id!r}")
+                assert_no_tool_telemetry(q_txt, field_name="stage1b_mask_query")
+
+                f_idx = int(row["frame_idx"])
+                is_pres = int(row["is_present"])
+                box_c = row.get("box_cxcywh")
+                if is_pres == 1 and box_c is None and row.get("box_1000") is not None:
+                    y1, x1, y2, x2 = [float(v) / 1000.0 for v in row["box_1000"]]
+                    box_c = [
+                        0.5 * (x1 + x2),
+                        0.5 * (y1 + y2),
+                        max(1e-4, x2 - x1),
+                        max(1e-4, y2 - y1),
+                    ]
+                is_micro_row = bool(
+                    is_pres == 1
+                    and (
+                        str(row.get("area_bucket", "")) == "micro_<1pct"
+                        or str(row.get("sampling_tag", "")) == "micro_pos_40"
+                        or (row.get("mask_area_frac") is not None and 0.0 < float(row["mask_area_frac"]) < 0.01)
+                    )
+                )
+                entry = {
+                    "is_present": is_pres,
+                    "is_micro": is_micro_row,
+                    "box_cxcywh": [float(v) for v in box_c] if (is_pres == 1 and box_c is not None) else None,
+                    "query_text": q_txt,
+                    "rebased_npz": str(rebased_npz),
+                    "mask_npz_index": int(row["mask_npz_index"]),
+                }
+                by_cf.setdefault((cap_id, f_idx), []).append(entry)
+                caps.add(cap_id)
+                total_rows += 1
+
+        self.stage1b_masks_by_cap_frame = by_cf
+        self.stage1b_mask_stats = {
+            "enabled": True,
+            "manifest": str(manifest_p),
+            "masks_dir": str(masks_sub),
+            "total_rows": total_rows,
+            "matched_cap_frames": len(by_cf),
+            "unique_captures": len(caps),
+        }
 
     def _prevalidate_e05_joins(self) -> None:
         """Compute deterministic join_stats at __init__ on the main process (never lost inside worker forks)."""
@@ -1769,7 +1984,38 @@ class Stage2SpatialDataset(Dataset):
             "capture_id": rec.canonical,
             "room_id": rec.room,
             "dataset": rec.dataset,
+            "gauge_twin_mode": "original",
         }
+        if self.emit_qmg_schema:
+            pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+            qmg_dict = _empty_qmg_targets(self.num_views, self.qmg_query_len, pad_id=pad_id)
+            if self.stage1b_masks_by_cap_frame:
+                local_npz_cache: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+                for v_i, f_raw in enumerate(sel.tolist()):
+                    cands = self.stage1b_masks_by_cap_frame.get((rec.canonical, int(f_raw)))
+                    if not cands:
+                        continue
+                    r_m = cands[(idx + self.epoch + v_i) % len(cands)]
+                    npz_key = str(r_m["rebased_npz"])
+                    if npz_key not in local_npz_cache:
+                        with np.load(npz_key, allow_pickle=False) as mz:
+                            m28_a = np.array(mz["mask_28x28"], copy=True)
+                            m56_a = np.array(mz["mask_56x56"], copy=True) if "mask_56x56" in mz.files else None
+                        local_npz_cache[npz_key] = (m28_a, m56_a)  # type: ignore[assignment]
+                    m28_arr, m56_arr = local_npz_cache[npz_key]
+                    mi = int(r_m["mask_npz_index"])
+                    qmg_dict["qmg_valid"][v_i] = True
+                    qmg_dict["qmg_is_present"][v_i] = float(r_m["is_present"])
+                    qmg_dict["qmg_is_micro"][v_i] = bool(r_m.get("is_micro", False))
+                    if r_m["is_present"] == 1 and r_m["box_cxcywh"] is not None:
+                        qmg_dict["qmg_box_cxcywh"][v_i] = torch.tensor(r_m["box_cxcywh"], dtype=torch.float32)
+                    qmg_dict["qmg_mask_28"][v_i] = torch.from_numpy(m28_arr[mi].astype(np.float32) / 255.0)
+                    if m56_arr is not None:
+                        qmg_dict["qmg_mask_56"][v_i] = torch.from_numpy(m56_arr[mi].astype(np.float32) / 255.0)
+                    q_ids, q_msk = _encode_qmg_query_text(r_m["query_text"], self.tokenizer, self.qmg_query_len)
+                    qmg_dict["qmg_query_ids"][v_i] = q_ids
+                    qmg_dict["qmg_query_mask"][v_i] = q_msk
+            sample.update(qmg_dict)
         if self.use_gauge_twins and self.split == "train" and len(self.gauge_twin_modes) > 0:
             key_str = f"gauge_twin::{rec.canonical}::seed={self.seed}::epoch={self.epoch}::idx={idx}"
             h_val = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:4], "little")
@@ -1800,7 +2046,7 @@ def collate_stage2_batch(items: Sequence[Dict[str, object]]) -> Dict[str, object
         if torch.is_tensor(v0):
             out[k] = torch.stack([it[k] for it in flat_items], dim=0)
         else:
-            out[k] = [it[k] for it in flat_items]
+            out[k] = [it.get(k) for it in flat_items]
     return out
 
 
@@ -2072,6 +2318,9 @@ def apply_gauge_twin(
         out["plucker_gt"] = compute_plucker_rays(K_merged_new, rot_gt, trans_gt, hm, wm)
         pmap_new = unproject_depth(depth_new, K_fine_new, rot_gt, trans_gt)
         out["pmap_gt"] = torch.where(valid_new.unsqueeze(-1), pmap_new, torch.zeros_like(pmap_new))
+        # Cropped intrinsics shifts 2D box/mask targets; disable QMG loss cleanly rather than supervising stale boxes
+        if "qmg_valid" in out and torch.is_tensor(out["qmg_valid"]):
+            out["qmg_valid"] = torch.zeros_like(out["qmg_valid"], dtype=torch.bool)
         out["gauge_twin_mode"] = "intrinsics"
         return out
 
@@ -2112,6 +2361,14 @@ def apply_gauge_twin(
             out["y_stat_gt"] = torch.flip(out["y_stat_gt"], dims=[-1])
         if "flow_valid" in out and torch.is_tensor(out["flow_valid"]):
             out["flow_valid"] = torch.flip(out["flow_valid"], dims=[2])
+        if "qmg_box_cxcywh" in out and torch.is_tensor(out["qmg_box_cxcywh"]):
+            qbx = out["qmg_box_cxcywh"].clone()
+            qbx[..., 0] = (1.0 - qbx[..., 0]).clamp(0.0, 1.0)
+            out["qmg_box_cxcywh"] = qbx
+        if "qmg_mask_28" in out and torch.is_tensor(out["qmg_mask_28"]):
+            out["qmg_mask_28"] = torch.flip(out["qmg_mask_28"], dims=[-1])
+        if "qmg_mask_56" in out and torch.is_tensor(out["qmg_mask_56"]):
+            out["qmg_mask_56"] = torch.flip(out["qmg_mask_56"], dims=[-1])
 
         # Chiral safety: horizontal mirroring flips left/right semantics in text & actions.
         # Mask chiral LM supervision unless explicitly invariant, and invalidate chiral VLA targets.
@@ -2182,6 +2439,18 @@ def apply_gauge_twin(
             out["timestamps"] = (ts_ord.max() - ts_ord) if mode == "reversal" else ts_ord
         if "y_stat_gt" in out and torch.is_tensor(out["y_stat_gt"]):
             out["y_stat_gt"] = out["y_stat_gt"][order]
+        for qk in (
+            "qmg_valid",
+            "qmg_is_present",
+            "qmg_is_micro",
+            "qmg_box_cxcywh",
+            "qmg_mask_28",
+            "qmg_mask_56",
+            "qmg_query_ids",
+            "qmg_query_mask",
+        ):
+            if qk in out and torch.is_tensor(out[qk]):
+                out[qk] = out[qk][order]
 
         # Transform world-frame flow vectors into the new canonical world orientation R_new[0] @ R_old[order[0]]^T
         if "delta_p_gt" in out and torch.is_tensor(out["delta_p_gt"]):
@@ -2244,4 +2513,725 @@ def make_gauge_twin_pair(
     """Return an exact matched `(original, twin)` pair for GaugeTwin paired training."""
     twin = apply_gauge_twin(sample, mode=mode, **kwargs)  # type: ignore[arg-type]
     return sample, twin
+
+
+# ---------------------------------------------------------------------------
+# Spatial-V2 v1.1 Real Multi-Stream Datasets (Habitat Multi-FOV, Dyn4D, Mixer)
+# ---------------------------------------------------------------------------
+
+
+class HabMultiFovStage2Dataset(Dataset):
+    """Real Habitat MP3D Multi-FOV geometry stream (`work_hab_multifov_train/out`) for Stage-2.
+
+    Enforces fail-closed zero-leak checks against R2R-CE `val_unseen` (11 scenes), `test`
+    (18 scenes), any additional scenes in `leak_audit.json`, and `Stage2RoomExclusionGuard`.
+    Emits the exact same collated tensor/meta schema as `Stage2SpatialDataset` (`metric_scale_locked=1.0`,
+    `has_4d_teacher=False`, `has_lm_target=False`, `labels=-100`, optional `qmg_*` with `qmg_valid=False`).
+    """
+
+    def __init__(
+        self,
+        root_dir: str | Path = DEFAULT_HAB_MULTIFOV_DIR,
+        num_views: int = 8,
+        grid_h: int = 20,
+        grid_w: int = 20,
+        max_seq_len: int = 256,
+        vocab_size: int = 248320,
+        flow_horizons: Tuple[int, ...] = (-1, 1, 4, 16),
+        excl_dir: str | Path = DEFAULT_EXCL_DIR,
+        tokenizer: Optional[object] = None,
+        tokenizer_path: Optional[str | Path] = None,
+        allow_surrogate_tokenizer: bool = False,
+        random_subsample: bool = False,
+        seed: int = 20261128,
+        max_clips: Optional[int] = None,
+        emit_qmg_schema: bool = False,
+        qmg_query_len: int = 16,
+    ) -> None:
+        super().__init__()
+        if grid_h % 2 != 0 or grid_w % 2 != 0:
+            raise ValueError(f"grid_h and grid_w must be even, got {(grid_h, grid_w)}")
+
+        self.root_dir = Path(root_dir)
+        self.num_views = int(num_views)
+        self.grid_h = int(grid_h)
+        self.grid_w = int(grid_w)
+        self.hm = self.grid_h // 2
+        self.wm = self.grid_w // 2
+        self.max_seq_len = int(max_seq_len)
+        self.vocab_size = int(vocab_size)
+        self.flow_horizons = tuple(flow_horizons)
+        self.random_subsample = bool(random_subsample)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.emit_qmg_schema = bool(emit_qmg_schema)
+        self.qmg_query_len = int(qmg_query_len)
+        self.guard = Stage2RoomExclusionGuard(excl_dir=excl_dir)
+
+        if tokenizer is not None:
+            self.tokenizer: object = tokenizer
+        elif tokenizer_path is not None:
+            self.tokenizer = load_checkpoint_tokenizer(tokenizer_path, local_files_only=True)
+        elif allow_surrogate_tokenizer:
+            self.tokenizer = DeterministicTraceTokenizer(vocab_size=vocab_size)
+        else:
+            raise ValueError(
+                "HabMultiFovStage2Dataset requires a real checkpoint tokenizer (`tokenizer` or `tokenizer_path`) "
+                "or `allow_surrogate_tokenizer=True` in tiny CPU tests."
+            )
+
+        self.forbidden_mp3d_scenes: set[str] = {
+            s.lower() for s in (R2RCE_VAL_UNSEEN_MP3D_SCENES | R2RCE_TEST_MP3D_SCENES)
+        }
+        audit_path = self.root_dir / "leak_audit.json"
+        if audit_path.is_file():
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            if audit.get("all_checks_passed") is not True:
+                raise PermissionError(f"Habitat leak_audit.json did not pass all checks: {audit_path}")
+            for key in (
+                "val_unseen_600_s0_scenes",
+                "val_unseen_full_scenes",
+                "test_scenes",
+                "rand100_scenes",
+                "smoke20_e0_scenes",
+            ):
+                vals = audit.get(key)
+                if isinstance(vals, list):
+                    for s in vals:
+                        self.forbidden_mp3d_scenes.add(str(s).strip().lower())
+
+        manifest_p = self.root_dir / "manifest.jsonl"
+        if not manifest_p.is_file():
+            raise FileNotFoundError(f"Habitat Multi-FOV manifest not found: {manifest_p}")
+
+        clips: List[Dict[str, Any]] = []
+        unique_scenes: set[str] = set()
+        with manifest_p.open("r", encoding="utf-8") as f:
+            for line_no, line in enumerate(f, start=1):
+                s = line.strip()
+                if not s:
+                    continue
+                row = json.loads(s)
+                scene_id = str(row.get("scene_id", "")).strip()
+                if not scene_id:
+                    raise ValueError(f"Missing scene_id on line {line_no} of {manifest_p}")
+                if scene_id.lower() in self.forbidden_mp3d_scenes:
+                    raise PermissionError(
+                        f"Refusing held-out R2R-CE MP3D scene {scene_id!r} in Habitat Multi-FOV training manifest {manifest_p}"
+                    )
+                self.guard.assert_room_allowed_for_train(f"mp3d/{scene_id}", f"mp3d/{scene_id}")
+                conv = str(row.get("coord_convention", "opencv_c2w_zup_world_v1"))
+                if conv != "opencv_c2w_zup_world_v1":
+                    raise ValueError(
+                        f"Unsupported Habitat coord_convention={conv!r} (expected 'opencv_c2w_zup_world_v1') for {scene_id!r}"
+                    )
+                rel = str(row.get("clip_relpath", "")).strip()
+                cand_path = self.root_dir / rel if rel else None
+                if cand_path is None or not cand_path.is_file():
+                    cand_alt = self.root_dir / "clips" / Path(rel).name if rel else None
+                    if cand_alt is not None and cand_alt.is_file():
+                        cand_path = cand_alt
+                    else:
+                        raise FileNotFoundError(
+                            f"Habitat Multi-FOV clip .npz missing under {self.root_dir}: rel={rel!r}"
+                        )
+                clips.append(
+                    {
+                        "clip_path": str(cand_path),
+                        "scene_id": scene_id,
+                        "episode_id": str(row.get("episode_id", line_no)),
+                        "clip_idx": int(row.get("clip_idx", len(clips))),
+                        "hfov_deg": float(row.get("hfov_deg", 90.0)),
+                        "selected_steps": list(row.get("selected_steps", [])),
+                    }
+                )
+                unique_scenes.add(scene_id)
+
+        if max_clips is not None:
+            clips = clips[: int(max_clips)]
+        if not clips:
+            raise RuntimeError(f"HabMultiFovStage2Dataset found 0 clips in {manifest_p}")
+        self.clips: List[Dict[str, Any]] = clips
+        self.summary: Dict[str, Any] = {
+            "root_dir": str(self.root_dir),
+            "num_clips": len(self.clips),
+            "unique_scenes": len(unique_scenes),
+            "forbidden_mp3d_checked": len(self.forbidden_mp3d_scenes),
+        }
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.clips)
+
+    def _select_indices(self, clip_key: str, n_total: int, valid_flags: np.ndarray) -> np.ndarray:
+        valid_idx = np.where(valid_flags)[0]
+        pool = valid_idx if len(valid_idx) >= self.num_views else np.arange(n_total, dtype=np.int64)
+        if len(pool) == self.num_views:
+            return pool.astype(np.int64)
+        if self.random_subsample and len(pool) > self.num_views:
+            key_str = f"hab::{clip_key}::seed={self.seed}::epoch={self.epoch}"
+            sub_seed = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:8], "little")
+            rng = np.random.default_rng(sub_seed)
+            edges = np.linspace(0, len(pool), self.num_views + 1)
+            chosen = []
+            for i in range(self.num_views):
+                lo = int(math.floor(edges[i]))
+                hi = min(max(lo + 1, int(math.floor(edges[i + 1]))), len(pool))
+                chosen.append(int(pool[int(rng.integers(lo, hi))]))
+            return np.asarray(chosen, dtype=np.int64)
+        pos = np.linspace(0, len(pool) - 1, self.num_views).round().astype(np.int64)
+        return pool[pos].astype(np.int64)
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        meta = self.clips[idx]
+        scene_id = str(meta["scene_id"])
+        if scene_id.lower() in self.forbidden_mp3d_scenes:
+            raise PermissionError(f"Refusing held-out R2R-CE scene {scene_id!r} at fetch time")
+
+        with np.load(meta["clip_path"], allow_pickle=False) as z:
+            rgb_all = z["rgb"]                                # [T, H, W, 3] uint8
+            depth_all = z["depth_m"].astype(np.float32)       # [T, H, W] float32
+            K_all = z["K"].astype(np.float64)                 # [T, 3, 3]
+            c2w_all = z["c2w"].astype(np.float64)             # [T, 4, 4]
+
+        n_total = depth_all.shape[0]
+        valid_joint = np.isfinite(c2w_all).all(axis=(1, 2)) & np.isfinite(K_all).all(axis=(1, 2))
+        clip_id = f"habitat_mp3d/{scene_id}_ep{meta['episode_id']}_c{meta['clip_idx']}"
+        sel = self._select_indices(clip_id, n_total, valid_joint)
+
+        rgb_sel = rgb_all[sel]
+        depth_sel = depth_all[sel]
+        K_sel = K_all[sel]
+        c2w_sel = c2w_all[sel]
+        vm_sel = valid_joint[sel]
+        src_h, src_w = depth_sel.shape[1], depth_sel.shape[2]
+
+        R_c2w = c2w_sel[:, :3, :3]
+        t_c2w = c2w_sel[:, :3, 3]
+        R_w2c = np.swapaxes(R_c2w, -1, -2)
+        t_w2c = -np.einsum("nij,nj->ni", R_w2c, t_c2w)
+
+        z_world = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        grav_cam = np.einsum("nij,j->ni", R_w2c, z_world)
+        grav_cam = grav_cam / np.linalg.norm(grav_cam, axis=-1, keepdims=True).clip(min=1e-7)
+
+        rot_t = torch.from_numpy(R_w2c.astype(np.float32)).unsqueeze(0)
+        trans_t = torch.from_numpy(t_w2c.astype(np.float32)).unsqueeze(0)
+        grav_t = torch.from_numpy(grav_cam.astype(np.float32)).unsqueeze(0)
+        rot_canon, trans_canon = compute_gravity_leveled_poses(rot_t, trans_t, grav_t[:, 0])
+        rot_gt = rot_canon.squeeze(0)
+        trans_gt = trans_canon.squeeze(0)
+        gravity_gt = grav_t.squeeze(0)
+
+        fx_w = np.clip(np.abs(K_sel[:, 0, 0]) / float(src_w), 0.1, 10.0)
+        fy_h = np.clip(np.abs(K_sel[:, 1, 1]) / float(src_h), 0.1, 10.0)
+        log_fx_w_gt = torch.from_numpy(np.log(fx_w).astype(np.float32))
+        log_fy_h_gt = torch.from_numpy(np.log(fy_h).astype(np.float32))
+
+        depth_fine, depth_valid = _masked_downsample_depth(depth_sel, self.grid_h, self.grid_w)
+        depth_gt = torch.from_numpy(depth_fine)
+        depth_valid_t = torch.from_numpy(depth_valid) & torch.from_numpy(vm_sel)[:, None, None]
+
+        K_fine = torch.from_numpy(_scale_intrinsics(K_sel, src_h, src_w, self.grid_h, self.grid_w))
+        K_merged = torch.from_numpy(_scale_intrinsics(K_sel, src_h, src_w, self.hm, self.wm))
+        plucker_gt = compute_plucker_rays(K_merged, rot_gt, trans_gt, self.hm, self.wm)
+        pmap_gt = unproject_depth(depth_gt, K_fine, rot_gt, trans_gt)
+        pmap_gt = torch.where(depth_valid_t.unsqueeze(-1), pmap_gt, torch.zeros_like(pmap_gt))
+
+        steps = meta.get("selected_steps") or list(range(n_total))
+        if len(steps) >= n_total:
+            ts_vals = [float(steps[int(i)]) for i in sel.tolist()]
+        else:
+            ts_vals = [float(i) for i in sel.tolist()]
+        timestamps = torch.tensor(ts_vals, dtype=torch.float32)
+        crop_k_hash = compute_crop_k_hash(K_fine, (self.grid_h, self.grid_w))
+
+        trace = encode_geometry_only_placeholder(self.tokenizer, max_seq_len=self.max_seq_len)
+        prompt_mask = (
+            trace.prompt_attention_mask
+            if trace.prompt_attention_mask is not None
+            else (trace.attention_mask & (trace.labels == -100)).long()
+        )
+        n_horiz = len(self.flow_horizons)
+
+        sample: Dict[str, object] = {
+            "rgb_qwen": _normalize_rgb_array(rgb_sel, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD),
+            "rgb_da3": _normalize_rgb_array(rgb_sel, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD),
+            "input_ids": trace.input_ids,
+            "attention_mask": trace.attention_mask,
+            "prompt_attention_mask": prompt_mask,
+            "labels": trace.labels,
+            "has_lm_target": torch.tensor(False, dtype=torch.bool),
+            "depth_gt": depth_gt,
+            "depth_valid": depth_valid_t,
+            "rot_gt": rot_gt,
+            "trans_gt": trans_gt,
+            "gravity_gt": gravity_gt,
+            "log_fx_w_gt": log_fx_w_gt,
+            "log_fy_h_gt": log_fy_h_gt,
+            "K_fine": K_fine,
+            "K_merged": K_merged,
+            "plucker_gt": plucker_gt,
+            "pmap_gt": pmap_gt,
+            "metric_scale_locked": torch.tensor(1.0, dtype=torch.float32),
+            "has_4d_teacher": torch.tensor(False, dtype=torch.bool),
+            "y_stat_gt": torch.ones((self.num_views, self.grid_h, self.grid_w), dtype=torch.float32),
+            "delta_p_gt": torch.zeros((self.num_views, self.grid_h, self.grid_w, n_horiz, 3), dtype=torch.float32),
+            "flow_valid": torch.zeros((self.num_views, self.grid_h, self.grid_w, n_horiz), dtype=torch.bool),
+            "view_mask": torch.from_numpy(vm_sel.astype(bool)),
+            "timestamps": timestamps,
+            "frame_ids": torch.from_numpy(sel.astype(np.int64)),
+            "crop_k_hash": crop_k_hash,
+            "contact_frames_0idx": [],
+            "capture_id": clip_id,
+            "room_id": f"mp3d/{scene_id}",
+            "dataset": "habitat_multifov",
+            "gauge_twin_mode": "original",
+        }
+        if self.emit_qmg_schema:
+            pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+            sample.update(_empty_qmg_targets(self.num_views, self.qmg_query_len, pad_id=pad_id))
+        return sample
+
+
+class Dyn4DStage2Dataset(Dataset):
+    """Dynamic 4D teacher clip stream (`point4d_32/*.npz` + `tracks/*.npz` + `gravity/stores/*.npz`).
+
+    Enforces fail-closed `Dynamic4DExclusionGuard` across EVERY clip (blocking VSTI-450, ReSTI/STI,
+    Waymo, Omni6DPose, OSI/DSI, Ego-Exo4D, HD-EPIC, and all 5 K1 room blocklists). Slices contiguous
+    stride-1 windows to keep `flow_horizons` temporally exact, re-canonicalizes view-0 poses and
+    rotates `delta_p_gt` cleanly, and emits the identical tensor schema as `Stage2SpatialDataset`
+    with `has_4d_teacher=True`.
+    """
+
+    def __init__(
+        self,
+        root_dir: str | Path,
+        frames_root: Optional[str | Path] = None,
+        num_views: int = 8,
+        grid_h: int = 20,
+        grid_w: int = 20,
+        max_seq_len: int = 256,
+        vocab_size: int = 248320,
+        flow_horizons: Tuple[int, ...] = (-1, 1, 4, 16),
+        excl_dir: str | Path = DEFAULT_EXCL_DIR,
+        tokenizer: Optional[object] = None,
+        tokenizer_path: Optional[str | Path] = None,
+        allow_surrogate_tokenizer: bool = False,
+        random_subsample: bool = False,
+        seed: int = 20261128,
+        max_clips: Optional[int] = None,
+        emit_qmg_schema: bool = False,
+        qmg_query_len: int = 16,
+    ) -> None:
+        super().__init__()
+        if grid_h % 2 != 0 or grid_w % 2 != 0:
+            raise ValueError(f"grid_h and grid_w must be even, got {(grid_h, grid_w)}")
+
+        from .dynamic_4d_schema import Dynamic4DExclusionGuard
+
+        self.root_dir = Path(root_dir)
+        self.frames_root = Path(frames_root) if frames_root is not None else None
+        self.num_views = int(num_views)
+        self.grid_h = int(grid_h)
+        self.grid_w = int(grid_w)
+        self.hm = self.grid_h // 2
+        self.wm = self.grid_w // 2
+        self.max_seq_len = int(max_seq_len)
+        self.vocab_size = int(vocab_size)
+        self.flow_horizons = tuple(flow_horizons)
+        self.random_subsample = bool(random_subsample)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.emit_qmg_schema = bool(emit_qmg_schema)
+        self.qmg_query_len = int(qmg_query_len)
+        self.dyn_guard = Dynamic4DExclusionGuard(excl_dir=excl_dir)
+
+        if tokenizer is not None:
+            self.tokenizer: object = tokenizer
+        elif tokenizer_path is not None:
+            self.tokenizer = load_checkpoint_tokenizer(tokenizer_path, local_files_only=True)
+        elif allow_surrogate_tokenizer:
+            self.tokenizer = DeterministicTraceTokenizer(vocab_size=vocab_size)
+        else:
+            raise ValueError(
+                "Dyn4DStage2Dataset requires a real checkpoint tokenizer (`tokenizer` or `tokenizer_path`) "
+                "or `allow_surrogate_tokenizer=True` in tiny CPU tests."
+            )
+
+        # Optional manifest metadata keyed by clip_id / stem
+        meta_by_id: Dict[str, Dict[str, Any]] = {}
+        for mname in ("manifest.jsonl", "clips_manifest.jsonl"):
+            mp = self.root_dir / mname
+            if mp.is_file():
+                with mp.open("r", encoding="utf-8") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        row = json.loads(s)
+                        cid = str(row.get("clip_id", row.get("capture_id", row.get("id", "")))).strip()
+                        if cid:
+                            meta_by_id[cid] = row
+                break
+
+        p4d_dir = self.root_dir / "point4d_32"
+        scan_dir = p4d_dir if p4d_dir.is_dir() else self.root_dir
+        if not scan_dir.is_dir():
+            raise FileNotFoundError(f"Dyn4D directory not found: {scan_dir}")
+
+        npz_files = sorted(p for p in scan_dir.iterdir() if p.is_file() and p.suffix == ".npz")
+        if not npz_files:
+            raise RuntimeError(f"Dyn4DStage2Dataset found 0 point4d .npz stores under {scan_dir}")
+
+        entries: List[Dict[str, Any]] = []
+        for p3d in npz_files:
+            clip_id = p3d.stem
+            row_m = meta_by_id.get(clip_id, {})
+            ds_name = str(row_m.get("dataset", row_m.get("source_dataset", ""))).strip() or None
+            # Fail-closed zero-leak check on clip_id + optional canonical/room metadata
+            check_ids = [clip_id]
+            for extra_k in ("canonical_capture", "canonical_scene", "room_id", "video_id"):
+                val = row_m.get(extra_k)
+                if val:
+                    check_ids.append(str(val))
+            for cid_chk in check_ids:
+                hits = self.dyn_guard.hits_for_item(cid_chk, dataset=ds_name)
+                if hits:
+                    raise PermissionError(
+                        f"Dyn4DStage2Dataset blocked forbidden benchmark clip {cid_chk!r} "
+                        f"(dataset={ds_name!r}, hits={hits})"
+                    )
+
+            tracks_p = p3d.parent / "tracks" / p3d.name
+            grav_p = p3d.parent.parent / "gravity" / "stores" / p3d.name
+            if not grav_p.is_file():
+                grav_alt = self.root_dir / "gravity" / "stores" / p3d.name
+                if grav_alt.is_file():
+                    grav_p = grav_alt
+
+            # Resolve RGB source (inline `.npz["rgb"]` OR extracted frame dir)
+            frame_dir = self._resolve_frame_dir(clip_id, p3d)
+            has_inline_rgb = False
+            if frame_dir is None:
+                with np.load(p3d, allow_pickle=False) as z_chk:
+                    has_inline_rgb = "rgb" in z_chk.files
+            if frame_dir is None and not has_inline_rgb:
+                raise FileNotFoundError(
+                    f"Dyn4D clip {clip_id!r} has neither inline 'rgb' in {p3d} nor extracted frames under {self.root_dir}"
+                )
+
+            entries.append(
+                {
+                    "clip_id": clip_id,
+                    "p3d_path": str(p3d),
+                    "tracks_path": str(tracks_p) if tracks_p.is_file() else None,
+                    "gravity_path": str(grav_p) if grav_p.is_file() else None,
+                    "frame_dir": str(frame_dir) if frame_dir is not None else None,
+                    "dataset": ds_name or "dyn4d",
+                    "room_id": str(row_m.get("room_id", clip_id)),
+                }
+            )
+
+        if max_clips is not None:
+            entries = entries[: int(max_clips)]
+        self.entries: List[Dict[str, Any]] = entries
+        self.summary: Dict[str, Any] = {
+            "root_dir": str(self.root_dir),
+            "num_clips": len(self.entries),
+            "clips_with_tracks": sum(1 for e in self.entries if e["tracks_path"] is not None),
+        }
+
+    def _resolve_frame_dir(self, clip_id: str, p3d_path: Path) -> Optional[Path]:
+        cands: List[Path] = []
+        if self.frames_root is not None:
+            cands.append(self.frames_root / clip_id)
+        cands.extend(
+            [
+                self.root_dir / "frames32" / clip_id,
+                self.root_dir / "frames" / clip_id,
+                p3d_path.parent.parent / "frames32" / clip_id,
+                p3d_path.parent.parent / "frames" / clip_id,
+            ]
+        )
+        for d in cands:
+            if d.is_dir():
+                imgs = [f for f in d.iterdir() if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg")]
+                if imgs:
+                    return d
+        return None
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def _select_contiguous_window(self, clip_id: str, n_total: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Choose a contiguous stride-1 window of length `num_views` so `flow_horizons` stay exact."""
+        if n_total >= self.num_views:
+            max_start = n_total - self.num_views
+            if self.random_subsample and max_start > 0:
+                key_str = f"dyn4d::{clip_id}::seed={self.seed}::epoch={self.epoch}"
+                sub_seed = int.from_bytes(hashlib.sha256(key_str.encode("utf-8")).digest()[:8], "little")
+                start = int(np.random.default_rng(sub_seed).integers(0, max_start + 1))
+            else:
+                start = max_start // 2
+            sel = np.arange(start, start + self.num_views, dtype=np.int64)
+            vm = np.ones((self.num_views,), dtype=bool)
+            return sel, vm
+        # Shorter than num_views: pad by repeating last frame and mark padded views invalid
+        sel = np.concatenate(
+            [
+                np.arange(n_total, dtype=np.int64),
+                np.full((self.num_views - n_total,), max(0, n_total - 1), dtype=np.int64),
+            ]
+        )
+        vm = np.zeros((self.num_views,), dtype=bool)
+        vm[:n_total] = True
+        return sel, vm
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        from .dynamic_4d_schema import load_point4d_store_to_sample
+
+        entry = self.entries[idx]
+        clip_id = str(entry["clip_id"])
+        hits = self.dyn_guard.hits_for_item(clip_id, dataset=str(entry["dataset"]))
+        if hits:
+            raise PermissionError(f"Dyn4DStage2Dataset blocked clip {clip_id!r} at fetch time: {hits}")
+
+        d4 = load_point4d_store_to_sample(
+            entry["p3d_path"],
+            tracks_npz_path=entry["tracks_path"],
+            gravity_npz_path=entry["gravity_path"],
+            grid_hw=(self.grid_h, self.grid_w),
+            flow_horizons=self.flow_horizons,
+            capture_id=clip_id,
+        )
+        n_total = int(d4.depth_gt.shape[1])
+        sel_np, pad_vm_np = self._select_contiguous_window(clip_id, n_total)
+        sel_t = torch.from_numpy(sel_np)
+        pad_vm = torch.from_numpy(pad_vm_np)
+
+        # Load RGB for the selected window
+        if entry["frame_dir"] is not None:
+            fdir = Path(str(entry["frame_dir"]))
+            img_files = sorted(
+                str(f) for f in fdir.iterdir() if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg")
+            )
+            sel_paths = [img_files[min(int(i), len(img_files) - 1)] for i in sel_np.tolist()]
+            rgb_qwen = _load_rgb_tensor(sel_paths, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD)
+            rgb_da3 = _load_rgb_tensor(sel_paths, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD)
+        else:
+            with np.load(entry["p3d_path"], allow_pickle=False) as z_rgb:
+                rgb_sel = z_rgb["rgb"][sel_np]
+            rgb_qwen = _normalize_rgb_array(rgb_sel, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD)
+            rgb_da3 = _normalize_rgb_array(rgb_sel, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD)
+
+        # Re-canonicalize sliced window so view 0 sits at canonical +Z-up origin (matching Stage2SpatialDataset!)
+        rot_old = d4.rot_gt[0, sel_t].float()
+        trans_old = d4.trans_gt[0, sel_t].float()
+        up_world = torch.tensor([0.0, 0.0, 1.0], dtype=torch.float32)
+        grav_up = torch.einsum("nij,j->ni", rot_old, up_world)
+        grav_up = grav_up / grav_up.norm(dim=-1, keepdim=True).clamp_min(1e-7)
+        rot_canon, trans_canon = compute_gravity_leveled_poses(
+            rot_old.unsqueeze(0), trans_old.unsqueeze(0), grav_up[0:1]
+        )
+        rot_gt = rot_canon.squeeze(0)
+        trans_gt = trans_canon.squeeze(0)
+
+        # Rotate world-frame 3D flow into the window's canonical frame
+        R_nw_from_ow = rot_gt[0].transpose(-1, -2) @ rot_old[0]
+        delta_p_sel = torch.einsum("ij,nhwlj->nhwli", R_nw_from_ow, d4.delta_p_gt[0, sel_t].float())
+        flow_valid_sel = d4.flow_valid[0, sel_t].bool() & pad_vm[:, None, None, None]
+        delta_p_sel = torch.where(flow_valid_sel.unsqueeze(-1), delta_p_sel, torch.zeros_like(delta_p_sel))
+
+        depth_gt = d4.depth_gt[0, sel_t].float()
+        view_mask = d4.view_mask[0, sel_t].bool() & pad_vm
+        depth_valid_t = d4.valid_depth[0, sel_t].bool() & view_mask[:, None, None]
+        y_stat_gt = d4.y_stat_gt[0, sel_t].float()
+
+        K_fine = d4.intrinsics[0, sel_t].float()
+        K_merged = K_fine.clone()
+        K_merged[:, 0, 0] *= float(self.wm) / float(self.grid_w)
+        K_merged[:, 0, 2] *= float(self.wm) / float(self.grid_w)
+        K_merged[:, 1, 1] *= float(self.hm) / float(self.grid_h)
+        K_merged[:, 1, 2] *= float(self.hm) / float(self.grid_h)
+        log_fx_w_gt = torch.log((K_fine[:, 0, 0].abs() / float(self.grid_w)).clamp(min=0.1, max=10.0))
+        log_fy_h_gt = torch.log((K_fine[:, 1, 1].abs() / float(self.grid_h)).clamp(min=0.1, max=10.0))
+
+        plucker_gt = compute_plucker_rays(K_merged, rot_gt, trans_gt, self.hm, self.wm)
+        pmap_gt = unproject_depth(depth_gt, K_fine, rot_gt, trans_gt)
+        pmap_gt = torch.where(depth_valid_t.unsqueeze(-1), pmap_gt, torch.zeros_like(pmap_gt))
+
+        timestamps = d4.timestamps_s[0, sel_t].float()
+        crop_k_hash = compute_crop_k_hash(K_fine, (self.grid_h, self.grid_w))
+
+        trace = encode_geometry_only_placeholder(self.tokenizer, max_seq_len=self.max_seq_len)
+        prompt_mask = (
+            trace.prompt_attention_mask
+            if trace.prompt_attention_mask is not None
+            else (trace.attention_mask & (trace.labels == -100)).long()
+        )
+        has_4d_flag = bool(d4.has_4d_teacher[0].item())
+
+        sample: Dict[str, object] = {
+            "rgb_qwen": rgb_qwen,
+            "rgb_da3": rgb_da3,
+            "input_ids": trace.input_ids,
+            "attention_mask": trace.attention_mask,
+            "prompt_attention_mask": prompt_mask,
+            "labels": trace.labels,
+            "has_lm_target": torch.tensor(False, dtype=torch.bool),
+            "depth_gt": depth_gt,
+            "depth_valid": depth_valid_t,
+            "rot_gt": rot_gt,
+            "trans_gt": trans_gt,
+            "gravity_gt": grav_up,
+            "log_fx_w_gt": log_fx_w_gt,
+            "log_fy_h_gt": log_fy_h_gt,
+            "K_fine": K_fine,
+            "K_merged": K_merged,
+            "plucker_gt": plucker_gt,
+            "pmap_gt": pmap_gt,
+            "metric_scale_locked": torch.tensor(1.0 if bool(d4.metric_scale_locked[0].item()) else 0.0, dtype=torch.float32),
+            "has_4d_teacher": torch.tensor(has_4d_flag, dtype=torch.bool),
+            "y_stat_gt": y_stat_gt,
+            "delta_p_gt": delta_p_sel,
+            "flow_valid": flow_valid_sel,
+            "view_mask": view_mask,
+            "timestamps": timestamps,
+            "frame_ids": torch.from_numpy(sel_np),
+            "crop_k_hash": crop_k_hash,
+            "contact_frames_0idx": [],
+            "capture_id": clip_id,
+            "room_id": str(entry["room_id"]),
+            "dataset": str(entry["dataset"]),
+            "gauge_twin_mode": "original",
+        }
+        if self.emit_qmg_schema:
+            pad_id = int(getattr(self.tokenizer, "pad_token_id", 0) or 0)
+            sample.update(_empty_qmg_targets(self.num_views, self.qmg_query_len, pad_id=pad_id))
+        return sample
+
+
+class MultiStreamStage2Dataset(Dataset):
+    """Deterministic epoch-seeded multi-stream Stage-2 mixer (K1+E05+Masks + Habitat Multi-FOV + Dyn4D).
+
+    Synchronizes `emit_qmg_schema` across ALL active child datasets so every micro-batch across
+    every rank shares the 100% identical key set and tensor shapes (strict 4-rank FSDP2 safety).
+    """
+
+    def __init__(
+        self,
+        k1_ds: Stage2SpatialDataset,
+        hab_ds: Optional[HabMultiFovStage2Dataset] = None,
+        dyn4d_ds: Optional[Dyn4DStage2Dataset] = None,
+        hab_mix_prob: float = 0.0,
+        dyn4d_mix_prob: float = 0.0,
+        seed: int = 20261128,
+    ) -> None:
+        super().__init__()
+        self.k1_ds = k1_ds
+        self.hab_ds = hab_ds
+        self.dyn4d_ds = dyn4d_ds
+        self.hab_mix_prob = float(hab_mix_prob) if hab_ds is not None else 0.0
+        self.dyn4d_mix_prob = float(dyn4d_mix_prob) if dyn4d_ds is not None else 0.0
+        if self.hab_mix_prob < 0.0 or self.dyn4d_mix_prob < 0.0:
+            raise ValueError(
+                f"Stream mix probabilities must be >= 0 (got hab={self.hab_mix_prob}, dyn4d={self.dyn4d_mix_prob})"
+            )
+        if self.hab_mix_prob + self.dyn4d_mix_prob >= 1.0:
+            raise ValueError(
+                f"hab_mix_prob + dyn4d_mix_prob must be < 1.0 so K1+E05 stream stays active "
+                f"(got {self.hab_mix_prob + self.dyn4d_mix_prob:.3f})"
+            )
+        self.seed = int(seed)
+        self.epoch = 0
+
+        # Synchronize QMG tensor schema across ALL streams -> zero ragged keys for FSDP2!
+        any_qmg = bool(getattr(k1_ds, "emit_qmg_schema", False))
+        q_len = int(getattr(k1_ds, "qmg_query_len", 16))
+        if hab_ds is not None:
+            any_qmg = any_qmg or bool(getattr(hab_ds, "emit_qmg_schema", False))
+        if dyn4d_ds is not None:
+            any_qmg = any_qmg or bool(getattr(dyn4d_ds, "emit_qmg_schema", False))
+        self.emit_qmg_schema = any_qmg
+        for ds in (k1_ds, hab_ds, dyn4d_ds):
+            if ds is not None:
+                ds.emit_qmg_schema = any_qmg
+                if hasattr(ds, "qmg_query_len"):
+                    ds.qmg_query_len = q_len
+
+        self.tokenizer = k1_ds.tokenizer
+        self.join_stats = k1_ds.join_stats
+        self.split_summary = getattr(k1_ds, "split_summary", {"train_captures": len(k1_ds)})
+        self.schedule: List[Tuple[str, int]] = []
+        self.set_epoch(0)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+        self.k1_ds.set_epoch(self.epoch)
+        if self.hab_ds is not None:
+            self.hab_ds.set_epoch(self.epoch)
+        if self.dyn4d_ds is not None:
+            self.dyn4d_ds.set_epoch(self.epoch)
+
+        n_k1 = len(self.k1_ds)
+        n_total = max(1, n_k1)
+        n_hab = int(round(n_total * self.hab_mix_prob)) if (self.hab_ds is not None and self.hab_mix_prob > 0.0) else 0
+        n_dyn = int(round(n_total * self.dyn4d_mix_prob)) if (self.dyn4d_ds is not None and self.dyn4d_mix_prob > 0.0) else 0
+        if self.hab_ds is not None and self.hab_mix_prob > 0.0 and n_hab == 0 and n_total >= 2:
+            n_hab = 1
+        if self.dyn4d_ds is not None and self.dyn4d_mix_prob > 0.0 and n_dyn == 0 and n_total >= 3:
+            n_dyn = 1
+        n_k1_eff = max(1, n_total - n_hab - n_dyn)
+
+        rng = np.random.default_rng(self.seed + self.epoch * 9973)
+        k1_order = rng.permutation(n_k1)
+        items: List[Tuple[str, int]] = [("k1", int(k1_order[i % n_k1])) for i in range(n_k1_eff)]
+        if n_hab > 0 and self.hab_ds is not None:
+            hab_len = len(self.hab_ds)
+            hab_order = rng.permutation(hab_len)
+            items.extend(("hab", int(hab_order[i % hab_len])) for i in range(n_hab))
+        if n_dyn > 0 and self.dyn4d_ds is not None:
+            dyn_len = len(self.dyn4d_ds)
+            dyn_order = rng.permutation(dyn_len)
+            items.extend(("dyn4d", int(dyn_order[i % dyn_len])) for i in range(n_dyn))
+
+        perm = rng.permutation(len(items))
+        self.schedule = [items[int(i)] for i in perm.tolist()]
+
+    def stream_summary(self) -> Dict[str, Any]:
+        counts = {"k1": 0, "hab": 0, "dyn4d": 0}
+        for s_name, _ in self.schedule:
+            counts[s_name] = counts.get(s_name, 0) + 1
+        return {
+            "total_epoch_samples": len(self.schedule),
+            "emit_qmg_schema": self.emit_qmg_schema,
+            "hab_mix_prob": self.hab_mix_prob,
+            "dyn4d_mix_prob": self.dyn4d_mix_prob,
+            "epoch_stream_counts": counts,
+            "k1_len": len(self.k1_ds),
+            "hab_len": len(self.hab_ds) if self.hab_ds is not None else 0,
+            "dyn4d_len": len(self.dyn4d_ds) if self.dyn4d_ds is not None else 0,
+        }
+
+    def __len__(self) -> int:
+        return len(self.schedule)
+
+    def __getitem__(self, idx: int) -> Dict[str, object]:
+        stream, sub_idx = self.schedule[idx]
+        if stream == "k1":
+            return self.k1_ds[sub_idx]
+        if stream == "hab":
+            assert self.hab_ds is not None
+            return self.hab_ds[sub_idx]
+        if stream == "dyn4d":
+            assert self.dyn4d_ds is not None
+            return self.dyn4d_ds[sub_idx]
+        raise RuntimeError(f"Unknown stream tag in MultiStreamStage2Dataset: {stream!r}")
+
 

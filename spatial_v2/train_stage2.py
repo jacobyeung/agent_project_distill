@@ -51,6 +51,9 @@ from .data_k1_local import DEFAULT_EXCL_DIR, DEFAULT_FRAMES_ROOT, DEFAULT_MANIFE
 from .stage1a_model import DEFAULT_DA3_CKPT, DEFAULT_QWEN_VISUAL_CKPT, DA3GiantTeacher
 from .stage2_data import (
     DEFAULT_E05_JSONL,
+    Dyn4DStage2Dataset,
+    HabMultiFovStage2Dataset,
+    MultiStreamStage2Dataset,
     Stage2SpatialDataset,
     build_synthetic_stage2_batch,
     collate_stage2_batch,
@@ -445,6 +448,8 @@ def cold_load_consolidated_bundle(
             if isinstance(model_cfg.get("geo_slots_cfg"), dict)
             else "legacy",
         )
+        vla_cfg_d = model_cfg.get("vla_head_cfg", {}) if isinstance(model_cfg.get("vla_head_cfg"), dict) else {}
+        gs_cfg_d = model_cfg.get("geo_slots_cfg", {}) if isinstance(model_cfg.get("geo_slots_cfg"), dict) else {}
 
         model = SpatialV2Stage2Model(
             frontend=model_cfg["frontend"],
@@ -489,6 +494,24 @@ def cold_load_consolidated_bundle(
             fast_deltanet_cfg=fd_cfg,
             nav_v1_cfg=nv_cfg,
             serving_cfg=sv_cfg,
+            canonical_contact_conditioning=bool(vla_cfg_d.get("canonical_contact_conditioning", False)),
+            canonical_pair_consistency_weight=float(vla_cfg_d.get("canonical_pair_consistency_weight", 0.35)),
+            canonical_contact_aux_weight=float(vla_cfg_d.get("canonical_contact_aux_weight", 0.50)),
+            enable_relational_slots=bool(
+                model_cfg.get("enable_relational_slots", gs_cfg_d.get("enable_relational_slots", False))
+            ),
+            relational_topk_slots=int(
+                model_cfg.get("relational_topk_slots", gs_cfg_d.get("relational_topk_slots", 4))
+            ),
+            relational_tau_max=float(
+                model_cfg.get("relational_tau_max", gs_cfg_d.get("relational_tau_max", 64.0))
+            ),
+            slot_gate_init=float(model_cfg.get("slot_gate_init", gs_cfg_d.get("slot_gate_init", 0.0))),
+            whole_vis_mask_prob=float(
+                model_cfg.get("whole_vis_mask_prob", gs_cfg_d.get("whole_vis_mask_prob", 0.0))
+            ),
+            qmg_loss_weight=float(model_cfg.get("qmg_loss_weight", 0.5)),
+            zhi_loss_weight=float(model_cfg.get("zhi_loss_weight", 0.3)),
         )
 
         # P0.3: Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -726,11 +749,48 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--nav-factorized-stop", action="store_true")
     ap.add_argument("--nav-spatial-cond", action="store_true")
     ap.add_argument("--action-exit-layer", type=int, default=None)
+    # Spatial-V2 v1.1 full-stack Stage-2 flags (ALL default off/legacy when --preset none!)
+    ap.add_argument("--preset", type=str, choices=("none", "spatial_v2_v1"), default="none")
+    ap.add_argument("--qmg-ckpt", type=str, default=None, help="Warm-start QwenMicroGrounder + vision LoRA ckpt dir or best_ckpt.pt")
+    ap.add_argument("--stage1b-mask-dir", type=str, default=None, help="Stage-1B dense mask target dir (`stage1b_mask_targets/`)")
+    ap.add_argument("--hab-multifov-dir", type=str, default=None, help="Habitat MP3D Multi-FOV training clips dir")
+    ap.add_argument("--dyn4d-dir", type=str, default=None, help="Dynamic 4D Point4D/tracks teacher dir")
+    ap.add_argument("--hab-mix-prob", type=float, default=0.0, help="Habitat Multi-FOV stream sampling fraction (auto 0.20 if dir set)")
+    ap.add_argument("--dyn4d-mix-prob", type=float, default=0.0, help="Dyn4D stream sampling fraction (auto 0.15 if dir set)")
+    ap.add_argument("--enable-se3-relational-slots", action="store_true")
+    ap.add_argument("--relational-topk-slots", type=int, default=4)
+    ap.add_argument("--relational-tau-max", type=float, default=64.0)
+    ap.add_argument("--whole-vis-mask-prob", type=float, default=0.0)
+    ap.add_argument("--slot-gate-init", type=float, default=0.0)
+    ap.add_argument("--canonical-contact", action="store_true")
+    ap.add_argument("--qmg-loss-weight", type=float, default=0.5)
+    ap.add_argument("--zhi-loss-weight", type=float, default=0.3)
     return ap.parse_args()
 
 
+def apply_stage2_cli_preset(args: argparse.Namespace) -> argparse.Namespace:
+    """Apply promoted Spatial-V2 v1.1 defaults when `--preset spatial_v2_v1` is selected (`none` is a no-op)."""
+    if getattr(args, "preset", "none") == "spatial_v2_v1":
+        args.frontend = "arm_c_native"
+        args.enable_micro_grounder = True
+        args.enable_vision_lora = True
+        args.slots_implementation = "structured_se3"
+        args.enable_se3_relational_slots = True
+        if args.arm_c_attention_mode == "legacy":
+            args.arm_c_attention_mode = "timestamp_causal"
+        if args.fast_deltanet_backend == "reference":
+            args.fast_deltanet_backend = "solve_triangular"
+        if float(args.slot_gate_init) == 0.0:
+            args.slot_gate_init = 0.25
+        if float(args.whole_vis_mask_prob) == 0.0:
+            args.whole_vis_mask_prob = 0.25
+        if args.vla_head_mode == "qwen_oft":
+            args.canonical_contact = True
+    return args
+
+
 def main() -> None:
-    args = parse_args()
+    args = apply_stage2_cli_preset(parse_args())
     is_dist, rank, world_size, local_rank = init_distributed()
     is_main = rank == 0
     # Identical single-seed init across ALL ranks BEFORE model construction and FSDP2 sharding!
@@ -823,6 +883,15 @@ def main() -> None:
         serving_cfg=ServingConfig(action_exit_layer=args.action_exit_layer)
         if args.action_exit_layer is not None
         else None,
+        canonical_contact_conditioning=bool(args.canonical_contact),
+        enable_relational_slots=bool(args.enable_se3_relational_slots),
+        relational_topk_slots=int(args.relational_topk_slots),
+        relational_tau_max=float(args.relational_tau_max),
+        slot_gate_init=float(args.slot_gate_init),
+        whole_vis_mask_prob=float(args.whole_vis_mask_prob),
+        qmg_loss_weight=float(args.qmg_loss_weight),
+        zhi_loss_weight=float(args.zhi_loss_weight),
+        qmg_ckpt=args.qmg_ckpt,
     ).to(device=device, dtype=model_param_dtype)
     model.verify_fp32_deltanet(expected_count=72)
 
@@ -882,8 +951,10 @@ def main() -> None:
     if not resolved_tokenizer_path and args.init_ckpt and Path(args.init_ckpt).is_dir():
         resolved_tokenizer_path = args.init_ckpt
 
-    train_ds: Optional[Stage2SpatialDataset] = None
+    train_ds: Optional[object] = None
     e05_join_stats: Dict[str, object] = {}
+    stream_summary: Dict[str, object] = {"mode": "synthetic_zero_disk"}
+    stage1b_mask_stats: Dict[str, object] = {"enabled": False}
     if not args.synthetic_data:
         if model.use_vla_aux:
             raise ValueError(
@@ -896,7 +967,12 @@ def main() -> None:
             if (args.e05_jsonl is not None and str(args.e05_jsonl).strip().lower() not in ("", "none"))
             else None
         )
-        train_ds = Stage2SpatialDataset(
+        stage1b_mask_eff: Optional[str] = (
+            args.stage1b_mask_dir
+            if (args.stage1b_mask_dir is not None and str(args.stage1b_mask_dir).strip().lower() not in ("", "none"))
+            else None
+        )
+        k1_ds = Stage2SpatialDataset(
             split="train",
             num_views=args.num_views,
             grid_h=args.grid_h,
@@ -913,24 +989,86 @@ def main() -> None:
             tokenizer_path=resolved_tokenizer_path,
             allow_surrogate_tokenizer=bool(args.tiny and resolved_tokenizer_path is None),
             use_gauge_twins=bool(args.use_gauge_twins),
+            stage1b_mask_dir=stage1b_mask_eff,
         )
-        e05_join_stats = dict(train_ds.join_stats)
+        e05_join_stats = dict(k1_ds.join_stats)
+        stage1b_mask_stats = dict(k1_ds.stage1b_mask_stats)
         if e05_jsonl_eff is not None and int(e05_join_stats.get("matched", 0)) == 0:
             raise RuntimeError(
                 f"E05 exact join matched 0 supervised QA rows from {e05_jsonl_eff!r} "
                 f"(join_stats={e05_join_stats}); refusing silent geometry-only training! "
                 "Pass --e05-jsonl '' explicitly for geometry-only mode."
             )
-        split_summary = getattr(train_ds, "split_summary", {"train_captures": len(train_ds)})
+
+        hab_dir_eff = (
+            args.hab_multifov_dir
+            if (args.hab_multifov_dir is not None and str(args.hab_multifov_dir).strip().lower() not in ("", "none"))
+            else None
+        )
+        dyn4d_dir_eff = (
+            args.dyn4d_dir
+            if (args.dyn4d_dir is not None and str(args.dyn4d_dir).strip().lower() not in ("", "none"))
+            else None
+        )
+        hab_ds: Optional[HabMultiFovStage2Dataset] = None
+        dyn4d_ds: Optional[Dyn4DStage2Dataset] = None
+        if hab_dir_eff is not None:
+            hab_ds = HabMultiFovStage2Dataset(
+                root_dir=hab_dir_eff,
+                num_views=args.num_views,
+                grid_h=args.grid_h,
+                grid_w=args.grid_w,
+                max_seq_len=args.seq_len,
+                vocab_size=model.lm.config.text_config.vocab_size,
+                excl_dir=args.excl_dir,
+                tokenizer=k1_ds.tokenizer,
+                random_subsample=args.random_subsample,
+                seed=args.seed,
+                emit_qmg_schema=k1_ds.emit_qmg_schema,
+                qmg_query_len=k1_ds.qmg_query_len,
+            )
+        if dyn4d_dir_eff is not None:
+            dyn4d_ds = Dyn4DStage2Dataset(
+                root_dir=dyn4d_dir_eff,
+                num_views=args.num_views,
+                grid_h=args.grid_h,
+                grid_w=args.grid_w,
+                max_seq_len=args.seq_len,
+                vocab_size=model.lm.config.text_config.vocab_size,
+                excl_dir=args.excl_dir,
+                tokenizer=k1_ds.tokenizer,
+                random_subsample=args.random_subsample,
+                seed=args.seed,
+                emit_qmg_schema=k1_ds.emit_qmg_schema,
+                qmg_query_len=k1_ds.qmg_query_len,
+            )
+
+        if hab_ds is not None or dyn4d_ds is not None:
+            hab_p = float(args.hab_mix_prob) if float(args.hab_mix_prob) > 0.0 else (0.20 if hab_ds is not None else 0.0)
+            dyn_p = float(args.dyn4d_mix_prob) if float(args.dyn4d_mix_prob) > 0.0 else (0.15 if dyn4d_ds is not None else 0.0)
+            train_ds = MultiStreamStage2Dataset(
+                k1_ds=k1_ds,
+                hab_ds=hab_ds,
+                dyn4d_ds=dyn4d_ds,
+                hab_mix_prob=hab_p,
+                dyn4d_mix_prob=dyn_p,
+                seed=args.seed,
+            )
+            stream_summary = train_ds.stream_summary()
+        else:
+            train_ds = k1_ds
+            stream_summary = {"total_epoch_samples": len(k1_ds), "emit_qmg_schema": k1_ds.emit_qmg_schema, "k1_len": len(k1_ds)}
+
+        split_summary = getattr(k1_ds, "split_summary", {"train_captures": len(k1_ds)})
         train_sampler = (
-            DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed)
+            DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed)  # type: ignore[arg-type]
             if is_dist
             else None
         )
         # Dedicated seeded DataLoader generator (fixes Codex Stage-1A item #2)
         dl_gen = torch.Generator().manual_seed(args.seed)
         train_loader = DataLoader(
-            train_ds,
+            train_ds,  # type: ignore[arg-type]
             batch_size=args.batch_size,
             shuffle=(train_sampler is None),
             sampler=train_sampler,
@@ -973,6 +1111,15 @@ def main() -> None:
             "param_counts": param_counts,
             "split_summary": split_summary,
             "e05_join_stats": e05_join_stats,
+            "preset": args.preset,
+            "enable_relational_slots": bool(model.enable_relational_slots),
+            "slot_gate_init": float(model.slot_gate_init),
+            "whole_vis_mask_prob": float(model.whole_vis_mask_prob),
+            "qmg_loss_weight": float(model.qmg_loss_weight),
+            "zhi_loss_weight": float(model.zhi_loss_weight),
+            "qmg_load_info": getattr(model, "qmg_load_info", None),
+            "stage1b_mask_stats": stage1b_mask_stats,
+            "stream_summary": stream_summary,
         }
         print(f"[Stage-2 Startup] {json.dumps(header)}", flush=True)
         (out_dir / "config_summary.json").write_text(json.dumps(header, indent=2) + "\n")
@@ -1112,6 +1259,8 @@ def main() -> None:
             "l_lm": round(accum_metrics.get("l_lm", 0.0), 5),
             "l_geo": round(accum_metrics.get("l_geo", 0.0), 5),
             "l_sf2": round(accum_metrics.get("l_sf2", 0.0), 5),
+            "l_qmg": round(accum_metrics.get("l_qmg", 0.0), 5),
+            "l_zhi": round(accum_metrics.get("l_zhi", 0.0), 5),
             "l_vla_aux": round(accum_metrics.get("l_vla_aux", 0.0), 5),
             "geo_16_depth": round(accum_metrics.get("geo_16_depth", 0.0), 5),
             "geo_24_depth": round(accum_metrics.get("geo_24_depth", 0.0), 5),
@@ -1135,7 +1284,8 @@ def main() -> None:
         if is_main and (step % args.log_every == 0 or step == 1 or step == args.steps):
             print(
                 f"[step {step:04d}/{args.steps}] front={args.frontend} "
-                f"loss={rec['loss']:.4f} (lm={rec['l_lm']:.3f} geo={rec['l_geo']:.3f} sf2={rec['l_sf2']:.3f}) "
+                f"loss={rec['loss']:.4f} (lm={rec['l_lm']:.3f} geo={rec['l_geo']:.3f} sf2={rec['l_sf2']:.3f} "
+                f"qmg={rec['l_qmg']:.3f} zhi={rec['l_zhi']:.3f}) "
                 f"gate={rec['fusion_gate']:+.5f} gnorm={rec['grad_norm']:.2f} "
                 f"{rec['steps_per_sec']:.3f} step/s ({rec['tokens_per_sec']:.1f} tok/s) "
                 f"act={rec['activation_vram_gib']:.2f} GiB peak={rec['peak_vram_gib']:.2f} GiB",
