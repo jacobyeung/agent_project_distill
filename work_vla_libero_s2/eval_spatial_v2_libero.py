@@ -34,13 +34,25 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-ROOT = Path("/scratch/jjyeung/orch_home_distill")
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+THIS_DIR = Path(__file__).resolve().parent
 
-from geo_to_base import LiberoSpatialV2PolicyModel
+
+def _resolve_code_root() -> Path:
+    """Code root holding `spatial_v2/`: the parent of this directory first (portable on Orchard /tmp)."""
+    for cand in (THIS_DIR.parent, Path("/scratch/jjyeung/orch_home_distill")):
+        if (cand / "spatial_v2").is_dir():
+            return cand
+    return THIS_DIR.parent
+
+
+ROOT = _resolve_code_root()
+for _p in (str(THIS_DIR), str(ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+# Simulator-side imports only (numpy + torch). The model stack (`geo_to_base`, `spatial_v2`, `transformers`,
+# `safetensors`) loads lazily inside `SpatialV2LiberoPolicy`, so this file also runs in Orchard's `e_lb` MuJoCo env
+# (torch 2.6 CPU, no transformers) and drives the model through `libero_policy_worker.py` in `e_sv`.
 from libero_contact_dataset import (
     DEFAULT_POS_SCALE_M,
     LIBERO_SPATIAL_INSTRUCTIONS,
@@ -48,16 +60,16 @@ from libero_contact_dataset import (
     quat_xyzw_to_axis_angle,
     tokenize_instruction,
 )
-from spatial_v2.fast_deltanet import install_fast_deltanet_backend
-from train_spatial_v2_libero import (
-    load_libero_policy_bundle,
-    load_required_tokenizer,
-    verify_all_vla_fp32_invariants,
-)
 
 DUMMY_ACTION = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
 MAX_STEPS_BY_SUITE = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
-DEFAULT_PLUS_CAMERA_IDS = Path("/scratch/jjyeung/preserved_20261128/b15_vla/work/orchard_kit/kit/plus_camera_ids.json")
+# Pinned LIBERO-Plus 'Camera Viewpoints' task ids (`kit/plus_camera_ids.json`, written by the Orchard kit's
+# prep_checks.sh). The launcher passes `--plus-camera-ids ${ORCHARD_LIBERO_ROOT}/kit/plus_camera_ids.json`.
+DEFAULT_PLUS_CAMERA_IDS = Path(
+    os.environ.get("PLUS_CAMERA_IDS_JSON", "/project/community/jjyeung/45e92888780e/kit/plus_camera_ids.json")
+)
+WORKER_SCRIPT = THIS_DIR / "libero_policy_worker.py"
+IPC_PREFIX = "IPC_JSON:"
 
 
 def robot_state_from_obs(obs: Dict[str, Any]) -> np.ndarray:
@@ -123,6 +135,14 @@ class SpatialV2LiberoPolicy:
         self.replan_steps = max(1, int(replan_steps))
         self.unmirror_x = bool(unmirror_x)
         self.pos_scale_m = float(pos_scale_m)
+
+        # Model stack imports stay local so the `e_lb` simulator process never needs transformers/safetensors.
+        from spatial_v2.fast_deltanet import install_fast_deltanet_backend
+        from train_spatial_v2_libero import (
+            load_libero_policy_bundle,
+            load_required_tokenizer,
+            verify_all_vla_fp32_invariants,
+        )
 
         # Load SpatialV2Stage2Model + FP32 LearnedGeoToBaseSE3Aligner (fails closed if aligner missing!)
         self.policy_model, self.load_meta = load_libero_policy_bundle(
@@ -216,6 +236,10 @@ class SpatialV2LiberoPolicy:
             f"tokenizer={self.resolved_tokenizer_dir or ('tiny_surrogate' if self.model.tiny else 'MISSING')}",
             flush=True,
         )
+
+    @property
+    def chunk_shape(self) -> Tuple[int, int]:
+        return int(self.model.vla_head_cfg.chunk_size), int(self.model.vla_head_cfg.action_dim)
 
     def _extract_extra_meta(self) -> Dict[str, Any]:
         for k in ("dtype_manifest", "bundle_config", "model_config"):
@@ -387,6 +411,239 @@ class SpatialV2LiberoPolicy:
             "fast_deltanet_backend": self.fast_deltanet_backend,
             "action_exit_layer": self.action_exit_layer,
         }
+
+
+# ---------------------------------------------------------------------------
+# Split-Env Runtime: `e_lb` (MuJoCo) drives a `libero_policy_worker.py` subprocess in `e_sv` (model stack)
+# ---------------------------------------------------------------------------
+
+
+def encode_rgb_u8(img: np.ndarray) -> Dict[str, Any]:
+    """`[H, W, 3]` uint8 image -> JSON-safe `{shape, b64}` (raw bytes, no lossy compression)."""
+    import base64
+
+    arr = np.ascontiguousarray(np.asarray(img, dtype=np.uint8))
+    if arr.ndim != 3 or arr.shape[-1] != 3:
+        raise ValueError(f"expected [H, W, 3] uint8 RGB, got shape {arr.shape}")
+    return {"shape": [int(x) for x in arr.shape], "b64": base64.b64encode(arr.tobytes()).decode("ascii")}
+
+
+def decode_rgb_u8(obj: Mapping[str, Any]) -> np.ndarray:
+    import base64
+
+    shape = tuple(int(x) for x in obj["shape"])
+    buf = base64.b64decode(obj["b64"])
+    if len(buf) != int(np.prod(shape)):
+        raise ValueError(f"RGB payload has {len(buf)} bytes, expected {int(np.prod(shape))} for shape {shape}")
+    return np.frombuffer(buf, dtype=np.uint8).reshape(shape).copy()
+
+
+class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
+    """Same replan/velocity contract as `SpatialV2LiberoPolicy`, with the forward pass in a worker subprocess.
+
+    The simulator process (Orchard `e_lb`: MuJoCo 3.2.3, robosuite 1.4.0, torch 2.6 CPU, no transformers) keeps the
+    per-step `AdjacentFrameVelocityTracker` and the action-chunk buffer, so `step_env_action` is the inherited code.
+    At each replan it sends `(agentview_rgb, wrist_rgb, proprio_8d, vel_3d, instruction)` as one newline-delimited
+    JSON request on the worker's stdin; the worker (Orchard `e_sv`: torch 2.6 cu124, transformers 5.3, DA3) loads the
+    single checkpoint once and answers with the action chunk, its forward latency and the pose-free diagnostics.
+    """
+
+    def __init__(
+        self,
+        bundle_dir: str | Path,
+        *,
+        policy_python: str,
+        device: str = "auto",
+        dtype_name: str = "auto",
+        fast_deltanet_backend: str = "solve_triangular",
+        action_exit_layer: Optional[int] = None,
+        replan_steps: int = 8,
+        pos_scale_m: float = DEFAULT_POS_SCALE_M,
+        tokenizer_path: Optional[str | Path] = None,
+        unmirror_x: bool = True,
+        worker_pythonpath: Optional[str] = None,
+        startup_timeout_s: float = 3600.0,
+        call_timeout_s: float = 900.0,
+        worker_script: Optional[str | Path] = None,
+    ) -> None:
+        import atexit
+        import queue
+        import subprocess
+        import threading
+
+        self.bundle_dir = Path(bundle_dir)
+        self.replan_steps = max(1, int(replan_steps))
+        self.unmirror_x = bool(unmirror_x)
+        self.pos_scale_m = float(pos_scale_m)
+        self.call_timeout_s = float(call_timeout_s)
+        self._lang = ""
+        self._vel_tracker = AdjacentFrameVelocityTracker(pos_scale_m=self.pos_scale_m)
+        self.last_gripper_vel: Optional[np.ndarray] = None
+        self._chunk_buf: Optional[np.ndarray] = None
+        self._chunk_idx = 0
+        self.latencies_ms: List[float] = []
+        self.ipc_roundtrip_ms: List[float] = []
+        self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        script = Path(worker_script) if worker_script else WORKER_SCRIPT
+        if not script.is_file():
+            raise FileNotFoundError(f"libero_policy_worker.py not found at {script}")
+        if not (Path(policy_python).is_file() and os.access(policy_python, os.X_OK)):
+            raise FileNotFoundError(f"--policy-python {policy_python!r} is not an executable file")
+        cmd = [
+            str(policy_python), "-B", str(script),
+            "--bundle-dir", str(self.bundle_dir),
+            "--device", str(device),
+            "--dtype", str(dtype_name),
+            "--fast-deltanet-backend", str(fast_deltanet_backend),
+            "--replan-steps", str(self.replan_steps),
+            "--pos-scale-m", repr(self.pos_scale_m),
+        ]
+        if action_exit_layer is not None:
+            cmd += ["--action-exit-layer", str(int(action_exit_layer))]
+        if tokenizer_path:
+            cmd += ["--tokenizer-path", str(tokenizer_path)]
+        if not self.unmirror_x:
+            cmd += ["--no-unmirror-x"]
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        if worker_pythonpath is not None:
+            env["PYTHONPATH"] = str(worker_pythonpath)
+        print(f"[LIBERO Eval Policy] spawning worker: {' '.join(cmd)} (PYTHONPATH={env.get('PYTHONPATH', '')})", flush=True)
+        # stderr is inherited (worker logs land in the job log); stdout carries IPC_JSON lines only.
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, env=env, text=True, bufsize=1,
+        )
+
+        def _pump() -> None:
+            assert self._proc.stdout is not None
+            for line in self._proc.stdout:
+                self._queue.put(line)
+            self._queue.put(None)
+
+        self._reader = threading.Thread(target=_pump, name="libero_policy_worker_stdout", daemon=True)
+        self._reader.start()
+        atexit.register(self.close)
+
+        ready = self._recv(timeout_s=float(startup_timeout_s))
+        if not ready.get("ready"):
+            self.close()
+            raise RuntimeError(f"libero_policy_worker failed to start: {ready}")
+        self.worker_ready = ready
+        self.fp32_receipt = ready["fp32_receipt"]
+        self.geo_to_base_mode = str(ready["geo_to_base_mode"])
+        self._chunk_shape = (int(ready["chunk_size"]), int(ready["action_dim"]))
+        self.fast_deltanet_backend = ready.get("fast_deltanet_backend")
+        self.action_exit_layer = ready.get("action_exit_layer")
+        if not ready.get("single_checkpoint_verified"):
+            self.close()
+            raise RuntimeError(f"libero_policy_worker did not verify the single checkpoint: {ready}")
+        self.runtime_receipt = {
+            "mode": "subprocess_worker",
+            "client_python": sys.executable,
+            "client_torch": torch.__version__,
+            "policy_python": str(policy_python),
+            "worker_pid": int(self._proc.pid),
+            "worker_pythonpath": env.get("PYTHONPATH", ""),
+            **{k: v for k, v in ready.items() if k not in ("fp32_receipt", "ready")},
+        }
+        print(f"[LIBERO Eval Policy] worker ready: {json.dumps(self.runtime_receipt)}", flush=True)
+
+    @property
+    def chunk_shape(self) -> Tuple[int, int]:
+        return self._chunk_shape
+
+    def _recv(self, timeout_s: float) -> Dict[str, Any]:
+        import queue
+
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"libero_policy_worker sent no IPC reply within {timeout_s:.0f} s")
+            try:
+                line = self._queue.get(timeout=min(remaining, 30.0))
+            except queue.Empty:
+                if self._proc.poll() is not None:
+                    raise RuntimeError(f"libero_policy_worker exited with code {self._proc.returncode}")
+                continue
+            if line is None:
+                raise RuntimeError(f"libero_policy_worker closed stdout (exit code {self._proc.wait(timeout=60)})")
+            if not line.startswith(IPC_PREFIX):
+                sys.stderr.write(f"[worker stdout] {line}")
+                continue
+            msg = json.loads(line[len(IPC_PREFIX):])
+            if msg.get("ok") is False:
+                raise RuntimeError(f"libero_policy_worker error: {msg.get('error')}")
+            return msg
+
+    def _send(self, payload: Dict[str, Any]) -> None:
+        if self._proc.poll() is not None:
+            raise RuntimeError(f"libero_policy_worker already exited with code {self._proc.returncode}")
+        assert self._proc.stdin is not None
+        self._proc.stdin.write(json.dumps(payload) + "\n")
+        self._proc.stdin.flush()
+
+    def predict_action_chunk(
+        self,
+        wrist_rgb_u8: np.ndarray,
+        agent_rgb_u8: np.ndarray,
+        proprio: np.ndarray,
+        lang: Optional[str] = None,
+        *,
+        gripper_vel: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, float, Dict[str, Any]]:
+        eff_lang = self._lang if lang is None else str(lang).strip()
+        pr = np.asarray(proprio, dtype=np.float32).reshape(-1)
+        if gripper_vel is not None:
+            vel_np = np.asarray(gripper_vel, dtype=np.float32).reshape(3)
+        else:
+            vel_np = self._vel_tracker.step(pr)
+        self.last_gripper_vel = vel_np.copy()
+        t0 = time.perf_counter()
+        self._send(
+            {
+                "cmd": "predict",
+                "instruction": eff_lang,
+                "proprio": [float(x) for x in pr],
+                "gripper_vel": [float(x) for x in vel_np],
+                "wrist_rgb": encode_rgb_u8(wrist_rgb_u8),
+                "agentview_rgb": encode_rgb_u8(agent_rgb_u8),
+            }
+        )
+        reply = self._recv(timeout_s=self.call_timeout_s)
+        self.ipc_roundtrip_ms.append((time.perf_counter() - t0) * 1000.0)
+        chunk = np.asarray(reply["action_chunk"], dtype=np.float32)
+        if chunk.shape != tuple(self._chunk_shape) or not np.all(np.isfinite(chunk)):
+            raise RuntimeError(f"worker returned a bad action chunk: shape={chunk.shape}, expected {self._chunk_shape}")
+        lat_ms = float(reply["latency_ms"])
+        self.latencies_ms.append(lat_ms)
+        return chunk, lat_ms, dict(reply.get("diag") or {})
+
+    def latency_summary(self) -> Dict[str, Any]:
+        out = super().latency_summary()
+        rt = self.ipc_roundtrip_ms[1:] if len(self.ipc_roundtrip_ms) > 5 else self.ipc_roundtrip_ms
+        out["ipc_roundtrip_p50_ms"] = round(float(np.percentile(rt, 50)), 3) if rt else None
+        out["ipc_roundtrip_p95_ms"] = round(float(np.percentile(rt, 95)), 3) if rt else None
+        out["policy_runtime"] = "subprocess_worker"
+        return out
+
+    def close(self) -> None:
+        proc = getattr(self, "_proc", None)
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            self._send({"cmd": "quit"})
+            proc.wait(timeout=60)
+        except Exception:  # noqa: BLE001 - shutdown is best effort; terminate below
+            pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except Exception:  # noqa: BLE001
+                proc.kill()
 
 
 # ---------------------------------------------------------------------------
@@ -644,19 +901,47 @@ def compute_paired_holm_comparison(
 
 
 def _load_plus_camera_task_ids(suite_name: str, plus_ids_path: Optional[Path]) -> List[int]:
-    if plus_ids_path is not None and plus_ids_path.is_file():
+    """Pinned LIBERO-Plus 'Camera Viewpoints' ids from `plus_camera_ids.json` (`{"ids": {suite: [..]}}`).
+
+    Fails closed when the JSON path is given but missing, or lacks the suite. Only an explicitly empty path
+    (`--plus-camera-ids ""`) derives the ids from `$LIBERO_HOME/.../task_classification.json` instead.
+    """
+    if plus_ids_path is not None and str(plus_ids_path).strip() not in ("", "."):
+        if not plus_ids_path.is_file():
+            raise FileNotFoundError(f"plus_camera cell requested but --plus-camera-ids {plus_ids_path} does not exist")
         obj = json.loads(plus_ids_path.read_text(encoding="utf-8"))
-        if suite_name in obj.get("ids", {}):
-            return [int(x) for x in obj["ids"][suite_name]]
+        ids = obj.get("ids", {})
+        if suite_name not in ids:
+            raise KeyError(f"{plus_ids_path} has no ids for suite {suite_name!r} (has {sorted(ids)})")
+        return [int(x) for x in ids[suite_name]]
     libero_home = os.environ.get("LIBERO_HOME", "")
     tc_path = Path(libero_home) / "libero/libero/benchmark/task_classification.json"
-    if tc_path.is_file():
+    if libero_home and tc_path.is_file():
         mapping = json.loads(tc_path.read_text(encoding="utf-8"))
         return [int(it["id"]) - 1 for it in mapping[suite_name] if it.get("category") == "Camera Viewpoints"]
     raise FileNotFoundError(
         f"Cannot resolve LIBERO-Plus Camera Viewpoints task IDs for {suite_name}: "
-        f"pass --plus-camera-ids-json or set LIBERO_HOME."
+        f"pass --plus-camera-ids <kit/plus_camera_ids.json> or set LIBERO_HOME."
     )
+
+
+def plus_camera_ids_provenance(plus_ids_path: Optional[Path]) -> Dict[str, Any]:
+    """sha256 of the ids JSON and whether its pinned `task_classification_sha256` matches `$LIBERO_HOME`'s file."""
+    out: Dict[str, Any] = {"plus_camera_ids_json": str(plus_ids_path) if plus_ids_path else None}
+    if plus_ids_path is not None and plus_ids_path.is_file():
+        raw = plus_ids_path.read_bytes()
+        out["plus_camera_ids_sha256"] = hashlib.sha256(raw).hexdigest()
+        pinned = json.loads(raw.decode("utf-8")).get("task_classification_sha256")
+        out["pinned_task_classification_sha256"] = pinned
+        tc = Path(os.environ.get("LIBERO_HOME", "")) / "libero/libero/benchmark/task_classification.json"
+        if os.environ.get("LIBERO_HOME") and tc.is_file():
+            live = hashlib.sha256(tc.read_bytes()).hexdigest()
+            out["live_task_classification_sha256"] = live
+            out["task_classification_match"] = bool(pinned == live)
+            if pinned and pinned != live:
+                print(f"[LIBERO Binding] WARN: {tc} sha256 {live[:12]} != pinned {str(pinned)[:12]} in {plus_ids_path}",
+                      flush=True)
+    return out
 
 
 def run_libero_cell(
@@ -671,8 +956,13 @@ def run_libero_cell(
     limit_tasks: int = 0,
     plus_ids_path: Optional[Path] = None,
     expected_libero_root: Optional[str | Path] = None,
+    max_episodes_per_task: int = 0,
 ) -> Dict[str, Any]:
-    """Run one closed-loop LIBERO or LIBERO-Plus +Cam cell with per-episode JSONL resume & binding receipt."""
+    """Run one closed-loop LIBERO or LIBERO-Plus +Cam cell with per-episode JSONL resume & binding receipt.
+
+    `limit_tasks` keeps the first N task ids and `max_episodes_per_task` caps the trials per task (smoke runs only;
+    both default to 0 = the full 500-episode LIBERO-Spatial / 376-episode +Cam cell).
+    """
     import libero
     from libero.libero import benchmark, get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
@@ -694,6 +984,8 @@ def run_libero_cell(
 
     if limit_tasks > 0:
         task_ids = task_ids[:limit_tasks]
+    if max_episodes_per_task > 0:
+        trials = min(trials, int(max_episodes_per_task))
 
     cell_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = cell_dir / f"w{worker}.jsonl"
@@ -717,6 +1009,9 @@ def run_libero_cell(
         expected_libero_root=expected_libero_root or os.environ.get("EXPECTED_LIBERO_ROOT") or None,
         worker_pairs_count=len(pairs),
     )
+    binding_receipt["max_episodes_per_task"] = int(max_episodes_per_task)
+    if plus_category:
+        binding_receipt.update(plus_camera_ids_provenance(plus_ids_path))
 
     done: set[Tuple[int, int]] = set()
     if jsonl_path.is_file():
@@ -839,7 +1134,7 @@ def run_offline_pose_free_smoke(
         a_img = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
         prop = np.array([-0.15 + 0.01 * i, 0.10, 1.05, 3.14, 0.0, 0.0, 0.038, -0.038], dtype=np.float32)
         chunk, _, diag = policy.predict_action_chunk(w_img, a_img, prop)
-        assert chunk.shape == (policy.model.vla_head_cfg.chunk_size, policy.model.vla_head_cfg.action_dim)
+        assert chunk.shape == tuple(policy.chunk_shape)
         assert np.all(np.isfinite(chunk)), "Non-finite action predicted in pose-free inference!"
         chunks.append(chunk)
         diags.append(diag)
@@ -858,6 +1153,7 @@ def run_offline_pose_free_smoke(
         "applied_learned_se3": bool(diags[-1]["applied_learned_se3"]),
         "fp32_receipt": policy.fp32_receipt,
         "latency": lat,
+        "policy_runtime": getattr(policy, "runtime_receipt", {"mode": "in_process"}),
     }
     (out_dir / "eval_summary.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     return receipt
@@ -931,16 +1227,29 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--out-dir", type=str, required=True)
     ap.add_argument("--tokenizer-path", type=str, default="", help="Optional offline HF tokenizer dir (auto-detected from bundle)")
     ap.add_argument("--cells", type=str, default="libero_spatial:50,plus_camera:libero_spatial")
-    ap.add_argument("--plus-camera-ids-json", type=str, default=str(DEFAULT_PLUS_CAMERA_IDS))
+    ap.add_argument("--plus-camera-ids", "--plus-camera-ids-json", dest="plus_camera_ids_json", type=str,
+                    default=str(DEFAULT_PLUS_CAMERA_IDS),
+                    help="Pinned LIBERO-Plus Camera Viewpoints ids JSON (kit/plus_camera_ids.json); "
+                         "'' derives them from $LIBERO_HOME task_classification.json")
     ap.add_argument("--expected-libero-root", type=str, default="", help="Assert imported libero package lives under this root")
-    ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--device", type=str, default="auto", help="auto = cuda when the policy process sees a GPU")
     ap.add_argument("--dtype", type=str, default="auto", choices=["auto", "fp32", "bf16"])
     ap.add_argument("--fast-deltanet-backend", type=str, default="solve_triangular", choices=["reference", "solve_triangular", "triton_fwdsub"])
     ap.add_argument("--action-exit-layer", type=int, default=None)
     ap.add_argument("--replan-steps", type=int, default=8)
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--workers", type=int, default=1)
-    ap.add_argument("--limit-tasks", type=int, default=0)
+    ap.add_argument("--limit-tasks", "--max-tasks", dest="limit_tasks", type=int, default=0,
+                    help="Smoke only: keep the first N task ids per cell (0 = all)")
+    ap.add_argument("--max-episodes-per-task", type=int, default=0,
+                    help="Smoke only: cap trials per task (0 = the cell's full count)")
+    ap.add_argument("--policy-python", type=str, default="",
+                    help="Run the policy in a libero_policy_worker.py subprocess under this interpreter (Orchard e_sv); "
+                         "omitted = in-process policy")
+    ap.add_argument("--policy-pythonpath", type=str, default=None,
+                    help="PYTHONPATH for the worker subprocess (default: inherit; env POLICY_PYTHONPATH also works)")
+    ap.add_argument("--policy-startup-timeout", type=float, default=3600.0)
+    ap.add_argument("--policy-call-timeout", type=float, default=900.0)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--offline-smoke", action="store_true", help="Run zero-MuJoCo pose-free inference + latency check")
     ap.add_argument("--smoke-steps", type=int, default=8)
@@ -954,30 +1263,60 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    dtype = None
-    if args.dtype == "fp32":
-        dtype = torch.float32
-    elif args.dtype == "bf16":
-        dtype = torch.bfloat16
+    if args.policy_python:
+        policy = RemoteSpatialV2LiberoPolicy(
+            bundle_dir=args.bundle_dir,
+            policy_python=args.policy_python,
+            device=args.device,
+            dtype_name=args.dtype,
+            fast_deltanet_backend=args.fast_deltanet_backend,
+            action_exit_layer=args.action_exit_layer,
+            replan_steps=args.replan_steps,
+            tokenizer_path=args.tokenizer_path or None,
+            worker_pythonpath=(args.policy_pythonpath if args.policy_pythonpath is not None
+                               else os.environ.get("POLICY_PYTHONPATH")),
+            startup_timeout_s=args.policy_startup_timeout,
+            call_timeout_s=args.policy_call_timeout,
+        )
+    else:
+        policy = SpatialV2LiberoPolicy(
+            bundle_dir=args.bundle_dir,
+            device=resolve_device(args.device),
+            dtype=resolve_dtype(args.dtype),
+            fast_deltanet_backend=args.fast_deltanet_backend,
+            action_exit_layer=args.action_exit_layer,
+            replan_steps=args.replan_steps,
+            tokenizer_path=args.tokenizer_path or None,
+        )
+    try:
+        _run_eval(args, policy, out_dir)
+    finally:
+        if hasattr(policy, "close"):
+            policy.close()
 
-    policy = SpatialV2LiberoPolicy(
-        bundle_dir=args.bundle_dir,
-        device=args.device,
-        dtype=dtype,
-        fast_deltanet_backend=args.fast_deltanet_backend,
-        action_exit_layer=args.action_exit_layer,
-        replan_steps=args.replan_steps,
-        tokenizer_path=args.tokenizer_path or None,
-    )
 
+def resolve_device(name: str) -> str:
+    if name in ("", "auto"):
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return name
+
+
+def resolve_dtype(name: str) -> Optional[torch.dtype]:
+    return {"fp32": torch.float32, "bf16": torch.bfloat16}.get(name)
+
+
+def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
     if args.offline_smoke:
         receipt = run_offline_pose_free_smoke(policy, out_dir=out_dir, num_steps=args.smoke_steps, seed=args.seed)
         print(json.dumps(receipt, indent=2), flush=True)
         return
 
     plus_ids = Path(args.plus_camera_ids_json) if args.plus_camera_ids_json else None
+    cells = [c.strip() for c in args.cells.split(",") if c.strip()]
+    if any(c.startswith("plus_camera:") for c in cells) and plus_ids is not None and not plus_ids.is_file():
+        raise FileNotFoundError(f"plus_camera cell requested but --plus-camera-ids {plus_ids} does not exist")
     cell_summaries: Dict[str, Any] = {}
-    for cell in [c.strip() for c in args.cells.split(",") if c.strip()]:
+    for cell in cells:
         cell_summaries[cell] = run_libero_cell(
             policy,
             cell_spec=cell,
@@ -988,6 +1327,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             limit_tasks=args.limit_tasks,
             plus_ids_path=plus_ids,
             expected_libero_root=args.expected_libero_root or None,
+            max_episodes_per_task=args.max_episodes_per_task,
         )
 
     # Paired +Cam drop over this call's cells; merge_eval_summary recomputes it over every cell in --out-dir.
@@ -1009,6 +1349,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "cells": cell_summaries,
         "paired_cam_drop_pp": cam_drop_pp,
         "latency": policy.latency_summary(),
+        "policy_runtime": getattr(policy, "runtime_receipt", {"mode": "in_process"}),
+        "smoke_caps": {"max_tasks": int(args.limit_tasks), "max_episodes_per_task": int(args.max_episodes_per_task)},
         "holm_comparison": holm_cmp,
     }
     final_receipt = merge_eval_summary(out_dir, final_receipt)

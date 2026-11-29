@@ -1272,7 +1272,9 @@ def test_hf_receipts_record_parse_none_and_truncated_counts(tmp_path, monkeypatc
     rec = json.loads((tmp_path / "cap1" / "receipt_shard00of01.json").read_text())
     assert rec["parse_none_count"] == 1 and rec["truncated_count"] == 6  # 1 generated token == cap 1
     assert rec["output_health"]["per_benchmark"]["dsi"] == {"n": 6, "parse_none_count": 1, "truncated_count": 6,
-                                                            "truncation_unknown_count": 0}
+                                                            "truncation_unknown_count": 0, "non_truncated_count": 0,
+                                                            "truncation_rate": 1.0}
+    assert rec["non_truncated_count"] == 0 and rec["truncation_rate"] == 1.0 and rec["truncation_unknown_count"] == 0
     assert E.main(["merge", "--out-dir", str(tmp_path / "cap1"), "--num-shards", "1"]) == 0
     m = json.loads((tmp_path / "cap1" / "merged_receipt.json").read_text())
     assert m["parse_none_count"] == 1 and m["truncated_count"] == 6
@@ -1282,6 +1284,7 @@ def test_hf_receipts_record_parse_none_and_truncated_counts(tmp_path, monkeypatc
     assert E.main(["merge", "--out-dir", str(tmp_path / "dflt"), "--num-shards", "2"]) == 0
     m2 = json.loads((tmp_path / "dflt" / "merged_receipt.json").read_text())
     assert m2["parse_none_count"] == 1 and m2["truncated_count"] == 0 and m2["hf_generation"]["max_new_tokens"] == 128
+    assert m2["non_truncated_count"] == 6 and m2["truncation_rate"] == 0.0 and m2["hf_generation"]["hf_prefill_answer"] is False
     assert m2["hf_generation"]["hf_format_instruction"] is True
     _, rows = E.read_pred_jsonl(tmp_path / "dflt" / "merged_preds.jsonl")
     assert all(r["n_new_tokens"] == 1 and r["truncated"] is False for r in rows)
@@ -1386,3 +1389,240 @@ def test_hf_small_image_size_is_not_upscaled_by_qwen_processor(tmp_path):
     assert int((enc["input_ids"] == proc.image_token_id).sum()) == 2 * 16
     ad = E.HFBaselineAdapter(_StubHFModel(), proc, {"hf_model_id": "x"}, image_hw=(128, 128))
     assert ad.image_kwargs == kw and ad.generation_settings()["image_processor_kwargs"] == kw
+
+
+# ---------------------------------------------------------------------------------------------------
+# Answer-prefilled direct-answer protocol (--hf-prefill-answer) + truncation telemetry
+# ---------------------------------------------------------------------------------------------------
+
+
+class _PieceTok:
+    """Decodes ids 1..N to fixed text pieces (id 7 = <|image_pad|> for the mm mask)."""
+
+    def __init__(self, pieces: List[str]) -> None:
+        self.pieces = pieces
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(self.pieces[int(i) - 1] for i in ids)
+
+    def convert_tokens_to_ids(self, t):
+        return 7
+
+
+class _PieceModelKw:
+    """Emits ids 1..len(pieces) (capped at max_new_tokens) and records the generate kwargs."""
+
+    training = False
+    dtype = torch.float32
+
+    def __init__(self, n_pieces: int) -> None:
+        self.n_pieces = n_pieces
+        self.kwargs: List[Dict[str, Any]] = []
+
+    def generate(self, input_ids, do_sample=True, num_beams=1, max_new_tokens=0, **kw):
+        self.kwargs.append({"max_new_tokens": max_new_tokens, **kw})
+        new = torch.arange(1, min(self.n_pieces, max_new_tokens) + 1).unsqueeze(0)
+        return torch.cat([input_ids, new], dim=1)
+
+
+class _PieceModelStrict:
+    """Same output, but `generate` takes no stop_strings / tokenizer (TypeError on them)."""
+
+    training = False
+    dtype = torch.float32
+
+    def __init__(self, n_pieces: int) -> None:
+        self.n_pieces = n_pieces
+        self.calls = 0
+
+    def generate(self, input_ids, attention_mask=None, pixel_values=None, mm_token_type_ids=None, do_sample=True,
+                 num_beams=1, max_new_tokens=0):
+        self.calls += 1
+        new = torch.arange(1, min(self.n_pieces, max_new_tokens) + 1).unsqueeze(0)
+        return torch.cat([input_ids, new], dim=1)
+
+
+def _prefill_adapter(tmp_path, model, pieces, **kw):
+    b = _hf_bench(tmp_path)
+    proc = _StubProcessor(b["answers"])
+    proc.tokenizer = _PieceTok(pieces)
+    info = E.describe_hf_baseline(_stub_hf_dir(tmp_path / "hub"))
+    ad = E.HFBaselineAdapter(model, proc, info, media_root=str(b["media"]), builder_kwargs={"num_views": 4}, **kw)
+    return ad, proc, E.load_items(tmp_path / "bench" / "dsi.jsonl")[0]
+
+
+def test_hf_prefill_answer_render_chat_and_generation_settings(tmp_path):
+    for mode, tail in (("nothink", "<|im_start|>assistant\n<think>\n\n</think>\n\n<answer>"),
+                       ("strip", "<|im_start|>assistant\n<answer>")):
+        ad, proc, it = _prefill_adapter(tmp_path / mode, _PieceModelKw(1), ["B</answer>"], think_mode=mode,
+                                        prefill_answer=True)
+        assert ad.render_chat("Q?", 2).endswith(tail), mode
+        ad.generate(it.model_input)
+        assert ad.last_rendered_text.endswith(tail) and proc.rendered[-1].endswith(tail)
+        assert ad.generation_settings()["hf_prefill_answer"] is True
+    off, _, _ = _prefill_adapter(tmp_path / "off", _PieceModelKw(1), ["B"])
+    assert off.prefill_answer is False and off.generation_settings()["hf_prefill_answer"] is False
+    assert off.render_chat("Q?", 1).endswith("<think>\n\n</think>\n\n")
+
+
+def test_hf_prefill_answer_generate_stop_strings_fallback_and_truncation(tmp_path):
+    # Closed answer: stop_strings + tokenizer reach generate, text gets the "<answer>" prefix back.
+    m = _PieceModelKw(2)
+    ad, proc, it = _prefill_adapter(tmp_path / "a", m, ["B", "</answer>"], prefill_answer=True, max_new_tokens=32)
+    r = ad.generate(it.model_input)
+    assert m.kwargs[-1]["stop_strings"] == ["</answer>"] and m.kwargs[-1]["tokenizer"] is proc.tokenizer
+    assert r.text == "<answer>B</answer>" and r.n_new_tokens == 2 and r.truncated is False
+    assert E.parse_mcq_letter(r.text, options=OPTS) == "B"
+    # `</answer>` on the last allowed token is not a truncation; case-insensitive.
+    ad, _, it = _prefill_adapter(tmp_path / "b", _PieceModelKw(2), ["B", "</ANSWER>"], prefill_answer=True, max_new_tokens=2)
+    r = ad.generate(it.model_input)
+    assert r.n_new_tokens == 2 and r.truncated is False
+    # Cap hit without a closing tag: truncated, and the prose does not parse as a letter.
+    ad, _, it = _prefill_adapter(tmp_path / "c", _PieceModelKw(3), ["Based", " on the", " images"], prefill_answer=True,
+                                 max_new_tokens=3)
+    r = ad.generate(it.model_input)
+    assert r.text == "<answer>Based on the images" and r.n_new_tokens == 3 and r.truncated is True
+    assert E.parse_mcq_letter(r.text, options=OPTS) is None
+    # EOS before the cap without a closing tag: not truncated, payload still parses.
+    ad, _, it = _prefill_adapter(tmp_path / "d", _PieceModelKw(1), ["C"], prefill_answer=True, max_new_tokens=32)
+    r = ad.generate(it.model_input)
+    assert r.text == "<answer>C" and r.truncated is False and E.parse_mcq_letter(r.text, options=OPTS) == "C"
+    # generate without stop_strings/tokenizer: one clean fallback call, same result.
+    strict = _PieceModelStrict(2)
+    ad, _, it = _prefill_adapter(tmp_path / "e", strict, ["B", "</answer>"], prefill_answer=True, max_new_tokens=32)
+    r = ad.generate(it.model_input)
+    assert strict.calls == 1 and r.text == "<answer>B</answer>" and r.truncated is False
+    # prefill off: no stop_strings, no prefix, cap rule unchanged.
+    m = _PieceModelKw(2)
+    ad, _, it = _prefill_adapter(tmp_path / "f", m, ["B", "</answer>"], max_new_tokens=2)
+    r = ad.generate(it.model_input)
+    assert "stop_strings" not in m.kwargs[-1] and "tokenizer" not in m.kwargs[-1]
+    assert r.text == "B</answer>" and r.truncated is True
+
+
+def test_answer_segment_prefilled_and_cot_parsing():
+    assert E._answer_segment("<answer>B</answer>") == "B"
+    assert E._answer_segment("<answer>B") == "B" and E._answer_segment("  <MCQ_answer> C ") == "C"
+    assert E._answer_segment("<answer>1.5") == "1.5"
+    assert E._answer_segment("<think>x</think><answer>A</answer>") == "A"
+    assert E._answer_segment("plain B") == "plain B"  # untagged text unchanged
+    assert E.parse_mcq_letter("<answer>B</answer>", options=OPTS) == "B"
+    assert E.parse_mcq_letter("<answer>B", options=OPTS) == "B"
+    assert E.parse_mcq_letter("<answer>b", options=OPTS) == "B"
+    assert E.parse_number("<answer>1.5") == 1.5 and E.parse_number("<answer>1.5</answer>") == 1.5
+    assert E.parse_label("<answer>mug", ["whiteboard", "mug"]) == "mug"
+    assert E.parse_label("<answer>mug</answer>", ["whiteboard", "mug"]) == "mug"
+    cot = ("Based on the provided images, the chair is left of the table.\n\nStep 2: the table is near the door.\n\n"
+           "So the closest option is C.\n<answer>C</answer>")
+    assert E.parse_mcq_letter(cot, options=OPTS) == "C"
+    assert E.parse_number("First I estimate 3 m.\n\nThen 4 m.\n<answer>2.5</answer>") == 2.5
+    for bad in ("<answer>Based on the images, I see", "<answer>Based on the provided images, the camera",
+                "<answer>A chair is next to", "<answer>"):
+        assert E.parse_mcq_letter(bad, options=OPTS) is None, bad
+    assert E.parse_number("<answer>") is None and E.parse_label("<answer>", ["mug"]) is None
+
+
+def test_resolve_max_new_tokens_prefill_defaults_and_cli(tmp_path):
+    base = ["run", "--hf-baseline-dir", str(tmp_path), "--benchmarks", "dsi", "--data-root", str(tmp_path),
+            "--out-dir", str(tmp_path / "o")]
+    ns = E.build_parser().parse_args(base)
+    assert ns.hf_prefill_answer is False and E._resolve_max_new_tokens(ns, hf=True) == 128
+    ns = E.build_parser().parse_args(base + ["--hf-prefill-answer"])
+    assert ns.hf_prefill_answer is True and E._resolve_max_new_tokens(ns, hf=True) == E.BUNDLE_DEFAULT_MAX_NEW_TOKENS == 32
+    ns = E.build_parser().parse_args(base + ["--hf-prefill-answer", "--max-new-tokens", "64"])
+    assert E._resolve_max_new_tokens(ns, hf=True) == 64
+    ns = E.build_parser().parse_args(base + ["--no-hf-prefill-answer", "--max-new-tokens", "512"])
+    assert ns.hf_prefill_answer is False and E._resolve_max_new_tokens(ns, hf=True) == 512
+    ns = E.build_parser().parse_args(base + ["--no-hf-prefill-answer"])
+    assert E._resolve_max_new_tokens(ns, hf=True) == 128 and E._resolve_max_new_tokens(ns, hf=False) == 32
+
+
+def test_hf_prefill_answer_cmd_run_merge_receipts(tmp_path, monkeypatch):
+    b = _hf_bench(tmp_path)
+    hf_dir = _stub_hf_dir(tmp_path / "hub")
+    seen: List[Any] = []
+
+    def _fake_load(d, dtype, device, impl="auto"):
+        m = _StubHFModel()
+        seen.append(m)
+        return m, _StubProcessor({q: a.replace("<answer>", "").replace("</answer>", "") + "</answer>"
+                                  for q, a in b["answers"].items()})
+
+    monkeypatch.setattr(E, "load_hf_baseline", _fake_load)
+    data = tmp_path / "bench"
+    assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "pf", 0, 1, ["--hf-prefill-answer"]) == 0
+    assert E.main(["merge", "--out-dir", str(tmp_path / "pf"), "--num-shards", "1"]) == 0
+    m = json.loads((tmp_path / "pf" / "merged_receipt.json").read_text())
+    assert m["hf_generation"]["hf_prefill_answer"] is True and m["hf_generation"]["max_new_tokens"] == 32
+    assert m["truncated_count"] == 0 and m["non_truncated_count"] == 6 and m["truncation_rate"] == 0.0
+    assert m["output_health"]["per_benchmark"]["dsi"]["truncation_rate"] == 0.0
+    _, rows = E.read_pred_jsonl(tmp_path / "pf" / "merged_preds.jsonl")
+    assert all(r["pred_text"].startswith("<answer>") for r in rows)
+    gold = {r["qid"]: r for r in b["rows"]}
+    for r in rows:
+        g = gold[r["qid"]]
+        assert r["score"] == E.score_prediction(g["answer_type"], r["pred_text"], g["gold"], g.get("options"))[0]
+    assert m["tables"]["dsi"]["per_category"]["cat0"]["score_pct"] == 100.0
+
+
+def _run_eval_launcher(tmp_path: Path, env_extra: Dict[str, str]) -> subprocess.CompletedProcess:
+    import os
+
+    gsrc = tmp_path / "gcloud_src"
+    gsrc.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_", "GCS_", "MAX_NEW_TOKENS", "EXPECTED_",
+                                                                     "SLURM_", "CLOUDSDK_", "ORCH_"))}
+    env.update({"WORK_ROOT": str(tmp_path / "work"), "ORCH_GCLOUD_SRC": str(gsrc), "ORCH_LOG_MIRROR": "0",
+                "PYTHON_BIN": str(tmp_path / "no_such_python"), "ORCH_LOG_OUT": "", "ORCH_LOG_ERR": "", **env_extra})
+    return subprocess.run(["bash", str(SPATIAL_V2_DIR / "orchard_eval_qa_launch.sh")], capture_output=True, text=True,
+                          env=env, timeout=60)
+
+
+def test_orchard_eval_launcher_hf_prefill_answer_guards(tmp_path):
+    sh = SPATIAL_V2_DIR / "orchard_eval_qa_launch.sh"
+    assert subprocess.run(["bash", "-n", str(sh)], capture_output=True).returncode == 0
+    txt = sh.read_text()
+    assert 'HF_PREFILL_ANSWER="${HF_PREFILL_ANSWER:-0}"' in txt and "MODEL_ARGS+=(--hf-prefill-answer)" in txt
+    assert "MODEL_ARGS+=(--no-hf-prefill-answer)" in txt and "hf_prefill_answer=${HF_PREFILL_ANSWER}" in txt
+    hf = tmp_path / "hfdir"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}")
+    # Bundle mode + prefill: fail closed before any staging.
+    r = _run_eval_launcher(tmp_path / "b1", {"GCS_BUNDLE_URI": "gs://x/bundle", "EXPECTED_BUNDLE_SHA256": "a" * 64,
+                                              "HF_PREFILL_ANSWER": "1"})
+    assert r.returncode != 0 and "HF_PREFILL_ANSWER applies to HF baseline modes only" in r.stderr, r.stderr
+    # HF mode + prefill: guards pass, banner logs prefill=1 and the 32-token default; stops at the pinned-python check.
+    r = _run_eval_launcher(tmp_path / "h1", {"HF_BASELINE_DIR": str(hf), "HF_PREFILL_ANSWER": "1"})
+    assert r.returncode != 0 and "Pinned Python not executable" in r.stderr, r.stderr
+    assert "hf_prefill_answer=1 max_new_tokens=32" in r.stdout, r.stdout
+    r = _run_eval_launcher(tmp_path / "h2", {"HF_BASELINE_DIR": str(hf), "HF_PREFILL_ANSWER": "1", "MAX_NEW_TOKENS": "64"})
+    assert "hf_prefill_answer=1 max_new_tokens=64" in r.stdout, r.stdout
+    r = _run_eval_launcher(tmp_path / "h0", {"HF_BASELINE_DIR": str(hf)})
+    assert "Pinned Python not executable" in r.stderr and "hf_prefill_answer=0 max_new_tokens=128" in r.stdout, r.stdout
+    r = _run_eval_launcher(tmp_path / "hx", {"HF_BASELINE_DIR": str(hf), "HF_PREFILL_ANSWER": "yes"})
+    assert r.returncode != 0 and "HF_PREFILL_ANSWER must be 0 or 1" in r.stderr, r.stderr
+
+
+def test_hf_prefill_answer_tiny_qwen35_real_generate_accepts_stop_strings(tmp_path, monkeypatch):
+    """Real transformers `generate` takes `stop_strings` + `tokenizer` (no TypeError fallback) on the tiny Qwen3.5."""
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    hf_dir = _tiny_qwen35_dir(tmp_path / "hub")
+    b = _hf_bench(tmp_path)
+    model, proc = E.load_hf_baseline(str(hf_dir), torch.float32, torch.device("cpu"))
+    calls: List[Dict[str, Any]] = []
+    real = model.generate
+
+    def _spy(*a, **kw):
+        calls.append(dict(kw))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(model, "generate", _spy)
+    ad = E.HFBaselineAdapter(model, proc, E.describe_hf_baseline(hf_dir), media_root=str(b["media"]),
+                             builder_kwargs={"num_views": 2}, max_new_tokens=4, prefill_answer=True)
+    it = E.load_items(tmp_path / "bench" / "dsi.jsonl")[0]
+    r = ad.generate(it.model_input)
+    assert len(calls) == 1 and calls[0]["stop_strings"] == ["</answer>"] and calls[0]["tokenizer"] is proc.tokenizer
+    assert ad.last_rendered_text.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n<answer>")
+    assert r.text.startswith("<answer>") and 1 <= r.n_new_tokens <= 4
+    assert r.truncated is ("</answer>" not in r.text[len("<answer>"):].lower() and r.n_new_tokens >= 4)

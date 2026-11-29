@@ -244,7 +244,8 @@ def _answer_segment(text: str) -> str:
     m = _TAG_RE.findall(t)
     if m:
         return m[-1].strip()
-    return t.strip()
+    # Answer-prefilled generation that stopped (EOS / cap) before the closing tag: "<answer>B" -> "B".
+    return re.sub(r"^<(?:MCQ_)?answer>\s*", "", t.strip(), count=1, flags=re.IGNORECASE).strip()
 
 
 def _strip_option_prefix(opt: str) -> str:
@@ -936,7 +937,7 @@ class HFBaselineAdapter:
                  media_root: Optional[str] = None, max_new_tokens: int = HF_DEFAULT_MAX_NEW_TOKENS,
                  runtime_guard: bool = True, builder_kwargs: Optional[Mapping[str, Any]] = None,
                  image_hw: Tuple[int, int] = (320, 320), think_mode: str = "nothink",
-                 format_instruction: bool = True) -> None:
+                 format_instruction: bool = True, prefill_answer: bool = False) -> None:
         if think_mode not in HF_THINK_MODES:
             raise ValueError(f"think_mode must be one of {HF_THINK_MODES}, got {think_mode!r}")
         self.model = model
@@ -950,6 +951,7 @@ class HFBaselineAdapter:
         self.image_hw = (int(image_hw[0]), int(image_hw[1]))
         self.think_mode = think_mode
         self.format_instruction = bool(format_instruction)
+        self.prefill_answer = bool(prefill_answer)
         self.image_kwargs = hf_image_processor_kwargs(getattr(processor, "image_processor", None), self.image_hw)
         self.last_media_meta: Optional[Dict[str, Any]] = None
         self.last_rendered_text: Optional[str] = None
@@ -965,6 +967,7 @@ class HFBaselineAdapter:
                 "think_mode": self.think_mode, "images_per_item": int(self.builder_kwargs.get("num_views", 16)),
                 "processor_impl": processor_impl_name(self.processor),
                 "hf_format_instruction": self.format_instruction,
+                "hf_prefill_answer": self.prefill_answer,
                 **({"hf_format_instruction_text": HF_FORMAT_INSTRUCTION} if self.format_instruction else {}),
                 "image_processor_kwargs": dict(self.image_kwargs)}
 
@@ -974,7 +977,8 @@ class HFBaselineAdapter:
         `nothink`: the template's `enable_thinking=False` stub (`<think>\n\n</think>\n\n`, Qwen's documented
         non-thinking mode). `strip`: the bundle's training prefix (trailing think stub removed, as in
         `stage3_data.render_zero_tool_user_prefix`). With `format_instruction`, `HF_FORMAT_INSTRUCTION` follows the
-        prompt on a new line in the same user turn.
+        prompt on a new line in the same user turn. With `prefill_answer`, the assistant turn starts with `<answer>`
+        (direct-answer protocol: generation continues inside the tag and stops at `</answer>`).
         """
         body = str(prompt).strip()
         if self.format_instruction:
@@ -987,6 +991,8 @@ class HFBaselineAdapter:
         text = str(self.processor.apply_chat_template(msgs, **kw))
         if self.think_mode == "strip":
             text = re.sub(r"<think>\s*(?:</think>\s*)?$", "", text)
+        if self.prefill_answer:
+            text = text + "<answer>"
         return text
 
     def build_inputs(self, model_input: Mapping[str, Any]) -> Dict[str, Any]:
@@ -1033,12 +1039,20 @@ class HFBaselineAdapter:
             inputs[k] = v
         n_in = int(inputs["input_ids"].shape[-1])
         sync = _cuda_sync_fn(self.device)
+        tok = getattr(self.processor, "tokenizer", self.processor)
         import torch
 
         with NoExternalCallsGuard(self.runtime_guard) as guard, torch.inference_mode():
             sync()
             t0 = time.perf_counter()
-            out = self.model.generate(**inputs, do_sample=False, num_beams=1, max_new_tokens=self.max_new_tokens)
+            gen_kw: Dict[str, Any] = {"do_sample": False, "num_beams": 1, "max_new_tokens": self.max_new_tokens}
+            if self.prefill_answer:
+                try:
+                    out = self.model.generate(**inputs, **gen_kw, stop_strings=["</answer>"], tokenizer=tok)
+                except TypeError:  # model.generate without stop_strings/tokenizer (mocks, custom generate)
+                    out = self.model.generate(**inputs, **gen_kw)
+            else:
+                out = self.model.generate(**inputs, **gen_kw)
             sync()
             wall_ms = (time.perf_counter() - t0) * 1000.0
         if guard.violations:
@@ -1047,11 +1061,17 @@ class HFBaselineAdapter:
         seq = out.sequences if hasattr(out, "sequences") else out
         new_ids = seq[0, n_in:]
         n_new = int(new_ids.shape[-1])
-        tok = getattr(self.processor, "tokenizer", self.processor)
-        text = str(tok.decode(new_ids, skip_special_tokens=True))
+        decoded_new = str(tok.decode(new_ids, skip_special_tokens=True))
+        if self.prefill_answer:
+            text = "<answer>" + decoded_new
+            # A closing tag means the answer ended on the stop string, even when it landed on the last token.
+            truncated = False if "</answer>" in decoded_new.lower() else n_new >= self.max_new_tokens
+        else:
+            text = decoded_new
+            truncated = n_new >= self.max_new_tokens
         assert_zero_tool_text(text)
         return GenerationResult(text=text, latency_ms=wall_ms, prefill_ms=None, decode_ms=None, tool_calls=0,
-                                n_new_tokens=n_new, truncated=n_new >= self.max_new_tokens)
+                                n_new_tokens=n_new, truncated=truncated)
 
 
 def _parse_image_hw(spec: Optional[str]) -> Tuple[int, int]:
@@ -1182,15 +1202,19 @@ def load_hf_baseline_adapter(args: argparse.Namespace, hf_info: Mapping[str, Any
                              max_new_tokens=_resolve_max_new_tokens(args, hf=True), runtime_guard=not args.no_runtime_guard,
                              builder_kwargs=builder_kwargs_from_args(args), image_hw=_parse_image_hw(args.hf_image_size),
                              think_mode=args.hf_think_mode,
-                             format_instruction=bool(getattr(args, "hf_format_instruction", True)))
+                             format_instruction=bool(getattr(args, "hf_format_instruction", True)),
+                             prefill_answer=bool(getattr(args, "hf_prefill_answer", False)))
 
 
 def _resolve_max_new_tokens(args: argparse.Namespace, hf: bool) -> int:
-    """`--max-new-tokens` when given; else 128 for the HF baseline (prose-prone chat VLM), 32 for sealed bundles."""
+    """`--max-new-tokens` when given; else 32 for the answer-prefilled HF baseline and for sealed bundles (direct
+    answer), 128 for the free-form HF baseline (prose-prone chat VLM)."""
     v = getattr(args, "max_new_tokens", None)
-    if v is None:
-        return HF_DEFAULT_MAX_NEW_TOKENS if hf else BUNDLE_DEFAULT_MAX_NEW_TOKENS
-    return int(v)
+    if v is not None:
+        return int(v)
+    if hf and bool(getattr(args, "hf_prefill_answer", False)):
+        return BUNDLE_DEFAULT_MAX_NEW_TOKENS
+    return HF_DEFAULT_MAX_NEW_TOKENS if hf else BUNDLE_DEFAULT_MAX_NEW_TOKENS
 
 
 def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> ZeroToolAdapter:
@@ -1342,13 +1366,19 @@ def output_health(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """Parse failures and generation-cap hits, overall and per benchmark (cutoffs and parse misses stay visible).
 
     `parse_none_count`: rows whose parser returned `None` (scored 0.0). `truncated_count`: rows whose generated
-    token count reached `max_new_tokens`. `truncation_unknown_count`: rows whose model did not report a token count.
+    token count reached `max_new_tokens` (answer-prefilled rows that closed `</answer>` do not count).
+    `truncation_unknown_count`: rows whose model did not report a token count. `non_truncated_count`: rows that
+    ended before the cap. `truncation_rate`: truncated / (truncated + non-truncated), `None` when no row reports.
     """
-    def _one(rs: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    def _one(rs: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        tr = sum(1 for r in rs if r.get("truncated") is True)
+        ok = sum(1 for r in rs if r.get("truncated") is False)
         return {"n": len(rs),
                 "parse_none_count": sum(1 for r in rs if r.get("parsed") is None),
-                "truncated_count": sum(1 for r in rs if r.get("truncated") is True),
-                "truncation_unknown_count": sum(1 for r in rs if r.get("truncated") is None)}
+                "truncated_count": tr,
+                "truncation_unknown_count": sum(1 for r in rs if r.get("truncated") is None),
+                "non_truncated_count": ok,
+                "truncation_rate": round(tr / (tr + ok), 6) if (tr + ok) else None}
 
     by_bm: Dict[str, List[Mapping[str, Any]]] = {}
     for r in rows:
@@ -1503,6 +1533,9 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         "kind": "eval_7bench_qa_shard",
         "parse_none_count": health["parse_none_count"],
         "truncated_count": health["truncated_count"],
+        "truncation_unknown_count": health["truncation_unknown_count"],
+        "non_truncated_count": health["non_truncated_count"],
+        "truncation_rate": health["truncation_rate"],
         "output_health": health,
         "bundle": bundle,
         "eval_state": eval_state,
@@ -1526,7 +1559,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     write_json(out_dir / f"receipt_{tag}.json", receipt)
     print(json.dumps({"shard": tag, "n": len(rows), "model_source": adapter.model_source,
                       "model_identity_sha256": identity, "parse_none_count": health["parse_none_count"],
-                      "truncated_count": health["truncated_count"]}), flush=True)
+                      "truncated_count": health["truncated_count"], "truncation_rate": health["truncation_rate"]}),
+          flush=True)
     return receipt
 
 
@@ -1619,6 +1653,9 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         "n_items": len(rows),
         "parse_none_count": health["parse_none_count"],
         "truncated_count": health["truncated_count"],
+        "truncation_unknown_count": health["truncation_unknown_count"],
+        "non_truncated_count": health["non_truncated_count"],
+        "truncation_rate": health["truncation_rate"],
         "output_health": health,
         "bundle": recs[0]["bundle"],
         "dataset_meta": recs[0]["dataset_meta"],
@@ -1688,6 +1725,10 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--hf-format-instruction", dest="hf_format_instruction", action=argparse.BooleanOptionalAction,
                     default=True, help="Append the benchmark-independent <answer>-format instruction to the HF baseline "
                                        "user turn (default on; --no-hf-format-instruction drops it)")
+    ap.add_argument("--hf-prefill-answer", dest="hf_prefill_answer", action=argparse.BooleanOptionalAction,
+                    default=False, help="Start the HF baseline assistant turn with <answer> and stop at </answer> "
+                                        "(direct-answer protocol, default 32 new tokens); --no-hf-prefill-answer "
+                                        "keeps free-form generation (default 128)")
     ap.add_argument("--hf-processor", choices=("auto", "image_only"), default="auto",
                     help="auto: AutoProcessor, image_only fallback when its video backend (torchvision) is missing")
     ap.add_argument("--expected-bundle-sha256", default=None)
@@ -1706,7 +1747,7 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--dtype", choices=("bf16", "fp32", "fp16"), default="bf16")
     ap.add_argument("--max-new-tokens", type=int, default=None,
                     help=f"Generation cap (default {HF_DEFAULT_MAX_NEW_TOKENS} with --hf-baseline-dir, "
-                         f"{BUNDLE_DEFAULT_MAX_NEW_TOKENS} for sealed bundles)")
+                         f"{BUNDLE_DEFAULT_MAX_NEW_TOKENS} with --hf-prefill-answer and for sealed bundles)")
     ap.add_argument("--no-runtime-guard", action="store_true")
     ap.add_argument("--log-every", type=int, default=0)
 

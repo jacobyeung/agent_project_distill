@@ -1297,6 +1297,16 @@ def main() -> None:
                 else 0.0
             )
             tol = 1e-5
+            from spatial_v2_nav_bridge import safetensors_storage_dtypes, summarize_storage_dtype
+
+            _fb_cfg_p = Path(final_bundle_dir) / "model_config.json"
+            _fb_cfg = json.loads(_fb_cfg_p.read_text(encoding="utf-8")) if _fb_cfg_p.is_file() else {}
+            _fb_manifest_p = Path(final_bundle_dir) / "dtype_manifest.json"
+            _fb_weights = Path(final_bundle_dir) / (
+                json.loads(_fb_manifest_p.read_text(encoding="utf-8")).get("weights_file", "model_consolidated.safetensors")
+                if _fb_manifest_p.is_file() else "model_consolidated.safetensors"
+            )
+            _storage_counts = safetensors_storage_dtypes(_fb_weights) if _fb_weights.is_file() else {}
             cold_reload_receipt = {
                 "passed": (
                     bool(torch.isfinite(rel_logits).all().item())
@@ -1312,7 +1322,11 @@ def main() -> None:
                 "stop_max_abs_diff": stop_max_diff,
                 "polar_max_abs_diff": polar_max_diff,
                 "parity_tolerance": tol,
-                "export_dtype": str(s2_reload_dtype),
+                "export_dtype": str(s2_reload_dtype),  # legacy key: the reload/parity compute dtype
+                "compute_dtype": str(s2_reload_dtype).replace("torch.", ""),
+                "weight_storage_dtype": summarize_storage_dtype(_storage_counts),
+                "weight_storage_dtype_counts": _storage_counts,
+                "da3_metric_exported": bool(_fb_cfg.get("da3_metric_exported", False)),
                 "ref_logits": s2_pre_logits[0].tolist(),
                 "rel_logits": rel_logits[0].tolist(),
             }

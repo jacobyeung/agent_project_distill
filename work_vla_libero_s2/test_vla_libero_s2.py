@@ -43,8 +43,8 @@ import torch.multiprocessing as mp
 # Enforce strictly CPU-only execution even if invoked directly
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
-ROOT = Path("/scratch/jjyeung/orch_home_distill")
 THIS_DIR = Path(__file__).resolve().parent
+ROOT = THIS_DIR.parent if (THIS_DIR.parent / "spatial_v2").is_dir() else Path("/scratch/jjyeung/orch_home_distill")
 for _p in (str(ROOT), str(THIS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -1386,7 +1386,10 @@ def test_eval_summary_multi_cell_merge_and_paired_cam_drop(tmp_path: Path, monke
     monkeypatch.setattr(eval_mod, "SpatialV2LiberoPolicy", _StubPolicy)
     monkeypatch.setattr(eval_mod, "run_libero_cell", _stub_cell)
     out = tmp_path / "eval"
-    common = ["--bundle-dir", str(tmp_path / "bundle"), "--out-dir", str(out), "--device", "cpu"]
+    ids_json = tmp_path / "plus_camera_ids.json"
+    ids_json.write_text(json.dumps({"ids": {"libero_spatial": [3, 7]}}), encoding="utf-8")
+    common = ["--bundle-dir", str(tmp_path / "bundle"), "--out-dir", str(out), "--device", "cpu",
+              "--plus-camera-ids", str(ids_json)]
     eval_mod.main(common + ["--cells", "libero_spatial:50"])
     s1 = json.loads((out / "eval_summary.json").read_text())
     assert set(s1["cells"]) == {"libero_spatial:50"} and s1["paired_cam_drop_pp"] is None
@@ -1403,11 +1406,11 @@ def test_eval_summary_multi_cell_merge_and_paired_cam_drop(tmp_path: Path, monke
     assert len(s3["cells"]) == 2 and s3["paired_cam_drop_pp"] == 10.0
     with pytest.raises(RuntimeError, match="fresh --out-dir"):
         eval_mod.main(["--bundle-dir", str(tmp_path / "other"), "--out-dir", str(out), "--device", "cpu",
-                       "--cells", "libero_spatial:50"])
+                       "--plus-camera-ids", str(ids_json), "--cells", "libero_spatial:50"])
     # Single-call two-cell path still pairs within the call.
     out2 = tmp_path / "eval2"
     eval_mod.main(["--bundle-dir", str(tmp_path / "bundle"), "--out-dir", str(out2), "--device", "cpu",
-                   "--cells", "libero_spatial:50,plus_camera:libero_spatial"])
+                   "--plus-camera-ids", str(ids_json), "--cells", "libero_spatial:50,plus_camera:libero_spatial"])
     assert json.loads((out2 / "eval_summary.json").read_text())["paired_cam_drop_pp"] == 10.0
 
 
@@ -1478,3 +1481,249 @@ def test_stage4_optimizer_steps_reset_and_parent_provenance(tmp_path: Path):
     assert reloaded.s2.optimizer_steps == 2
     meta_txt = "".join(p.read_text() for p in (tmp_path / "vla_bundle").glob("*.json"))
     assert '"cumulative_optimizer_steps": 12' in meta_txt and '"parent_optimizer_steps": 10' in meta_txt
+
+
+# ---------------------------------------------------------------------------
+# Split-env closed-loop eval: e_lb MuJoCo client <-> e_sv libero_policy_worker.py subprocess
+# ---------------------------------------------------------------------------
+
+
+def _build_tiny_vla_bundle(tmp_path: Path) -> Path:
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_w", seed=17)
+    args = train_mod.parse_args(
+        ["--bundle-dir", str(qa_bundle), "--synthetic-data", "--out-dir", str(tmp_path / "run_w"),
+         "--export-bundle-dir", str(tmp_path / "vla_w"), "--sharding", "none", "--steps", "1", "--batch-size", "2",
+         "--qwen-size", "128", "--da3-size", "112", "--seq-len", "16", "--no-grad-ckpt", "--seed", "17"]
+    )
+    train_mod.run_training(args)
+    return tmp_path / "vla_w"
+
+
+def _worker_pythonpath() -> str:
+    return os.pathsep.join([str(THIS_DIR), str(ROOT), os.environ.get("PYTHONPATH", "")])
+
+
+def test_libero_policy_worker_subprocess_roundtrip_matches_in_process(tmp_path: Path):
+    """The e_sv worker returns bit-identical chunks to the in-process policy; replan velocity stays dt=1."""
+    vla_dir = _build_tiny_vla_bundle(tmp_path)
+    kw = dict(device="cpu", dtype=torch.float32, fast_deltanet_backend="solve_triangular", replan_steps=4)
+    local = eval_mod.SpatialV2LiberoPolicy(bundle_dir=vla_dir, **kw)
+    remote = eval_mod.RemoteSpatialV2LiberoPolicy(
+        bundle_dir=vla_dir, policy_python=sys.executable, device="cpu", dtype_name="fp32",
+        fast_deltanet_backend="solve_triangular", replan_steps=4, worker_pythonpath=_worker_pythonpath(),
+        startup_timeout_s=600, call_timeout_s=300,
+    )
+    try:
+        rd = remote.worker_ready
+        assert rd["single_checkpoint_verified"] is True and rd["da3_metric_exported"] is False
+        assert rd["model_weight_files"] and rd["extra_safetensors"] == [] and rd["has_geo_to_base_aligner"] is True
+        assert rd["geo_to_base_mode"] == "learned_se3" and rd["external_tools"] == 0
+        assert remote.chunk_shape == local.chunk_shape == (8, 7)
+        assert remote.fp32_receipt == local.fp32_receipt
+        rng = np.random.default_rng(3)
+        lang = data_mod.LIBERO_SPATIAL_INSTRUCTIONS[0]
+        # 1. Single replan: identical chunk + diagnostics
+        w = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+        a = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+        p = np.array([-0.15, 0.10, 1.05, 3.14, 0.0, 0.0, 0.038, -0.038], dtype=np.float32)
+        v = np.array([0.1, -0.2, 0.05], dtype=np.float32)
+        c_l, _, d_l = local.predict_action_chunk(w, a, p, lang=lang, gripper_vel=v)
+        c_r, lat_r, d_r = remote.predict_action_chunk(w, a, p, lang=lang, gripper_vel=v)
+        np.testing.assert_array_equal(c_l, c_r)
+        assert lat_r > 0.0 and d_r["applied_learned_se3"] is True and d_r["pose_free_inference"] is True
+        assert d_r["gripper_vel"] == pytest.approx(d_l["gripper_vel"])
+        # 2. 10 simulator steps with replan_steps=4: the client-side tracker feeds exact dt=1 velocity at each replan
+        local.reset(lang)
+        remote.reset(lang)
+        for t in range(10):
+            pt = p.copy()
+            pt[:3] += 0.003 * t
+            np.testing.assert_array_equal(local.step_env_action(w, a, pt), remote.step_env_action(w, a, pt))
+            np.testing.assert_array_equal(local.last_gripper_vel, remote.last_gripper_vel)
+        assert len(remote.latencies_ms) == 1 + 3  # one direct call + replans at t = 0, 4, 8
+        lat = remote.latency_summary()
+        assert lat["policy_runtime"] == "subprocess_worker" and lat["ipc_roundtrip_p50_ms"] > 0.0
+        # 3. A bad request fails closed on the client
+        remote._send({"cmd": "predict", "instruction": lang})
+        with pytest.raises(RuntimeError, match="libero_policy_worker error"):
+            remote._recv(timeout_s=120)
+    finally:
+        remote.close()
+    assert remote._proc.poll() == 0
+
+    # 4. CLI: --policy-python offline smoke writes the subprocess runtime receipt
+    out = tmp_path / "eval_remote"
+    old_pp = os.environ.get("POLICY_PYTHONPATH")
+    os.environ["POLICY_PYTHONPATH"] = _worker_pythonpath()
+    try:
+        eval_mod.main(["--bundle-dir", str(vla_dir), "--out-dir", str(out), "--device", "cpu", "--dtype", "fp32",
+                       "--policy-python", sys.executable, "--offline-smoke", "--smoke-steps", "3"])
+    finally:
+        if old_pp is None:
+            os.environ.pop("POLICY_PYTHONPATH", None)
+        else:
+            os.environ["POLICY_PYTHONPATH"] = old_pp
+    rec = json.loads((out / "eval_summary.json").read_text())
+    assert rec["policy_runtime"]["mode"] == "subprocess_worker"
+    assert rec["policy_runtime"]["single_checkpoint_verified"] is True
+    assert rec["all_finite"] is True and rec["action_chunk_shape"] == [8, 7]
+
+
+def test_eval_client_imports_no_model_stack_and_plus_ids_fail_closed(tmp_path: Path):
+    """e_lb has no transformers/safetensors: importing the eval client must not pull the model stack."""
+    import subprocess
+
+    code = (
+        "import sys; sys.path[:0] = [sys.argv[1]]; import eval_spatial_v2_libero as e; "
+        "bad = [m for m in ('transformers', 'safetensors', 'spatial_v2', 'geo_to_base', 'train_spatial_v2_libero') "
+        "if m in sys.modules]; assert not bad, bad; print('CLEAN', e.ROOT)"
+    )
+    res = subprocess.run([sys.executable, "-B", "-c", code, str(THIS_DIR)], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": ""}, check=False)
+    assert res.returncode == 0 and "CLEAN" in res.stdout, res.stderr[-2000:]
+    assert eval_mod.ROOT == THIS_DIR.parent  # portable code root (Orchard /tmp), not a Trinity path
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        eval_mod._load_plus_camera_task_ids("libero_spatial", tmp_path / "missing.json")
+    ids = tmp_path / "ids.json"
+    ids.write_text(json.dumps({"ids": {"libero_spatial": [5, 9, 11]}}), encoding="utf-8")
+    assert eval_mod._load_plus_camera_task_ids("libero_spatial", ids) == [5, 9, 11]
+    with pytest.raises(KeyError):
+        eval_mod._load_plus_camera_task_ids("libero_goal", ids)
+    prov = eval_mod.plus_camera_ids_provenance(ids)
+    assert len(prov["plus_camera_ids_sha256"]) == 64
+    missing_args = eval_mod.parse_args(["--bundle-dir", "b", "--out-dir", str(tmp_path / "o"),
+                                        "--plus-camera-ids", str(tmp_path / "missing.json"),
+                                        "--cells", "plus_camera:libero_spatial"])
+    with pytest.raises(FileNotFoundError, match="plus_camera cell requested"):
+        eval_mod._run_eval(missing_args, object(), tmp_path / "o")
+    a = eval_mod.parse_args(["--bundle-dir", "b", "--out-dir", "o", "--max-tasks", "1", "--max-episodes-per-task", "1",
+                             "--plus-camera-ids", str(ids)])
+    assert a.limit_tasks == 1 and a.max_episodes_per_task == 1 and a.plus_camera_ids_json == str(ids)
+    assert a.device == "auto" and a.policy_python == ""
+
+
+_FAKE_GCLOUD = r"""#!/usr/bin/env bash
+echo "gcloud $*" >> "${FAKE_LOG}"
+map() { echo "${FAKE_GCS}/${1#gs://}"; }
+[ "$1" = storage ] || exit 1; shift
+op="$1"; shift
+case "${op}" in
+  cp)
+    [ "$1" = -r ] && shift
+    src="$1"; dst="$2"
+    [[ "${src}" == gs://* ]] && src="$(map "${src}")"
+    [[ "${dst}" == gs://* ]] && dst="$(map "${dst}")"
+    [[ "${dst}" == */ ]] && mkdir -p "${dst}"
+    mkdir -p "$(dirname "${dst%/}")"
+    cp -r ${src} "${dst}" ;;
+  du)
+    [ "$1" = -s ] && shift
+    d="$(map "$1")"
+    echo "$(find "${d}" -type f -printf '%s\n' | awk '{s += $1} END {printf "%.0f\n", s}')  $1" ;;
+  ls)
+    [ "$1" = -l ] && shift
+    [ -e "$(map "${1%/}")" ] ;;
+  *) exit 1 ;;
+esac
+"""
+
+_FAKE_PY = r"""#!/usr/bin/env bash
+{ echo "ARGV $*"; echo "ENV PYTHONPATH=${PYTHONPATH:-} HOME=${HOME} MUJOCO_GL=${MUJOCO_GL:-} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-}"; } >> "${FAKE_PY_LOG}"
+out=""; prev=""
+for a in "$@"; do [ "${prev}" = "--out-dir" ] && out="${a}"; prev="${a}"; done
+if [ -n "${out}" ]; then mkdir -p "${out}"; echo '{"cells": {}}' > "${out}/eval_summary.json"; fi
+exit 0
+"""
+
+
+def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool):
+    import subprocess
+
+    fake = tmp_path / "fake"
+    (fake / "bin").mkdir(parents=True)
+    gcloud = fake / "bin" / "gcloud"
+    gcloud.write_text(_FAKE_GCLOUD)
+    gcloud.chmod(0o755)
+    py_sv, py_lb = fake / "e_sv_python", fake / "e_lb_python"
+    for f in (py_sv, py_lb):
+        f.write_text(_FAKE_PY)
+        f.chmod(0o755)
+    # Fake GCS bundle (consolidated layout + aligner + tokenizer/)
+    gb = fake / "gcs" / "bkt" / "vla" / "s4_smoke" / "vla_consolidated_bundle"
+    (gb / "tokenizer").mkdir(parents=True)
+    for n, body in (("model_config.json", "{}"), ("dtype_manifest.json", "{}"), ("model_consolidated.safetensors", "W" * 4096),
+                    ("geo_to_base_config.json", "{}"), ("geo_to_base_aligner.safetensors", "A" * 512),
+                    ("action_norm.json", "{}"), ("tokenizer/tokenizer.json", "{}")):
+        (gb / n).write_text(body)
+    # Fake Orchard project tree (read-only inputs)
+    proj = fake / "project"
+    for kind, root in (("libero", "LIBERO-master"), ("plus", "LIBERO-plus-main")):
+        (proj / "src" / root / "libero" / "libero").mkdir(parents=True)
+        (proj / "cfg" / kind).mkdir(parents=True)
+        (proj / "cfg" / kind / "config.yaml").write_text(f"bddl_files: /x/{kind}/bddl\ninit_states: /x/{kind}/init\n")
+    (proj / "kit" / "shims").mkdir(parents=True)
+    if with_plus_ids:
+        (proj / "kit" / "plus_camera_ids.json").write_text(json.dumps({"ids": {"libero_spatial": list(range(376))}}))
+    for d in ("da3_src", "da3_deps", "gcloud_cfg"):
+        (fake / d).mkdir()
+    work = tmp_path / "work"
+    env = {
+        **os.environ,
+        "PATH": f"{fake / 'bin'}:{os.environ['PATH']}",
+        "FAKE_LOG": str(fake / "gcloud.log"), "FAKE_GCS": str(fake / "gcs"), "FAKE_PY_LOG": str(fake / "py.log"),
+        "EVAL_ONLY_BUNDLE_GCS": "gs://bkt/vla/s4_smoke/vla_consolidated_bundle/",
+        "EVAL_CELLS": "libero_spatial:1,plus_camera:libero_spatial",
+        "EVAL_MAX_TASKS": "1", "EVAL_MAX_EPISODES_PER_TASK": "1",
+        "ORCHARD_PROJECT": str(proj), "PYTHON_BIN": str(py_sv), "EVAL_PYTHON_BIN": str(py_lb),
+        "DA3_SRC_DIR": str(fake / "da3_src"), "DA3_DEPS_DIR": str(fake / "da3_deps"),
+        "CLOUDSDK_CONFIG": str(fake / "gcloud_cfg"), "ORCH_GCLOUD_SRC": str(fake / "gcloud_cfg"),
+        "WORK_ROOT": str(work), "SKIP_TMP_SPACE_CHECK": "1", "SKIP_IMPORT_PREFLIGHT": "1",
+        "GCS_OUT_PREFIX": "gs://bkt/out/evalonly_test", "MUJOCO_GL": "egl",
+    }
+    for k in ("GCS_LIVE_LOG_URI", "SLURM_JOB_ID", "GCS_SEALED_BUNDLE", "GCS_LIBERO_TAR", "SYNTHETIC_SMOKE", "RUN_ID",
+              "PYTHONPATH", "PLUS_CAMERA_IDS_JSON", "LIBERO_MASTER_ROOT", "LIBERO_PLUS_ROOT"):
+        env.pop(k, None)
+    res = subprocess.run(["bash", str(THIS_DIR / "orchard_vla_libero_s2_launch.sh")], env=env, capture_output=True,
+                         text=True, check=False, timeout=300)
+    return res, work, {"gcloud_log": fake / "gcloud.log", "py_log": fake / "py.log", "proj": proj, "py_sv": py_sv,
+                       "gcs": fake / "gcs"}
+
+
+def test_orchard_launcher_eval_only_bundle_split_env_dry_run(tmp_path: Path):
+    """EVAL_ONLY_BUNDLE_GCS: no training/data staging, verified bundle pull, e_lb client + e_sv worker per cell."""
+    import subprocess
+
+    launcher = THIS_DIR / "orchard_vla_libero_s2_launch.sh"
+    assert subprocess.run(["bash", "-n", str(launcher)], check=False).returncode == 0
+    res, work, f = _run_eval_only_launcher(tmp_path / "ok", with_plus_ids=True)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    glog = f["gcloud_log"].read_text()
+    pylog = f["py_log"].read_text()
+    assert "storage cp -r gs://bkt/vla/s4_smoke/vla_consolidated_bundle/*" in glog
+    assert "storage du -s gs://bkt/vla/s4_smoke/vla_consolidated_bundle" in glog
+    assert "EVAL-ONLY bundle verified" in res.stdout
+    # Training never ran and no Stage-3 bundle / dataset was staged
+    assert "torch.distributed.run" not in pylog and "train_spatial_v2_libero.py" not in pylog
+    assert not any(x in glog for x in ("sealed_bundle", "libero_data.tar", "da3_src.tar"))
+    argvs = [ln for ln in pylog.splitlines() if ln.startswith("ARGV") and "eval_spatial_v2_libero.py" in ln]
+    envs = [ln for ln, prev in zip(pylog.splitlines()[1:], pylog.splitlines()) if prev in argvs]
+    assert len(argvs) == 2, pylog
+    assert "--cells libero_spatial:1" in argvs[0] and "--cells plus_camera:libero_spatial" in argvs[1]
+    for a, e in zip(argvs, envs):
+        assert f"--policy-python {f['py_sv']}" in a and "--policy-pythonpath" in a
+        assert "--max-tasks 1" in a and "--max-episodes-per-task 1" in a
+        assert f"--plus-camera-ids {f['proj']}/kit/plus_camera_ids.json" in a
+        assert f"HOME={work}/fake_home" in e and "MUJOCO_GL=egl" in e and "PYOPENGL_PLATFORM=egl" in e
+        assert "da3_deps" not in e.split("HOME=")[0]  # client PYTHONPATH never carries DA3 deps
+        assert f"{f['proj']}/kit/shims" in e
+    assert f"PYTHONPATH={f['proj']}/src/LIBERO-master:" in envs[0] and "libero_cfg_master" in envs[0]
+    assert f"PYTHONPATH={f['proj']}/src/LIBERO-plus-main:" in envs[1] and "libero_cfg_plus" in envs[1]
+    assert (f["gcs"] / "bkt" / "out" / "evalonly_test" / "eval" / "eval_summary.json").is_file()
+    assert any("libero_spatial:1" in ln for ln in res.stdout.splitlines() if "Eval: cells=" in ln)
+
+    # Fail closed: plus_camera requested without kit/plus_camera_ids.json
+    res2, _, f2 = _run_eval_only_launcher(tmp_path / "noids", with_plus_ids=False)
+    assert res2.returncode != 0 and "requests plus_camera" in res2.stderr
+    assert "eval_spatial_v2_libero.py" not in (f2["py_log"].read_text() if f2["py_log"].is_file() else "")
+

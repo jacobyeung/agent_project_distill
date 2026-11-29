@@ -27,8 +27,11 @@
 #     EXPECTED_HF_BASELINE_ID (identity SHA-256 or Org/Name[@rev]), HF_BASELINE_COPY (default 1: cp -rL to
 #     /tmp; 0: load in place read-only), HF_THINK_MODE (nothink|strip), HF_PROCESSOR (auto|image_only),
 #     HF_IMAGE_SIZE (default 320 = the bundle's 20x20 Qwen grid), HF_FORMAT_INSTRUCTION (default 1: append the
-#     benchmark-independent <answer>-format instruction; 0: --no-hf-format-instruction).
-#   MAX_NEW_TOKENS defaults to 128 in HF-baseline mode and 32 in bundle mode (both overridable).
+#     benchmark-independent <answer>-format instruction; 0: --no-hf-format-instruction), HF_PREFILL_ANSWER
+#     (default 0: free-form generation; 1: --hf-prefill-answer, the assistant turn starts with <answer> and stops
+#     at </answer>; HF modes only).
+#   MAX_NEW_TOKENS defaults to 128 in HF-baseline mode, 32 with HF_PREFILL_ANSWER=1 and 32 in bundle mode
+#   (all overridable).
 # Optional env: BENCHMARKS (default vsi5130,revsi999,vsti450,dsi), NUM_SHARDS (default 4),
 #               GCS_CODE_TAR (default stage2_data_v1/spatial_v2_code_s3_v11.tar.zst),
 #               GCS_MANIFESTS_URI (stage3_eval_v1/manifests), GCS_MEDIA_URI (stage3_eval_v1/media),
@@ -60,8 +63,13 @@ PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
 NUM_SHARDS="${NUM_SHARDS:-4}"
 BENCHMARKS="${BENCHMARKS:-vsi5130,revsi999,vsti450,dsi}"
 DTYPE="${DTYPE:-bf16}"
+HF_PREFILL_ANSWER="${HF_PREFILL_ANSWER:-0}"
 if [ -n "${HF_BASELINE_DIR:-}" ] || [ -n "${HF_BASELINE_TAR:-}" ]; then
-  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"  # vanilla chat VLM: room for an answer after any preamble
+  if [ "${HF_PREFILL_ANSWER}" = "1" ]; then
+    MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"   # answer-prefilled: direct answer, stops at </answer>
+  else
+    MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"  # vanilla chat VLM: room for an answer after any preamble
+  fi
 else
   MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"   # SFT bundle emits <answer>..</answer> in <10 tokens
 fi
@@ -197,12 +205,15 @@ if [ -n "${HF_BASELINE_DIR}" ] || [ -n "${HF_BASELINE_TAR}" ]; then
   [[ "${HF_BASELINE_COPY}" =~ ^[01]$ ]] || fatal "HF_BASELINE_COPY must be 0 or 1"
   case "${HF_THINK_MODE}" in nothink|strip) ;; *) fatal "HF_THINK_MODE must be nothink or strip" ;; esac
   case "${HF_FORMAT_INSTRUCTION}" in 0|1) ;; *) fatal "HF_FORMAT_INSTRUCTION must be 0 or 1" ;; esac
+  case "${HF_PREFILL_ANSWER}" in 0|1) ;; *) fatal "HF_PREFILL_ANSWER must be 0 or 1" ;; esac
   case "${HF_PROCESSOR}" in auto|image_only) ;; *) fatal "HF_PROCESSOR must be auto or image_only" ;; esac
 else
   [ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
+  [ "${HF_PREFILL_ANSWER}" = "0" ] || fatal "HF_PREFILL_ANSWER applies to HF baseline modes only; unset it in bundle mode"
   [[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
 fi
 [[ "${NUM_SHARDS}" =~ ^[1-9][0-9]*$ ]] || fatal "NUM_SHARDS must be a positive integer"
+log "Config: model_mode=${MODEL_MODE} hf_prefill_answer=${HF_PREFILL_ANSWER} max_new_tokens=${MAX_NEW_TOKENS} benchmarks=${BENCHMARKS} num_shards=${NUM_SHARDS}"
 [ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
 for b in ${BENCHMARKS//,/ }; do
   case "${b}" in
@@ -387,12 +398,13 @@ if [ "${MODEL_MODE}" = "hf_baseline" ]; then
   MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}" --hf-think-mode "${HF_THINK_MODE}" --hf-processor "${HF_PROCESSOR}"
               --hf-image-size "${HF_IMAGE_SIZE}")
   if [ "${HF_FORMAT_INSTRUCTION}" = "1" ]; then MODEL_ARGS+=(--hf-format-instruction); else MODEL_ARGS+=(--no-hf-format-instruction); fi
+  if [ "${HF_PREFILL_ANSWER}" = "1" ]; then MODEL_ARGS+=(--hf-prefill-answer); else MODEL_ARGS+=(--no-hf-prefill-answer); fi
   if [ -n "${HF_MODEL_ID}" ]; then MODEL_ARGS+=(--hf-model-id "${HF_MODEL_ID}"); fi
   if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
   MERGE_MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}")
   if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MERGE_MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
   MODEL_LABEL="hf_baseline ${HF_MODEL_ID:-${HF_DIR}}"
-  log "HF baseline mode: ${MODEL_LABEL} (think=${HF_THINK_MODE}, processor=${HF_PROCESSOR}, image=${HF_IMAGE_SIZE}, format_instruction=${HF_FORMAT_INSTRUCTION}, max_new_tokens=${MAX_NEW_TOKENS})"
+  log "HF baseline mode: ${MODEL_LABEL} (think=${HF_THINK_MODE}, processor=${HF_PROCESSOR}, image=${HF_IMAGE_SIZE}, format_instruction=${HF_FORMAT_INSTRUCTION}, hf_prefill_answer=${HF_PREFILL_ANSWER}, max_new_tokens=${MAX_NEW_TOKENS})"
 fi
 
 # 1d. Normalized benchmark JSONL (sha-verified) + media archives for the requested benchmarks only

@@ -31,6 +31,19 @@
 # ${ORCHARD_LIBERO_ROOT}/data/lerobot/libero_spatial_no_noops_1.0.0_lerobot with the exact episode list
 # ${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json (the dataset reader selects episodes by `episode_index`).
 # SKIP_GCS_UPLOAD=1 skips the (otherwise fail-closed) GCS upload of the trained bundle for local tests.
+#
+# Eval-only mode (no Stage-3 bundle, no dataset staging, no training): EVAL_ONLY_BUNDLE_GCS=<gs://.../vla_consolidated_bundle>
+#   downloads that exported Stage-4 bundle into ${EXPORT_BUNDLE_DIR}, verifies its config + weights, forces RUN_EVAL=1
+#   and runs Section 8 + the eval upload. EVAL_MAX_TASKS / EVAL_MAX_EPISODES_PER_TASK cap each cell for smoke runs
+#   (unset = the full 500-episode LIBERO-Spatial + 376-episode +Cam cells). 3-minute MuJoCo smoke on both installations:
+#   EVAL_ONLY_BUNDLE_GCS=gs://cmu-gpucloud-jjyeung/vla_libero/spatial_v2/s4_vla2_smoke20_r5/vla_consolidated_bundle \
+#     EVAL_CELLS=libero_spatial:1,plus_camera:libero_spatial EVAL_MAX_TASKS=1 EVAL_MAX_EPISODES_PER_TASK=1 \
+#     SBATCH_EXTRA="-J a15_vla2_evsm --gpus-per-node=1 --time=01:00:00" spatial_v2/orchard_submit_gcs.sh vla_libero_s2
+#
+# Closed-loop eval runs in two pinned envs (Orchard has no single env with both stacks): the MuJoCo client runs under
+# EVAL_PYTHON_BIN (e_lb: mujoco 3.2.3, robosuite 1.4.0, torch 2.6 CPU, no transformers) and spawns
+# libero_policy_worker.py under PYTHON_BIN (e_sv: torch 2.6 cu124, transformers 5.3, DA3) via --policy-python.
+# When EVAL_PYTHON_BIN == PYTHON_BIN the policy runs in-process.
 # ==============================================================================
 
 set -euo pipefail
@@ -51,6 +64,16 @@ SEED="${SEED:-17}"
 SHARDING="${SHARDING:-fsdp2}"
 RUN_EVAL="${RUN_EVAL:-1}"
 EVAL_CELLS="${EVAL_CELLS:-libero_spatial:50,plus_camera:libero_spatial}"
+EVAL_ONLY_BUNDLE_GCS="${EVAL_ONLY_BUNDLE_GCS:-}"
+EVAL_MAX_TASKS="${EVAL_MAX_TASKS:-}"
+EVAL_MAX_EPISODES_PER_TASK="${EVAL_MAX_EPISODES_PER_TASK:-}"
+if [ -n "${EVAL_ONLY_BUNDLE_GCS}" ]; then
+  EVAL_ONLY=1
+  RUN_EVAL=1
+  EVAL_ONLY_BUNDLE_GCS="${EVAL_ONLY_BUNDLE_GCS%/}"
+else
+  EVAL_ONLY=0
+fi
 FAST_DELTANET_BACKEND="${FAST_DELTANET_BACKEND:-triton_fwdsub}"
 ACTION_EXIT_LAYER="${ACTION_EXIT_LAYER:-24}"
 
@@ -70,7 +93,12 @@ GCS_DA3_SRC_TAR="${GCS_DA3_SRC_TAR:-${GCS_DATA_BASE}/da3_src.tar.zst}"
 GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-RUN_ID="${RUN_ID:-s4_vla2_${SUBSET}_s${SEED}_${JOB_TAG}}"
+if [ "${EVAL_ONLY}" = "1" ]; then
+  _eo_parent="${EVAL_ONLY_BUNDLE_GCS%/*}"
+  RUN_ID="${RUN_ID:-evalonly_${_eo_parent##*/}_${JOB_TAG}}"
+else
+  RUN_ID="${RUN_ID:-s4_vla2_${SUBSET}_s${SEED}_${JOB_TAG}}"
+fi
 WORK_ROOT="${WORK_ROOT:-/tmp/a15_vla2_${JOB_TAG}}"
 CACHE_ROOT="${WORK_ROOT}/cache"
 STAGE_ROOT="${WORK_ROOT}/stage"
@@ -156,10 +184,12 @@ mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOM
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Starting Spatial-V2 Stage-4 LIBERO VLA on $(hostname -s) (Job=${JOB_TAG}, Subset=${SUBSET}, Steps=${STEPS})"
 df -h /tmp
 
-# 2. Enforce >= 250 GiB free on node-local /tmp before staging sealed bundle + LIBERO demos
+# 2. Enforce free node-local /tmp before staging: 250 GiB for training (sealed bundle + demos + export), 80 GiB for
+#    eval-only (one 43 GB exported bundle + rollouts).
+if [ "${EVAL_ONLY}" = "1" ]; then MIN_TMP_GIB="${MIN_TMP_GIB:-80}"; else MIN_TMP_GIB="${MIN_TMP_GIB:-250}"; fi
 FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
-if [ "${FREE_TMP_GIB:-0}" -lt 250 ] && [ "${SKIP_TMP_SPACE_CHECK:-0}" != "1" ]; then
-  echo "FATAL: /tmp has only ${FREE_TMP_GIB} GiB free (< 250 GiB required)" >&2
+if [ "${FREE_TMP_GIB:-0}" -lt "${MIN_TMP_GIB}" ] && [ "${SKIP_TMP_SPACE_CHECK:-0}" != "1" ]; then
+  echo "FATAL: /tmp has only ${FREE_TMP_GIB} GiB free (< ${MIN_TMP_GIB} GiB required)" >&2
   exit 1
 fi
 
@@ -212,9 +242,30 @@ print(f'[preflight] OK {mods} torch={torch.__version__} transformers={transforme
 " || fatal "Import preflight failed (PYTHONPATH=${PYTHONPATH})"
 fi
 
-# 3. Stage sealed Spatial-V2 single-checkpoint bundle from GCS into /tmp
+# 3. Stage sealed Spatial-V2 single-checkpoint bundle from GCS into /tmp (eval-only: the exported Stage-4 bundle)
+verify_eval_bundle() {
+  local d="$1" f
+  { [ -s "${d}/model_config.json" ] && [ -s "${d}/dtype_manifest.json" ] && [ -s "${d}/model_consolidated.safetensors" ]; } \
+    || { [ -s "${d}/bundle_config.json" ] && [ -s "${d}/model.safetensors" ]; } \
+    || fatal "Eval bundle ${d} lacks (model_config.json + dtype_manifest.json + model_consolidated.safetensors) or (bundle_config.json + model.safetensors)"
+  for f in geo_to_base_config.json geo_to_base_aligner.safetensors action_norm.json; do
+    [ -s "${d}/${f}" ] || fatal "Eval bundle ${d} lacks ${f}"
+  done
+  [ -d "${d}/tokenizer" ] || [ -n "${TOKENIZER_PATH:-}" ] || fatal "Eval bundle ${d} lacks tokenizer/ (set TOKENIZER_PATH)"
+}
 SEALED_BUNDLE_DIR="${SEALED_BUNDLE_DIR:-${STAGE_ROOT}/sealed_bundle}"
-if [ ! -d "${SEALED_BUNDLE_DIR}" ] && [ -n "${GCS_SEALED_BUNDLE:-}" ]; then
+if [ "${EVAL_ONLY}" = "1" ]; then
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] EVAL-ONLY: pulling ${EVAL_ONLY_BUNDLE_GCS} -> ${EXPORT_BUNDLE_DIR} (no Stage-3 bundle, no data, no training)"
+  mkdir -p "${EXPORT_BUNDLE_DIR}"
+  gcloud storage cp -r "${EVAL_ONLY_BUNDLE_GCS}/*" "${EXPORT_BUNDLE_DIR}/" || fatal "Eval-only bundle download failed"
+  verify_eval_bundle "${EXPORT_BUNDLE_DIR}"
+  EO_REMOTE_BYTES=$(gcloud storage du -s "${EVAL_ONLY_BUNDLE_GCS}/" | awk '{print $1}')
+  EO_LOCAL_BYTES=$(find "${EXPORT_BUNDLE_DIR}" -type f -printf '%s\n' | awk '{s += $1} END {printf "%.0f\n", s}')  # object bytes only, like GCS du
+  [ "${EO_REMOTE_BYTES:-x}" = "${EO_LOCAL_BYTES:-y}" ] \
+    || fatal "Eval-only bundle size mismatch: remote ${EO_REMOTE_BYTES} B vs local ${EO_LOCAL_BYTES} B"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] EVAL-ONLY bundle verified (${EO_LOCAL_BYTES} B):"
+  ls -la "${EXPORT_BUNDLE_DIR}"
+elif [ ! -d "${SEALED_BUNDLE_DIR}" ] && [ -n "${GCS_SEALED_BUNDLE:-}" ]; then
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Pulling sealed Spatial-V2 bundle from ${GCS_SEALED_BUNDLE} -> ${SEALED_BUNDLE_DIR}"
   mkdir -p "${SEALED_BUNDLE_DIR}"
   if [[ "${GCS_SEALED_BUNDLE}" == *.tar* ]]; then
@@ -227,7 +278,9 @@ fi
 
 # 4. Stage LIBERO-Spatial demos (LeRobot parquet+mp4, HDF5, or where_frames NPZ) into /tmp
 LIBERO_DATA_DIR="${LIBERO_DATA_DIR:-${STAGE_ROOT}/libero_spatial}"
-if [ ! -d "${LIBERO_DATA_DIR}" ] && [ -n "${GCS_LIBERO_TAR:-}" ]; then
+if [ "${EVAL_ONLY}" = "1" ]; then
+  : # eval-only: no demos, subset JSON or decode preflight
+elif [ ! -d "${LIBERO_DATA_DIR}" ] && [ -n "${GCS_LIBERO_TAR:-}" ]; then
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Pulling LIBERO-Spatial demos from ${GCS_LIBERO_TAR} -> ${LIBERO_DATA_DIR}"
   mkdir -p "${LIBERO_DATA_DIR}"
   gcloud storage cp "${GCS_LIBERO_TAR}" "${STAGE_ROOT}/libero_data.tar"
@@ -235,7 +288,7 @@ if [ ! -d "${LIBERO_DATA_DIR}" ] && [ -n "${GCS_LIBERO_TAR:-}" ]; then
 fi
 # Orchard read-only LIBERO: the full LeRobot set plus the exact kit subset JSON (no copy, no rebuild).
 ORCHARD_LEROBOT_DIR="${ORCHARD_LIBERO_ROOT}/data/lerobot/libero_spatial_no_noops_1.0.0_lerobot"
-if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ ! -d "${LIBERO_DATA_DIR}" ] && [ -z "${GCS_LIBERO_TAR:-}" ] \
+if [ "${EVAL_ONLY}" != "1" ] && [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ ! -d "${LIBERO_DATA_DIR}" ] && [ -z "${GCS_LIBERO_TAR:-}" ] \
     && [ -d "${ORCHARD_LEROBOT_DIR}/data" ]; then
   LIBERO_DATA_DIR="${ORCHARD_LEROBOT_DIR}"
   SUBSET_JSON="${SUBSET_JSON:-${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json}"
@@ -243,7 +296,7 @@ if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ ! -d "${LIBERO_DATA_DIR}" ] && [ -z "
 fi
 # GCS_LIBERO_TAR mode with no SUBSET_JSON: resolve the subset JSON from the staged tar, then the Orchard kit, so the
 # subset + AV1 decode preflights run and the trainer never falls back to a Trinity-only default subsets dir.
-if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${GCS_LIBERO_TAR:-}" ] && [ -z "${SUBSET_JSON:-}" ]; then
+if [ "${EVAL_ONLY}" != "1" ] && [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${GCS_LIBERO_TAR:-}" ] && [ -z "${SUBSET_JSON:-}" ]; then
   if [[ "${SUBSET}" == *.json ]] && [ -f "${SUBSET}" ]; then
     SUBSET_JSON="${SUBSET}"
   else
@@ -261,7 +314,7 @@ if [ -z "${LIBERO_PLUS_ROOT:-}" ] && [ -d "${ORCHARD_LIBERO_ROOT}/src/LIBERO-plu
   LIBERO_PLUS_ROOT="${ORCHARD_LIBERO_ROOT}/src/LIBERO-plus-main"
 fi
 # Fail closed before training: every subset episode must exist in the LeRobot tree.
-if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/data" ]; then
+if [ "${EVAL_ONLY}" != "1" ] && [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/data" ]; then
   "${PYTHON_BIN}" -B -c "
 import json, sys
 from pathlib import Path
@@ -275,7 +328,7 @@ print(f'[preflight] subset {sj.name}: {len(eps)} episodes present in {root}')
 " "${SUBSET_JSON}" "${LIBERO_DATA_DIR}" || fatal "LIBERO subset preflight failed"
 fi
 # Fast video-decode preflight (AV1 LeRobot videos) on the first subset episode, before any 43 GB pull.
-if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ "${SKIP_IMPORT_PREFLIGHT:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/videos" ]; then
+if [ "${EVAL_ONLY}" != "1" ] && [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ "${SKIP_IMPORT_PREFLIGHT:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/videos" ]; then
   "${PYTHON_BIN}" -B -c "
 import json, sys
 from pathlib import Path
@@ -318,6 +371,7 @@ prepare_libero_cfg plus "${LIBERO_PLUS_ROOT:-}" "${LIBERO_CFG_PLUS_SRC}"
 export LIBERO_CONFIG_PATH="${WORK_ROOT}/libero_cfg_master"  # per-cell override below; never ~/.libero
 echo "[$(date -u +%FT%TZ)] EVAL_PYTHON_BIN=${EVAL_PYTHON_BIN} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH}"
 
+if [ "${EVAL_ONLY}" != "1" ]; then  # sections 5-7: training + bundle upload (skipped in eval-only mode)
 # 5. Build fail-closed training arguments
 TRAIN_ARGS=(
   --out-dir "${OUT_DIR}"
@@ -377,9 +431,27 @@ if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
   gcloud storage cp -r "${EXPORT_BUNDLE_DIR}" "${GCS_OUT_PREFIX}/vla_consolidated_bundle"
   gcloud storage ls "${GCS_OUT_PREFIX}/vla_consolidated_bundle/" >/dev/null || fatal "Bundle upload verification failed"
 fi
+fi  # end sections 5-7
 
-# 8. Optional closed-loop pose-free evaluation on LIBERO-Spatial (500 eps) + zero-demo LIBERO-Plus +Cam (376 eps)
+# 8. Closed-loop pose-free evaluation on LIBERO-Spatial (500 eps, LIBERO-master) + zero-demo LIBERO-Plus +Cam
+#    (376 eps, LIBERO-plus-main), one process per installation. Orchard pins MuJoCo/robosuite/bddl in e_lb (torch 2.6
+#    CPU, no transformers/safetensors) and the model stack in e_sv (no MuJoCo), mirroring the kit's sim_env + train_env
+#    split: the e_lb client spawns libero_policy_worker.py under PYTHON_BIN (e_sv) through --policy-python.
+if [ "${RUN_EVAL}" = "1" ] && [ "${EVAL_ONLY}" = "1" ] && [ ! -d "${EXPORT_BUNDLE_DIR}" ]; then
+  fatal "Eval-only mode but ${EXPORT_BUNDLE_DIR} is missing"
+fi
 if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
+  # Renderer + zero /home writes for the simulator (kit vl_env.sh sim_env: MUJOCO_GL from st/gl, else egl).
+  ORCH_GL_DEFAULT="$(cat "${ORCHARD_PROJECT}/st/gl" 2>/dev/null || echo egl)"
+  export MUJOCO_GL="${MUJOCO_GL:-${ORCH_GL_DEFAULT}}"
+  export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-${MUJOCO_GL}}"
+  if [ -d "${ORCHARD_PROJECT}/osmesa/lib" ]; then export LD_LIBRARY_PATH="${ORCHARD_PROJECT}/osmesa/lib:${LD_LIBRARY_PATH:-}"; fi
+  export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa"
+  export __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nv_glcache"
+  export PYTHONNOUSERSITE=1
+  EVAL_HOME="${WORK_ROOT}/fake_home"  # robosuite/LIBERO/NVIDIA GL never touch the real ~/ (.libero, .cache, .nv)
+  mkdir -p "${MESA_SHADER_CACHE_DIR}" "${__GL_SHADER_DISK_CACHE_PATH}" "${EVAL_HOME}"
+
   COMMON_EVAL_ARGS=(
     --bundle-dir "${EXPORT_BUNDLE_DIR}"
     --out-dir "${EVAL_DIR}"
@@ -394,10 +466,42 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   fi
   if [ -n "${COMPARE_B0_DIR:-}" ]; then COMMON_EVAL_ARGS+=(--compare-b0 "${COMPARE_B0_DIR}"); fi
   if [ -n "${COMPARE_B1_DIR:-}" ]; then COMMON_EVAL_ARGS+=(--compare-b1 "${COMPARE_B1_DIR}"); fi
+  if [ -n "${EVAL_MAX_TASKS}" ] && [ "${EVAL_MAX_TASKS}" != "0" ]; then COMMON_EVAL_ARGS+=(--max-tasks "${EVAL_MAX_TASKS}"); fi
+  if [ -n "${EVAL_MAX_EPISODES_PER_TASK}" ] && [ "${EVAL_MAX_EPISODES_PER_TASK}" != "0" ]; then
+    COMMON_EVAL_ARGS+=(--max-episodes-per-task "${EVAL_MAX_EPISODES_PER_TASK}")
+  fi
+  # Pinned LIBERO-Plus Camera Viewpoints ids (kit/plus_camera_ids.json, 376 libero_spatial ids); fail closed if a
+  # plus_camera cell is requested without it.
+  PLUS_CAMERA_IDS_JSON="${PLUS_CAMERA_IDS_JSON:-${ORCHARD_LIBERO_ROOT}/kit/plus_camera_ids.json}"
+  if [ -f "${PLUS_CAMERA_IDS_JSON}" ]; then
+    COMMON_EVAL_ARGS+=(--plus-camera-ids "${PLUS_CAMERA_IDS_JSON}")
+  elif [[ ",${EVAL_CELLS// /}" == *",plus_camera:"* ]] && [ "${SYNTHETIC_SMOKE:-0}" != "1" ]; then
+    fatal "EVAL_CELLS=${EVAL_CELLS} requests plus_camera but ${PLUS_CAMERA_IDS_JSON} does not exist (set PLUS_CAMERA_IDS_JSON)"
+  fi
+  # Split envs: the policy worker gets the training PYTHONPATH (spatial_v2, work_vla_libero_s2, DA3 src + deps);
+  # the e_lb client gets only kit shims + the cell's LIBERO root + code root (no DA3 deps shadowing e_lb packages).
+  POLICY_ARGS=()
+  EVAL_CLIENT_PYTHONPATH="${PYTHONPATH}"
+  if [ "$(readlink -f "${EVAL_PYTHON_BIN}")" != "$(readlink -f "${PYTHON_BIN}")" ]; then
+    [ -x "${EVAL_PYTHON_BIN}" ] || fatal "EVAL_PYTHON_BIN not executable: ${EVAL_PYTHON_BIN}"
+    POLICY_ARGS=(--policy-python "${PYTHON_BIN}" --policy-pythonpath "${PYTHONPATH}")
+    KIT_SHIMS="${ORCHARD_LIBERO_ROOT}/kit/shims"
+    EVAL_CLIENT_PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}"
+    if [ -d "${KIT_SHIMS}" ] && [ "${EVAL_KIT_SHIMS:-1}" = "1" ]; then EVAL_CLIENT_PYTHONPATH="${KIT_SHIMS}:${EVAL_CLIENT_PYTHONPATH}"; fi
+    echo "[$(date -u +%FT%TZ)] Split-env eval: client ${EVAL_PYTHON_BIN} (PYTHONPATH=<cell root>:${EVAL_CLIENT_PYTHONPATH}), policy worker ${PYTHON_BIN}"
+    HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B -c "
+import importlib, sys
+for m in ('numpy', 'torch', 'mujoco', 'robosuite', 'bddl', 'libero_contact_dataset', 'eval_spatial_v2_libero'):
+    importlib.import_module(m)
+import mujoco, robosuite, torch
+print(f'[preflight] eval client OK python={sys.version.split()[0]} torch={torch.__version__} mujoco={mujoco.__version__} robosuite={robosuite.__version__}')
+" || fatal "Eval client import preflight failed under ${EVAL_PYTHON_BIN}"
+  fi
+  echo "[$(date -u +%FT%TZ)] Eval: cells=${EVAL_CELLS} MUJOCO_GL=${MUJOCO_GL} max_tasks=${EVAL_MAX_TASKS:-all} max_eps_per_task=${EVAL_MAX_EPISODES_PER_TASK:-all} plus_ids=${PLUS_CAMERA_IDS_JSON}"
 
   if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
-    CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
-      "${COMMON_EVAL_ARGS[@]}" --offline-smoke --smoke-steps 8
+    CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+      "${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --offline-smoke --smoke-steps 8
   elif [ -n "${LIBERO_MASTER_ROOT:-}" ] || [ -n "${LIBERO_PLUS_ROOT:-}" ]; then
     # Separate processes per benchmark installation so ordinary LIBERO-master & LIBERO-plus-main never collide!
     IFS=',' read -r -a CELL_LIST <<< "${EVAL_CELLS}"
@@ -412,25 +516,27 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
         CELL_CFG="${WORK_ROOT}/libero_cfg_master"
       fi
       [ -s "${CELL_CFG}/config.yaml" ] || fatal "No LIBERO config for cell ${cell} at ${CELL_CFG}/config.yaml"
-      CELL_ARGS=("${COMMON_EVAL_ARGS[@]}" --cells "${cell}")
+      CELL_ARGS=("${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --cells "${cell}")
+      echo "[$(date -u +%FT%TZ)] Eval cell ${cell}: LIBERO root ${CELL_ROOT:-<env>} cfg ${CELL_CFG}"
       if [ -n "${CELL_ROOT}" ]; then
         CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}")
-        CUDA_VISIBLE_DEVICES=0 PYTHONPATH="${CELL_ROOT}:${PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
+        CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${CELL_ROOT}:${EVAL_CLIENT_PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
           LIBERO_CONFIG_PATH="${CELL_CFG}" \
           "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       else
-        CUDA_VISIBLE_DEVICES=0 LIBERO_CONFIG_PATH="${CELL_CFG}" \
+        CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" LIBERO_CONFIG_PATH="${CELL_CFG}" \
           "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       fi
     done
   else
-    CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
-      "${COMMON_EVAL_ARGS[@]}" --cells "${EVAL_CELLS}"
+    CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+      "${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --cells "${EVAL_CELLS}"
   fi
 
-  if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ] && command -v gcloud >/dev/null 2>&1; then
-    gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/eval" || fatal "Eval upload to ${GCS_OUT_PREFIX}/eval failed"
-    gcloud storage ls "${GCS_OUT_PREFIX}/eval/" >/dev/null || fatal "Eval upload verification failed"
+  if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
+    command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH (set SKIP_GCS_UPLOAD=1 for local tests)"
+    gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/" || fatal "Eval upload to ${GCS_OUT_PREFIX}/eval failed"
+    gcloud storage ls "${GCS_OUT_PREFIX}/eval/eval_summary.json" >/dev/null || fatal "Eval upload verification failed"
   fi
 fi
 

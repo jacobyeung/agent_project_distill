@@ -23,6 +23,7 @@ import ast
 import json
 import os
 import socket
+import subprocess
 from pathlib import Path
 from typing import Dict
 
@@ -521,7 +522,14 @@ def test_closed_loop_step_smoke_action_exit_causality_deltanet_and_ep_f1_calibra
     opt_src.step()
     pol_src.s2.optimizer_steps = 1
     pol_src.s2.record_trained_subsystems_delta(pre_ck, is_dist=False, device=torch.device("cpu"))
-    pol_src.export_consolidated_bundle(bundle_dir, is_dist=False, sharding="none", rank=0, optimizer_steps=1)
+    exp_info = pol_src.export_consolidated_bundle(bundle_dir, is_dist=False, sharding="none", rank=0, optimizer_steps=1)
+    # Explicit DA3-metric + on-disk storage dtype in model_config.json / nav_bridge_config.json / export info.
+    mcfg_x = json.loads((bundle_dir / "model_config.json").read_text(encoding="utf-8"))
+    bcfg_x = json.loads((bundle_dir / "nav_bridge_config.json").read_text(encoding="utf-8"))
+    for d in (mcfg_x, bcfg_x, exp_info):
+        assert d["da3_metric_exported"] is False
+        assert d["weight_storage_dtype"] == "float32"
+        assert set(d["weight_storage_dtype_counts"]) == {"float32"}
 
     # Auto-detect & cold-load via `load_any_nav_policy_bundle` with explicit action_exit_layer=24
     policy, meta = load_any_nav_policy_bundle(
@@ -712,6 +720,32 @@ def test_train_nav_vla_cli_spatial_v2_bundle_smoke() -> None:
     assert summary["cold_reload_receipt"]["logits_max_abs_diff"] < 1e-5
     assert summary["cold_reload_receipt"]["stop_max_abs_diff"] < 1e-5
     assert summary["cold_reload_receipt"]["polar_max_abs_diff"] < 1e-5
+    # Compute dtype (reload/parity) vs on-disk storage dtype (FP32 master weights) are reported separately.
+    rcpt = summary["cold_reload_receipt"]
+    assert rcpt["export_dtype"] == "torch.float32" and rcpt["compute_dtype"] == "float32"
+    assert rcpt["weight_storage_dtype"] == "float32" and rcpt["da3_metric_exported"] is False
+    mcfg_cli = json.loads((out_dir / "final_bundle" / "model_config.json").read_text(encoding="utf-8"))
+    assert mcfg_cli["da3_metric_exported"] is False and mcfg_cli["weight_storage_dtype"] == "float32"
+
+
+def test_safetensors_storage_dtype_summary_and_nav_launcher_freeze_default(tmp_path: Path) -> None:
+    from safetensors.torch import save_file
+
+    from spatial_v2_nav_bridge import safetensors_storage_dtypes, stamp_export_metadata, summarize_storage_dtype
+
+    save_file({"a": torch.zeros(2, dtype=torch.float32), "b": torch.zeros(3, dtype=torch.bfloat16)},
+              str(tmp_path / "model_consolidated.safetensors"))
+    counts = safetensors_storage_dtypes(tmp_path / "model_consolidated.safetensors")
+    assert counts == {"float32": 1, "bfloat16": 1} and summarize_storage_dtype(counts) == "mixed"
+    assert summarize_storage_dtype({"float32": 5}) == "float32"
+    (tmp_path / "model_config.json").write_text(json.dumps({"keep": 1}), encoding="utf-8")
+    meta = stamp_export_metadata(tmp_path, compute_dtype="torch.bfloat16")
+    cfg = json.loads((tmp_path / "model_config.json").read_text(encoding="utf-8"))
+    assert cfg["keep"] == 1 and cfg["da3_metric_exported"] is False and cfg["weight_storage_dtype"] == "mixed"
+    assert meta["compute_dtype"] == "bfloat16"
+    launcher = Path(__file__).resolve().parent / "orchard_nav_s2_launch.sh"
+    assert subprocess.run(["bash", "-n", str(launcher)], check=False).returncode == 0
+    assert 'FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-1}"' in launcher.read_text(encoding="utf-8")
 
 
 def test_eval_refuses_qa_only_and_untrained_nav_bundles() -> None:

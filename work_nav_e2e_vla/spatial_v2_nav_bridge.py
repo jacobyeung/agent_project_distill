@@ -24,7 +24,7 @@ import json
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -1336,6 +1336,10 @@ class SpatialV2NavPolicy(nn.Module):
         if isinstance(bridge_cfg.get("da3_size_hw"), tuple):
             bridge_cfg["da3_size_hw"] = list(bridge_cfg["da3_size_hw"])
         bridge_cfg["requires_teacher_files"] = False
+        # Explicit DA3-metric + storage-dtype provenance (FP32 master weights on disk; BF16 is only a compute dtype).
+        storage_meta = stamp_export_metadata(out_dir)
+        bridge_cfg.update(storage_meta)
+        export_info.update(storage_meta)
         (out_dir / "nav_bridge_config.json").write_text(json.dumps(bridge_cfg, indent=2) + "\n", encoding="utf-8")
 
         if isinstance(self.tokenizer, _SurrogateHashTokenizer):
@@ -1350,6 +1354,60 @@ class SpatialV2NavPolicy(nn.Module):
         export_info["weights_bytes"] = weights_p.stat().st_size if weights_p.is_file() else 0
         export_info["bridge_config_path"] = str(out_dir / "nav_bridge_config.json")
         return export_info
+
+
+_SAFETENSORS_DTYPE_NAMES = {
+    "F64": "float64", "F32": "float32", "F16": "float16", "BF16": "bfloat16",
+    "I64": "int64", "I32": "int32", "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool",
+}
+
+
+def safetensors_storage_dtypes(weights_path: str | Path) -> Dict[str, int]:
+    """Tensor count per on-disk dtype from a `.safetensors` header (reads the header only, no tensor data)."""
+    with Path(weights_path).open("rb") as fh:
+        n = int.from_bytes(fh.read(8), "little")
+        header = json.loads(fh.read(n).decode("utf-8"))
+    counts: Dict[str, int] = {}
+    for k, v in header.items():
+        if k == "__metadata__" or not isinstance(v, dict):
+            continue
+        name = _SAFETENSORS_DTYPE_NAMES.get(str(v.get("dtype")), str(v.get("dtype")).lower())
+        counts[name] = counts.get(name, 0) + 1
+    return counts
+
+
+def summarize_storage_dtype(counts: Mapping[str, int]) -> str:
+    """`"float32"` when every tensor shares one dtype, else `"mixed"` (the per-dtype counts sit beside it)."""
+    names = [k for k, v in counts.items() if v > 0]
+    return names[0] if len(names) == 1 else ("mixed" if names else "unknown")
+
+
+def stamp_export_metadata(bundle_dir: str | Path, compute_dtype: Optional[str] = None) -> Dict[str, Any]:
+    """Write explicit `da3_metric_exported=False` and the on-disk `weight_storage_dtype` into `model_config.json`.
+
+    `weight_storage_dtype` is what `model_consolidated.safetensors` stores (FP32 master weights -> `"float32"`);
+    `compute_dtype` is the dtype a reload casts to for inference/parity (BF16 on CUDA). The loader reads config fields
+    by name and verifies only the weights sha256, so the added keys change no load path.
+    """
+    bdir = Path(bundle_dir)
+    mcfg_p = bdir / "model_config.json"
+    manifest_p = bdir / "dtype_manifest.json"
+    weights_name = "model_consolidated.safetensors"
+    if manifest_p.is_file():
+        weights_name = str(json.loads(manifest_p.read_text(encoding="utf-8")).get("weights_file", weights_name))
+    counts = safetensors_storage_dtypes(bdir / weights_name)
+    meta: Dict[str, Any] = {
+        "da3_metric_exported": False,
+        "weight_storage_dtype": summarize_storage_dtype(counts),
+        "weight_storage_dtype_counts": counts,
+    }
+    if compute_dtype is not None:
+        meta["compute_dtype"] = str(compute_dtype).replace("torch.", "")
+    if mcfg_p.is_file():
+        mcfg = json.loads(mcfg_p.read_text(encoding="utf-8"))
+        mcfg.update(meta)
+        mcfg_p.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+    return meta
 
 
 def update_bundle_stop_threshold(bundle_dir: str | Path, stop_threshold: float) -> Path:

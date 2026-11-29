@@ -34,7 +34,11 @@ case "${SEED}" in ''|*[!0-9]*) echo "FATAL: SEED must be an integer, got '${SEED
 
 NGPUS="${NGPUS:-4}"
 EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
-FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-0}"
+# Frozen base Qwen3.5 ViT + merger, matching Stage-3 (the bridge also freezes them whenever the loaded Spatial-V2 bundle
+# says freeze_qwen_vision=true, so FREEZE_QWEN_VISION=0 cannot unfreeze such a bundle). The freeze covers only
+# `lm.model.visual` (ViT blocks + Qwen merger); the Vision LoRA adapters inside it, the LM LoRA, the Spatial-V2
+# geometry/slot projectors into the LM and the nav head stay trainable.
+FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-1}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"      # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
 HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
