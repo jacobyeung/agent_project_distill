@@ -8,7 +8,7 @@ This smoke hardware-verifies real Orchard MuJoCo EGL + `e_lb`/`e_sv` IPC + BOTH 
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch pre-existing `preempt` jobs `174491`/`174492`).
-   - Run `ORCH_SUBMIT_DRY_RUN=1` first, verify `GCS_CODE_TAR` is `gs://cmu-gpucloud-jjyeung/vla_libero/code/vla_libero_s2_code_v1.tar.zst` (`sha256 156de8ad...`) and `GCS_EXTRA_CODE_TAR` is `spatial_v2_code_s3_v11.tar.zst`, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
+   - Run `ORCH_SUBMIT_DRY_RUN=1` first, verify `GCS_CODE_TAR` is `gs://cmu-gpucloud-jjyeung/vla_libero/code/vla_libero_s2_code_v1.tar.zst` (`sha256 2f1098cc...`) and `GCS_EXTRA_CODE_TAR` is `spatial_v2_code_s3_v11.tar.zst`, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
      ```bash
      ssh orchard 'export EVAL_ONLY_BUNDLE_GCS=gs://cmu-gpucloud-jjyeung/vla_libero/spatial_v2/s4_vla2_smoke20_r5/vla_consolidated_bundle \
        EVAL_CELLS=libero_spatial:1,plus_camera:libero_spatial \

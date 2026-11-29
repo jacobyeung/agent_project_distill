@@ -748,6 +748,38 @@ def test_safetensors_storage_dtype_summary_and_nav_launcher_freeze_default(tmp_p
     assert 'FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-1}"' in launcher.read_text(encoding="utf-8")
 
 
+def test_stamp_export_metadata_refuses_da3_metric_tensors_and_launcher_freeze_flag_fails_closed(tmp_path: Path) -> None:
+    """`stamp_export_metadata` self-verifies the weights header before writing `da3_metric_exported=False`;
+    `FREEZE_QWEN_VISION` accepts only 0 or 1."""
+    from safetensors.torch import save_file
+
+    from spatial_v2_nav_bridge import safetensors_tensor_names, stamp_export_metadata
+
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    save_file({"geometric.w": torch.zeros(2), "lm.symmetric_proj.b": torch.zeros(1), "metric_scale": torch.zeros(1)},
+              str(ok / "model_consolidated.safetensors"))
+    (ok / "model_config.json").write_text(json.dumps({"keep": 1}), encoding="utf-8")
+    assert sorted(safetensors_tensor_names(ok / "model_consolidated.safetensors")) == [
+        "geometric.w", "lm.symmetric_proj.b", "metric_scale"]
+    assert stamp_export_metadata(ok)["da3_metric_exported"] is False
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    save_file({"a": torch.zeros(1), "da3.da3_metric.head.weight": torch.zeros(1), "DA3_METRIC_scale": torch.zeros(1)},
+              str(bad / "model_consolidated.safetensors"))
+    (bad / "model_config.json").write_text(json.dumps({"keep": 1}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="2 DA3 metric-head tensors"):
+        stamp_export_metadata(bad)
+    assert json.loads((bad / "model_config.json").read_text(encoding="utf-8")) == {"keep": 1}  # nothing written
+
+    launcher = Path(__file__).resolve().parent / "orchard_nav_s2_launch.sh"
+    assert subprocess.run(["bash", "-n", str(launcher)], check=False).returncode == 0
+    for val in ("true", "yes", "2", " 1", "on"):
+        env = {**os.environ, "FREEZE_QWEN_VISION": val, "WORK_ROOT": str(tmp_path / "w"), "SLURM_JOB_ID": "t"}
+        r = subprocess.run(["bash", str(launcher)], env=env, capture_output=True, text=True, timeout=60, check=False)
+        assert r.returncode == 2 and "FREEZE_QWEN_VISION must be 0 or 1" in r.stderr, (val, r.stderr[-500:])
+
+
 def test_eval_refuses_qa_only_and_untrained_nav_bundles() -> None:
     """Eval loaders FAIL CLOSED on QA-only bundles and untrained nav heads unless allow_untrained_nav_head=True."""
     base_dir = ARTIFACT_DIR / "eval_refusal_bundles"

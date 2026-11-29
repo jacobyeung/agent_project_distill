@@ -73,7 +73,7 @@ def verify_single_checkpoint_bundle(bundle_dir: Path) -> Dict[str, Any]:
     cfg: Dict[str, Any] = {}
     if configs:
         cfg = json.loads((bundle_dir / configs[0]).read_text(encoding="utf-8"))
-    metric_names = [n for n in safetensors_tensor_names(bundle_dir / weights[0]) if "metric" in n.lower()] if len(weights) == 1 else []
+    metric_names = [n for n in safetensors_tensor_names(bundle_dir / weights[0]) if "da3_metric" in n.lower()] if len(weights) == 1 else []
     receipt = {
         "model_weight_files": weights,
         "config_files": configs,
@@ -105,13 +105,16 @@ def main() -> None:
     proto = _claim_protocol_stdout()
     t0 = time.time()
     try:
+        bundle_dir = Path(args.bundle_dir)
+        ckpt = verify_single_checkpoint_bundle(bundle_dir)
+        if not ckpt["single_checkpoint_verified"]:  # fail before the model-stack imports and the 43 GB load
+            raise RuntimeError(f"single checkpoint not verified for {bundle_dir}: {json.dumps(ckpt)}")
+
         import numpy as np
         import torch
 
         import eval_spatial_v2_libero as ev
 
-        bundle_dir = Path(args.bundle_dir)
-        ckpt = verify_single_checkpoint_bundle(bundle_dir)
         kw: Dict[str, Any] = {}
         if args.pos_scale_m is not None:
             kw["pos_scale_m"] = float(args.pos_scale_m)

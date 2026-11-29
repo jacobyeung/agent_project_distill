@@ -1376,6 +1376,14 @@ def safetensors_storage_dtypes(weights_path: str | Path) -> Dict[str, int]:
     return counts
 
 
+def safetensors_tensor_names(weights_path: str | Path) -> List[str]:
+    """Tensor names from a `.safetensors` header (reads the header only, no tensor data)."""
+    with Path(weights_path).open("rb") as fh:
+        n = int.from_bytes(fh.read(8), "little")
+        header = json.loads(fh.read(n).decode("utf-8"))
+    return [k for k in header if k != "__metadata__"]
+
+
 def summarize_storage_dtype(counts: Mapping[str, int]) -> str:
     """`"float32"` when every tensor shares one dtype, else `"mixed"` (the per-dtype counts sit beside it)."""
     names = [k for k, v in counts.items() if v > 0]
@@ -1396,6 +1404,12 @@ def stamp_export_metadata(bundle_dir: str | Path, compute_dtype: Optional[str] =
     if manifest_p.is_file():
         weights_name = str(json.loads(manifest_p.read_text(encoding="utf-8")).get("weights_file", weights_name))
     counts = safetensors_storage_dtypes(bdir / weights_name)
+    metric_keys = [k for k in safetensors_tensor_names(bdir / weights_name) if "da3_metric" in k.lower()]
+    if metric_keys:
+        raise RuntimeError(
+            f"{weights_name} carries {len(metric_keys)} DA3 metric-head tensors (e.g. {metric_keys[:3]}); "
+            "refusing to stamp da3_metric_exported=False"
+        )
     meta: Dict[str, Any] = {
         "da3_metric_exported": False,
         "weight_storage_dtype": summarize_storage_dtype(counts),

@@ -242,6 +242,45 @@ print(f'[preflight] OK {mods} torch={torch.__version__} transformers={transforme
 " || fatal "Import preflight failed (PYTHONPATH=${PYTHONPATH})"
 fi
 
+# 2c. Split-env eval client (e_lb): renderer default, client PYTHONPATH and a ~5 s import preflight. Eval-only runs
+#     the preflight here, before the 43 GB bundle download; training runs call it again (no-op once done) in section 8.
+orch_gl_default() {  # kit vl_env.sh sim_env: MUJOCO_GL from st/gl (whitespace stripped), else egl
+  local g
+  g="$(tr -d '[:space:]' < "${ORCHARD_PROJECT}/st/gl" 2>/dev/null || true)"
+  echo "${g:-egl}"
+}
+EVAL_HOME="${WORK_ROOT}/fake_home"  # robosuite/LIBERO/NVIDIA GL never touch the real ~/ (.libero, .cache, .nv)
+EVAL_CLIENT_PYTHONPATH="${PYTHONPATH}"
+SPLIT_EVAL_ENV=0
+if [ "$(readlink -f "${EVAL_PYTHON_BIN}")" != "$(readlink -f "${PYTHON_BIN}")" ]; then
+  SPLIT_EVAL_ENV=1
+  KIT_SHIMS="${ORCHARD_LIBERO_ROOT}/kit/shims"
+  EVAL_CLIENT_PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}"
+  if [ -d "${KIT_SHIMS}" ] && [ "${EVAL_KIT_SHIMS:-1}" = "1" ]; then EVAL_CLIENT_PYTHONPATH="${KIT_SHIMS}:${EVAL_CLIENT_PYTHONPATH}"; fi
+fi
+EVAL_CLIENT_PREFLIGHT_DONE=0
+eval_client_preflight() {
+  [ "${SPLIT_EVAL_ENV}" = "1" ] || return 0
+  [ "${EVAL_CLIENT_PREFLIGHT_DONE}" = "1" ] && return 0
+  [ -x "${EVAL_PYTHON_BIN}" ] || fatal "EVAL_PYTHON_BIN not executable: ${EVAL_PYTHON_BIN}"
+  mkdir -p "${EVAL_HOME}" "${CACHE_ROOT}/mesa" "${CACHE_ROOT}/nv_glcache"
+  (
+    export MUJOCO_GL="${MUJOCO_GL:-$(orch_gl_default)}"
+    export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-${MUJOCO_GL}}"
+    if [ -d "${ORCHARD_PROJECT}/osmesa/lib" ]; then export LD_LIBRARY_PATH="${ORCHARD_PROJECT}/osmesa/lib:${LD_LIBRARY_PATH:-}"; fi
+    export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa" __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nv_glcache" PYTHONNOUSERSITE=1
+    HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B -c "
+import importlib, sys
+for m in ('numpy', 'torch', 'mujoco', 'robosuite', 'bddl', 'libero_contact_dataset', 'eval_spatial_v2_libero'):
+    importlib.import_module(m)
+import mujoco, robosuite, torch
+print(f'[preflight] eval client OK python={sys.version.split()[0]} torch={torch.__version__} mujoco={mujoco.__version__} robosuite={robosuite.__version__}')
+"
+  ) || fatal "Eval client import preflight failed under ${EVAL_PYTHON_BIN}"
+  EVAL_CLIENT_PREFLIGHT_DONE=1
+}
+if [ "${EVAL_ONLY}" = "1" ]; then eval_client_preflight; fi
+
 # 3. Stage sealed Spatial-V2 single-checkpoint bundle from GCS into /tmp (eval-only: the exported Stage-4 bundle)
 verify_eval_bundle() {
   local d="$1" f
@@ -442,14 +481,14 @@ if [ "${RUN_EVAL}" = "1" ] && [ "${EVAL_ONLY}" = "1" ] && [ ! -d "${EXPORT_BUNDL
 fi
 if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   # Renderer + zero /home writes for the simulator (kit vl_env.sh sim_env: MUJOCO_GL from st/gl, else egl).
-  ORCH_GL_DEFAULT="$(cat "${ORCHARD_PROJECT}/st/gl" 2>/dev/null || echo egl)"
+  ORCH_GL_DEFAULT="$(orch_gl_default)"
+  ORCH_GL_DEFAULT="${ORCH_GL_DEFAULT:-egl}"
   export MUJOCO_GL="${MUJOCO_GL:-${ORCH_GL_DEFAULT}}"
   export PYOPENGL_PLATFORM="${PYOPENGL_PLATFORM:-${MUJOCO_GL}}"
   if [ -d "${ORCHARD_PROJECT}/osmesa/lib" ]; then export LD_LIBRARY_PATH="${ORCHARD_PROJECT}/osmesa/lib:${LD_LIBRARY_PATH:-}"; fi
   export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa"
   export __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nv_glcache"
   export PYTHONNOUSERSITE=1
-  EVAL_HOME="${WORK_ROOT}/fake_home"  # robosuite/LIBERO/NVIDIA GL never touch the real ~/ (.libero, .cache, .nv)
   mkdir -p "${MESA_SHADER_CACHE_DIR}" "${__GL_SHADER_DISK_CACHE_PATH}" "${EVAL_HOME}"
 
   COMMON_EVAL_ARGS=(
@@ -481,21 +520,10 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   # Split envs: the policy worker gets the training PYTHONPATH (spatial_v2, work_vla_libero_s2, DA3 src + deps);
   # the e_lb client gets only kit shims + the cell's LIBERO root + code root (no DA3 deps shadowing e_lb packages).
   POLICY_ARGS=()
-  EVAL_CLIENT_PYTHONPATH="${PYTHONPATH}"
-  if [ "$(readlink -f "${EVAL_PYTHON_BIN}")" != "$(readlink -f "${PYTHON_BIN}")" ]; then
-    [ -x "${EVAL_PYTHON_BIN}" ] || fatal "EVAL_PYTHON_BIN not executable: ${EVAL_PYTHON_BIN}"
+  if [ "${SPLIT_EVAL_ENV}" = "1" ]; then
     POLICY_ARGS=(--policy-python "${PYTHON_BIN}" --policy-pythonpath "${PYTHONPATH}")
-    KIT_SHIMS="${ORCHARD_LIBERO_ROOT}/kit/shims"
-    EVAL_CLIENT_PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}"
-    if [ -d "${KIT_SHIMS}" ] && [ "${EVAL_KIT_SHIMS:-1}" = "1" ]; then EVAL_CLIENT_PYTHONPATH="${KIT_SHIMS}:${EVAL_CLIENT_PYTHONPATH}"; fi
     echo "[$(date -u +%FT%TZ)] Split-env eval: client ${EVAL_PYTHON_BIN} (PYTHONPATH=<cell root>:${EVAL_CLIENT_PYTHONPATH}), policy worker ${PYTHON_BIN}"
-    HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B -c "
-import importlib, sys
-for m in ('numpy', 'torch', 'mujoco', 'robosuite', 'bddl', 'libero_contact_dataset', 'eval_spatial_v2_libero'):
-    importlib.import_module(m)
-import mujoco, robosuite, torch
-print(f'[preflight] eval client OK python={sys.version.split()[0]} torch={torch.__version__} mujoco={mujoco.__version__} robosuite={robosuite.__version__}')
-" || fatal "Eval client import preflight failed under ${EVAL_PYTHON_BIN}"
+    eval_client_preflight
   fi
   echo "[$(date -u +%FT%TZ)] Eval: cells=${EVAL_CELLS} MUJOCO_GL=${MUJOCO_GL} max_tasks=${EVAL_MAX_TASKS:-all} max_eps_per_task=${EVAL_MAX_EPISODES_PER_TASK:-all} plus_ids=${PLUS_CAMERA_IDS_JSON}"
 
@@ -535,8 +563,11 @@ print(f'[preflight] eval client OK python={sys.version.split()[0]} torch={torch.
 
   if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
     command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH (set SKIP_GCS_UPLOAD=1 for local tests)"
-    gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/" || fatal "Eval upload to ${GCS_OUT_PREFIX}/eval failed"
-    gcloud storage ls "${GCS_OUT_PREFIX}/eval/eval_summary.json" >/dev/null || fatal "Eval upload verification failed"
+    GCS_EVAL_URI="${GCS_OUT_PREFIX%/}"
+    GCS_EVAL_URI="${GCS_EVAL_URI%/eval}/eval"  # a prefix that already ends in /eval never double-nests eval/eval/
+    [ -s "${EVAL_DIR}/eval_summary.json" ] || fatal "No ${EVAL_DIR}/eval_summary.json to upload"
+    gcloud storage cp -r "${EVAL_DIR}"/* "${GCS_EVAL_URI}/" || fatal "Eval upload to ${GCS_EVAL_URI}/ failed"
+    gcloud storage ls "${GCS_EVAL_URI}/eval_summary.json" >/dev/null || fatal "Eval upload verification failed (${GCS_EVAL_URI}/eval_summary.json)"
   fi
 fi
 

@@ -33,6 +33,7 @@ import socket
 import sys
 import textwrap
 from pathlib import Path
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -1611,12 +1612,14 @@ op="$1"; shift
 case "${op}" in
   cp)
     [ "$1" = -r ] && shift
-    src="$1"; dst="$2"
-    [[ "${src}" == gs://* ]] && src="$(map "${src}")"
+    dst="${@: -1}"; srcs=("${@:1:$#-1}")
     [[ "${dst}" == gs://* ]] && dst="$(map "${dst}")"
     [[ "${dst}" == */ ]] && mkdir -p "${dst}"
     mkdir -p "$(dirname "${dst%/}")"
-    cp -r ${src} "${dst}" ;;
+    for src in "${srcs[@]}"; do
+      [[ "${src}" == gs://* ]] && src="$(map "${src}")"
+      cp -r ${src} "${dst}"
+    done ;;
   du)
     [ "$1" = -s ] && shift
     d="$(map "$1")"
@@ -1637,7 +1640,8 @@ exit 0
 """
 
 
-def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool):
+def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool, env_over: Optional[Dict[str, str]] = None,
+                            env_drop: Tuple[str, ...] = (), py_lb_body: Optional[str] = None, st_gl: Optional[str] = None):
     import subprocess
 
     fake = tmp_path / "fake"
@@ -1649,6 +1653,8 @@ def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool):
     for f in (py_sv, py_lb):
         f.write_text(_FAKE_PY)
         f.chmod(0o755)
+    if py_lb_body is not None:
+        py_lb.write_text(py_lb_body)
     # Fake GCS bundle (consolidated layout + aligner + tokenizer/)
     gb = fake / "gcs" / "bkt" / "vla" / "s4_smoke" / "vla_consolidated_bundle"
     (gb / "tokenizer").mkdir(parents=True)
@@ -1663,6 +1669,9 @@ def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool):
         (proj / "cfg" / kind).mkdir(parents=True)
         (proj / "cfg" / kind / "config.yaml").write_text(f"bddl_files: /x/{kind}/bddl\ninit_states: /x/{kind}/init\n")
     (proj / "kit" / "shims").mkdir(parents=True)
+    if st_gl is not None:
+        (proj / "st").mkdir(parents=True)
+        (proj / "st" / "gl").write_text(st_gl)
     if with_plus_ids:
         (proj / "kit" / "plus_camera_ids.json").write_text(json.dumps({"ids": {"libero_spatial": list(range(376))}}))
     for d in ("da3_src", "da3_deps", "gcloud_cfg"):
@@ -1683,6 +1692,9 @@ def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool):
     }
     for k in ("GCS_LIVE_LOG_URI", "SLURM_JOB_ID", "GCS_SEALED_BUNDLE", "GCS_LIBERO_TAR", "SYNTHETIC_SMOKE", "RUN_ID",
               "PYTHONPATH", "PLUS_CAMERA_IDS_JSON", "LIBERO_MASTER_ROOT", "LIBERO_PLUS_ROOT"):
+        env.pop(k, None)
+    env.update(env_over or {})
+    for k in env_drop:
         env.pop(k, None)
     res = subprocess.run(["bash", str(THIS_DIR / "orchard_vla_libero_s2_launch.sh")], env=env, capture_output=True,
                          text=True, check=False, timeout=300)
@@ -1727,3 +1739,96 @@ def test_orchard_launcher_eval_only_bundle_split_env_dry_run(tmp_path: Path):
     assert res2.returncode != 0 and "requests plus_camera" in res2.stderr
     assert "eval_spatial_v2_libero.py" not in (f2["py_log"].read_text() if f2["py_log"].is_file() else "")
 
+
+
+
+# ---------------------------------------------------------------------------
+# Neon audit #3: worker DA3-metric key match + fail-fast, launcher preflight order / GL default / eval upload
+# ---------------------------------------------------------------------------
+
+
+def _write_header_only_safetensors(path: Path, names) -> None:
+    hdr = {n: {"dtype": "F32", "shape": [1], "data_offsets": [4 * i, 4 * i + 4]} for i, n in enumerate(names)}
+    hdr["__metadata__"] = {"format": "pt"}
+    raw = json.dumps(hdr).encode("utf-8")
+    path.write_bytes(len(raw).to_bytes(8, "little") + raw + b"\0" * (4 * len(names)))
+
+
+def test_libero_worker_da3_metric_key_match_and_fail_fast_before_model_load(tmp_path: Path, monkeypatch):
+    import io
+    import types
+
+    import libero_policy_worker as worker
+
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    _write_header_only_safetensors(ok / "model_consolidated.safetensors", ["geometric_head.w", "lm.symmetric.b", "metric_scale"])
+    (ok / "model_config.json").write_text("{}")
+    r = worker.verify_single_checkpoint_bundle(ok)
+    assert r["da3_metric_tensor_count"] == 0 and r["da3_metric_exported"] is False and r["single_checkpoint_verified"] is True
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    _write_header_only_safetensors(bad / "model_consolidated.safetensors", ["a", "da3.DA3_METRIC_head.w"])
+    (bad / "model_config.json").write_text("{}")
+    r = worker.verify_single_checkpoint_bundle(bad)
+    assert r["da3_metric_tensor_count"] == 1 and r["da3_metric_exported"] is True and r["single_checkpoint_verified"] is False
+
+    # main(): an unverified bundle is rejected before the model stack is imported or SpatialV2LiberoPolicy is built.
+    built = []
+    stub = types.ModuleType("eval_spatial_v2_libero")
+
+    class _NeverLoad:
+        def __init__(self, **kw):
+            built.append(kw)
+            raise AssertionError("model load must not start for an unverified bundle")
+
+    stub.SpatialV2LiberoPolicy = _NeverLoad
+    stub.resolve_device = lambda d: d
+    stub.resolve_dtype = lambda d: d
+    monkeypatch.setitem(sys.modules, "eval_spatial_v2_libero", stub)
+    for bdir, why in ((bad, '"da3_metric_exported": true'), (tmp_path / "missing", '"model_weight_files": []')):
+        bdir.mkdir(exist_ok=True)
+        proto = io.StringIO()
+        monkeypatch.setattr(worker, "_claim_protocol_stdout", lambda: proto)
+        monkeypatch.setattr(sys, "argv", ["libero_policy_worker.py", "--bundle-dir", str(bdir), "--device", "cpu"])
+        with pytest.raises(SystemExit) as ei:
+            worker.main()
+        assert ei.value.code == 2 and built == []
+        msg = json.loads(proto.getvalue().strip()[len(worker.IPC_PREFIX):])
+        assert msg["ready"] is False and "single checkpoint not verified" in msg["error"] and why in msg["error"]
+
+
+_FAILING_LB_PY = r"""#!/usr/bin/env bash
+{ echo "ARGV $*"; echo "ENV PYTHONPATH=${PYTHONPATH:-}"; } >> "${FAKE_PY_LOG}"
+exit 3
+"""
+
+
+def test_orchard_launcher_client_preflight_before_bundle_pull_gl_default_and_single_eval_prefix(tmp_path: Path):
+    # 1. A broken e_lb env fails before the 43 GB bundle download.
+    res, _, f = _run_eval_only_launcher(tmp_path / "pf", with_plus_ids=True, py_lb_body=_FAILING_LB_PY)
+    assert res.returncode != 0 and "Eval client import preflight failed" in res.stderr, res.stderr[-2000:]
+    glog = f["gcloud_log"].read_text() if f["gcloud_log"].is_file() else ""
+    assert "vla_consolidated_bundle" not in glog, glog
+    # 2. Passing run: the client preflight runs once, before the bundle pull (one shared log orders both fakes).
+    shared = tmp_path / "ord" / "fake" / "gcloud.log"
+    res, _, f = _run_eval_only_launcher(tmp_path / "ord", with_plus_ids=True, env_over={"FAKE_PY_LOG": str(shared)})
+    assert res.returncode == 0, res.stderr[-3000:]
+    lines = shared.read_text().splitlines()
+    pre = [i for i, ln in enumerate(lines) if "eval client OK" in ln]
+    pull = [i for i, ln in enumerate(lines) if "storage cp -r gs://bkt/vla/s4_smoke/vla_consolidated_bundle/*" in ln]
+    assert len(pre) == 1 and len(pull) == 1 and pre[0] < pull[0], lines
+    # 3. Empty / whitespace-only st/gl falls back to egl; a real value is whitespace-stripped.
+    for gl, want in (("", "egl"), ("  \n", "egl"), ("osmesa\n", "osmesa")):
+        res, _, f = _run_eval_only_launcher(tmp_path / f"gl{len(gl)}{want}", with_plus_ids=True, st_gl=gl,
+                                            env_drop=("MUJOCO_GL", "PYOPENGL_PLATFORM"))
+        assert res.returncode == 0, res.stderr[-3000:]
+        envs = [ln for ln in f["py_log"].read_text().splitlines() if ln.startswith("ENV ")]
+        assert envs and all(f"MUJOCO_GL={want} " in e and f"PYOPENGL_PLATFORM={want}" in e for e in envs), envs
+        assert f"MUJOCO_GL={want}" in res.stdout
+    # 4. A GCS_OUT_PREFIX that already ends in /eval never double-nests eval/eval/.
+    for pref, root in (("gs://bkt/out/eo2/eval/", "eo2"), ("gs://bkt/out/eo3/eval", "eo3"), ("gs://bkt/out/eo4/", "eo4")):
+        res, _, f = _run_eval_only_launcher(tmp_path / root, with_plus_ids=True, env_over={"GCS_OUT_PREFIX": pref})
+        assert res.returncode == 0, res.stderr[-3000:]
+        out = f["gcs"] / "bkt" / "out" / root
+        assert (out / "eval" / "eval_summary.json").is_file() and not (out / "eval" / "eval").exists()

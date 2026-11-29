@@ -238,14 +238,38 @@ _WORD_NUMS = {
 }
 
 
+_OPEN_TAG_RE = re.compile(r"<(?:MCQ_)?answer>", re.IGNORECASE)
+_LEADING_OPEN_TAG_RE = re.compile(r"^(?:<(?:MCQ_)?answer>\s*)+", re.IGNORECASE)
+_CLOSE_TAGS = ("</answer>", "</mcq_answer>")
+
+
+def _strip_partial_close_tag(t: str) -> str:
+    """Drop a closing tag cut off at end-of-string by the token cap: `B</ans` -> `B`, `B</MCQ_a` -> `B`, `B<` -> `B`."""
+    low = t.lower()
+    for k in range(min(len(low), max(len(c) for c in _CLOSE_TAGS) - 1), 0, -1):
+        if any(c.startswith(low[-k:]) for c in _CLOSE_TAGS if k < len(c)):
+            return t[:-k]
+    return t
+
+
 def _answer_segment(text: str) -> str:
-    """Strip reasoning blocks and return the explicit `<answer>` payload when present."""
+    """Strip reasoning blocks and return the innermost last `<answer>` payload when present.
+
+    Closed tags: the last `<answer>...</answer>` match, cut after its innermost opening tag, so a prefilled
+    `<answer>` followed by the model's own `<answer>B</answer>` (or `<answer>Preamble <answer>C</answer>`) parses
+    as `B` (`C`). Unclosed output that starts with an opening tag (answer prefill stopped by EOS / the token cap):
+    the text after the last opening tag, minus a closing tag cut off mid-tag (`<answer>B</ans` -> `B`). Text that
+    neither closes a tag nor starts with one is returned unchanged (stripped).
+    """
     t = _THINK_RE.sub(" ", str(text or ""))
     m = _TAG_RE.findall(t)
     if m:
-        return m[-1].strip()
-    # Answer-prefilled generation that stopped (EOS / cap) before the closing tag: "<answer>B" -> "B".
-    return re.sub(r"^<(?:MCQ_)?answer>\s*", "", t.strip(), count=1, flags=re.IGNORECASE).strip()
+        return _OPEN_TAG_RE.split(m[-1])[-1].strip()
+    t = t.strip()
+    if not _LEADING_OPEN_TAG_RE.match(t):
+        return t
+    t = _OPEN_TAG_RE.split(_LEADING_OPEN_TAG_RE.sub("", t, count=1))[-1]
+    return _strip_partial_close_tag(t.rstrip()).strip()
 
 
 def _strip_option_prefix(opt: str) -> str:
@@ -739,6 +763,11 @@ class ZeroToolAdapter:
 
     model_source = property(lambda self: "mock" if self.is_mock else "bundle")
 
+    def generation_settings(self) -> Dict[str, Any]:
+        """Static decode settings for the shard receipt (`bundle_generation`); identical across shards of one run."""
+        return {"max_new_tokens": int(self.max_new_tokens), "temperature": 0.0, "decode": "greedy",
+                "truncation_rule": "finished_flag_else_n_new_ge_max_new_tokens"}
+
     def eval_state(self) -> Dict[str, Any]:
         training = bool(getattr(self.model, "training", False))
         if training:
@@ -792,9 +821,45 @@ class ZeroToolAdapter:
         pre = out.get("prefill_ms") if isinstance(out, dict) else None
         dec = out.get("decode_ms") if isinstance(out, dict) else None
         lat = float(pre) + float(dec) if (pre is not None and dec is not None) else wall_ms
-        trunc = (n_new >= int(self.max_new_tokens)) if n_new is not None else None
+        finished = _first_flag(out.get("finished")) if isinstance(out, dict) else None
+        if finished is True:  # EOS reached, even when it landed on token max_new_tokens
+            trunc: Optional[bool] = False
+        else:
+            trunc = (n_new >= int(self.max_new_tokens)) if n_new is not None else None
         return GenerationResult(text=text, latency_ms=lat, prefill_ms=pre, decode_ms=dec, tool_calls=0,
                                 n_new_tokens=n_new, truncated=trunc)
+
+
+def _first_flag(x: Any) -> Optional[bool]:
+    """Row-0 boolean of a `finished` flag (Python bool, bool tensor / array, or list); `None` when absent/unreadable."""
+    if x is None:
+        return None
+    if isinstance(x, bool):
+        return x
+    try:
+        if hasattr(x, "reshape"):
+            x = x.reshape(-1)
+            if int(x.shape[0]) == 0:
+                return None
+            v = x[0]
+            return bool(v.item() if hasattr(v, "item") else v)
+        if isinstance(x, (list, tuple)):
+            return bool(x[0]) if x else None
+    except (TypeError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _eos_token_ids(*sources: Any) -> set:
+    """Integer EOS ids from tokenizer / generation-config `eos_token_id` (int or list of ints); non-ints are ignored."""
+    ids: set = set()
+    for src in sources:
+        v = getattr(src, "eos_token_id", None) if src is not None else None
+        vals = v if isinstance(v, (list, tuple, set, frozenset)) else [v]
+        for e in vals:
+            if isinstance(e, int) and not isinstance(e, bool):
+                ids.add(int(e))
+    return ids
 
 
 def _cuda_sync_fn(device: Any) -> Callable[[], None]:
@@ -956,6 +1021,16 @@ class HFBaselineAdapter:
         self.last_media_meta: Optional[Dict[str, Any]] = None
         self.last_rendered_text: Optional[str] = None
         self.toolchain_binaries: List[str] = []
+        self.stop_strings_requested_count = 0  # prefill generate calls that asked for stop_strings=["</answer>"]
+        self.stop_strings_fallback_count = 0  # ... of which model.generate rejected stop_strings (TypeError retry)
+
+    def stop_strings_receipt(self) -> Dict[str, Any]:
+        """Per-shard stop-string telemetry (dynamic, so it lives beside `hf_generation`, not inside it)."""
+        return {"stop_strings": ["</answer>"] if self.prefill_answer else [],
+                "requested_count": int(self.stop_strings_requested_count),
+                "fallback_count": int(self.stop_strings_fallback_count),
+                "stop_strings_used": bool(self.prefill_answer and self.stop_strings_requested_count > 0
+                                          and self.stop_strings_fallback_count == 0)}
 
     def eval_state(self) -> Dict[str, Any]:
         if bool(getattr(self.model, "training", False)):
@@ -968,6 +1043,7 @@ class HFBaselineAdapter:
                 "processor_impl": processor_impl_name(self.processor),
                 "hf_format_instruction": self.format_instruction,
                 "hf_prefill_answer": self.prefill_answer,
+                "stop_strings": ["</answer>"] if self.prefill_answer else [],
                 **({"hf_format_instruction_text": HF_FORMAT_INSTRUCTION} if self.format_instruction else {}),
                 "image_processor_kwargs": dict(self.image_kwargs)}
 
@@ -1047,9 +1123,15 @@ class HFBaselineAdapter:
             t0 = time.perf_counter()
             gen_kw: Dict[str, Any] = {"do_sample": False, "num_beams": 1, "max_new_tokens": self.max_new_tokens}
             if self.prefill_answer:
+                self.stop_strings_requested_count += 1
                 try:
                     out = self.model.generate(**inputs, **gen_kw, stop_strings=["</answer>"], tokenizer=tok)
-                except TypeError:  # model.generate without stop_strings/tokenizer (mocks, custom generate)
+                except TypeError as e:  # model.generate without stop_strings/tokenizer (mocks, custom generate)
+                    if self.stop_strings_fallback_count == 0:
+                        print(f"[eval_7bench_qa] WARNING: model.generate rejected stop_strings ({e}); generating to "
+                              f"EOS / max_new_tokens without the </answer> stop (counted in hf_stop_strings)",
+                              file=sys.stderr, flush=True)
+                    self.stop_strings_fallback_count += 1
                     out = self.model.generate(**inputs, **gen_kw)
             else:
                 out = self.model.generate(**inputs, **gen_kw)
@@ -1062,13 +1144,15 @@ class HFBaselineAdapter:
         new_ids = seq[0, n_in:]
         n_new = int(new_ids.shape[-1])
         decoded_new = str(tok.decode(new_ids, skip_special_tokens=True))
+        eos_ids = _eos_token_ids(tok, getattr(self.model, "generation_config", None))
+        ended_on_eos = bool(n_new > 0 and eos_ids and int(new_ids[-1]) in eos_ids)
         if self.prefill_answer:
             text = "<answer>" + decoded_new
-            # A closing tag means the answer ended on the stop string, even when it landed on the last token.
-            truncated = False if "</answer>" in decoded_new.lower() else n_new >= self.max_new_tokens
+            # A closing tag or EOS means the answer ended on its own, even when it landed on the last token.
+            truncated = False if ("</answer>" in decoded_new.lower() or ended_on_eos) else n_new >= self.max_new_tokens
         else:
             text = decoded_new
-            truncated = n_new >= self.max_new_tokens
+            truncated = False if ended_on_eos else n_new >= self.max_new_tokens
         assert_zero_tool_text(text)
         return GenerationResult(text=text, latency_ms=wall_ms, prefill_ms=None, decode_ms=None, tool_calls=0,
                                 n_new_tokens=n_new, truncated=truncated)
@@ -1470,7 +1554,20 @@ def _validate_model_args(args: argparse.Namespace) -> bool:
             raise ValueError(f"--hf-baseline-dir is exclusive with sealed-bundle options {bad}")
     elif getattr(args, "expected_hf_baseline_id", None):
         raise ValueError("--expected-hf-baseline-id needs --hf-baseline-dir")
+    elif bool(getattr(args, "hf_prefill_answer", False)):
+        raise ValueError("--hf-prefill-answer applies only to --hf-baseline-dir; sealed bundles (--bundle-dir) "
+                         "generate their own direct answer")
     return hf
+
+
+def _merge_stop_strings(parts: Sequence[Optional[Mapping[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Sum per-shard `hf_stop_strings` telemetry; `None` when any shard predates it."""
+    if not parts or any(not isinstance(p, Mapping) for p in parts):
+        return None
+    req = sum(int(p.get("requested_count", 0)) for p in parts)
+    fb = sum(int(p.get("fallback_count", 0)) for p in parts)
+    return {"stop_strings": list(parts[0].get("stop_strings", [])), "requested_count": req, "fallback_count": fb,
+            "stop_strings_used": bool(parts[0].get("stop_strings")) and req > 0 and fb == 0}
 
 
 def _check_expected_hf_id(info: Mapping[str, Any], expected: Optional[str]) -> None:
@@ -1548,7 +1645,9 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
         **({"hf_baseline_dir": bundle["hf_baseline_dir"], "hf_model_id": bundle["hf_model_id"],
             "hf_baseline_config_sha256": bundle["hf_baseline_config_sha256"],
             "hf_generation": {**adapter.generation_settings(), "dtype": args.dtype},
-            "runtime_versions": _runtime_versions()} if hf_mode else {}),
+            "hf_stop_strings": adapter.stop_strings_receipt(),
+            "runtime_versions": _runtime_versions()} if hf_mode else
+           {"bundle_generation": adapter.generation_settings() if hasattr(adapter, "generation_settings") else None}),
         "preds_file": f"preds_{tag}.jsonl",
         "preds_sha256": sha256_file(out_dir / f"preds_{tag}.jsonl"),
         "elapsed_sec": round(time.time() - t0, 3),
@@ -1608,6 +1707,10 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         _check_expected_hf_id(info, getattr(args, "expected_hf_baseline_id", None))
     elif hf_expect:
         raise ValueError(f"Shards are model_source={source!r}, but HF-baseline identity checks were requested")
+    else:
+        bgens = {json.dumps(r.get("bundle_generation"), sort_keys=True) for r in recs}
+        if len(bgens) != 1:
+            raise ValueError(f"Bundle shards used different generation settings: {sorted(bgens)}")
     n = nshards.pop()
     if args.num_shards is not None and n != args.num_shards:
         raise ValueError(f"Shard receipts report num_shards={n}, expected {args.num_shards}")
@@ -1660,8 +1763,10 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         "bundle": recs[0]["bundle"],
         "dataset_meta": recs[0]["dataset_meta"],
         "model_source": source,
-        **({k: recs[0].get(k) for k in ("hf_baseline_dir", "hf_model_id", "hf_baseline_config_sha256", "hf_generation",
-                                         "runtime_versions")} if source == "hf_baseline" else {}),
+        **({**{k: recs[0].get(k) for k in ("hf_baseline_dir", "hf_model_id", "hf_baseline_config_sha256", "hf_generation",
+                                            "runtime_versions")},
+            "hf_stop_strings": _merge_stop_strings([r.get("hf_stop_strings") for r in recs])} if source == "hf_baseline"
+           else {"bundle_generation": recs[0].get("bundle_generation")}),
         "zero_tool": {"tool_calls": 0, "tool_markers_found": 0,
                       "toolchain_calls_count": tc_count if tc_logged else None, "toolchain_binaries": tc_bins},
         "latency_ms_p50": round(float(np.percentile(lats, 50)), 4) if lats else None,

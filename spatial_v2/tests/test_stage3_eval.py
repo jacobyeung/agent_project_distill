@@ -1554,6 +1554,9 @@ def test_hf_prefill_answer_cmd_run_merge_receipts(tmp_path, monkeypatch):
     assert E.main(["merge", "--out-dir", str(tmp_path / "pf"), "--num-shards", "1"]) == 0
     m = json.loads((tmp_path / "pf" / "merged_receipt.json").read_text())
     assert m["hf_generation"]["hf_prefill_answer"] is True and m["hf_generation"]["max_new_tokens"] == 32
+    assert m["hf_generation"]["stop_strings"] == ["</answer>"]
+    assert m["hf_stop_strings"] == {"stop_strings": ["</answer>"], "requested_count": 6, "fallback_count": 0,
+                                    "stop_strings_used": True}
     assert m["truncated_count"] == 0 and m["non_truncated_count"] == 6 and m["truncation_rate"] == 0.0
     assert m["output_health"]["per_benchmark"]["dsi"]["truncation_rate"] == 0.0
     _, rows = E.read_pred_jsonl(tmp_path / "pf" / "merged_preds.jsonl")
@@ -1617,7 +1620,14 @@ def test_hf_prefill_answer_tiny_qwen35_real_generate_accepts_stop_strings(tmp_pa
         calls.append(dict(kw))
         return real(*a, **kw)
 
-    monkeypatch.setattr(model, "generate", _spy)
+    outs: List[Any] = []
+
+    def _spy_out(*a, **kw):
+        o = _spy(*a, **kw)
+        outs.append(o)
+        return o
+
+    monkeypatch.setattr(model, "generate", _spy_out)
     ad = E.HFBaselineAdapter(model, proc, E.describe_hf_baseline(hf_dir), media_root=str(b["media"]),
                              builder_kwargs={"num_views": 2}, max_new_tokens=4, prefill_answer=True)
     it = E.load_items(tmp_path / "bench" / "dsi.jsonl")[0]
@@ -1625,4 +1635,171 @@ def test_hf_prefill_answer_tiny_qwen35_real_generate_accepts_stop_strings(tmp_pa
     assert len(calls) == 1 and calls[0]["stop_strings"] == ["</answer>"] and calls[0]["tokenizer"] is proc.tokenizer
     assert ad.last_rendered_text.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n<answer>")
     assert r.text.startswith("<answer>") and 1 <= r.n_new_tokens <= 4
-    assert r.truncated is ("</answer>" not in r.text[len("<answer>"):].lower() and r.n_new_tokens >= 4)
+    seq = outs[0].sequences if hasattr(outs[0], "sequences") else outs[0]
+    eos = E._eos_token_ids(proc.tokenizer, getattr(model, "generation_config", None))
+    on_eos = int(seq[0, -1]) in eos
+    assert r.truncated is ("</answer>" not in r.text[len("<answer>"):].lower() and not on_eos and r.n_new_tokens >= 4)
+    assert ad.stop_strings_receipt() == {"stop_strings": ["</answer>"], "requested_count": 1, "fallback_count": 0,
+                                         "stop_strings_used": True}
+
+
+
+# ---------------------------------------------------------------------------------------------------
+# Neon audit #3: repeated / cut answer tags, CLI guard, stop-string and EOS truncation telemetry
+# ---------------------------------------------------------------------------------------------------
+
+
+def test_repeated_answer_tags_parse_innermost_last_payload():
+    # P0: prefilled "<answer>" + the model's own "<answer>B</answer>".
+    assert E._answer_segment("<answer><answer>B</answer>") == "B"
+    assert E.parse_mcq_letter("<answer><answer>B</answer>") == "B"
+    assert E.parse_mcq_letter("<answer><answer>B</answer>", options=OPTS) == "B"
+    assert E.parse_mcq_letter("<answer>Preamble <answer>C</answer>") == "C"
+    assert E.parse_mcq_letter("<answer>Preamble <answer>C</answer>", options=OPTS) == "C"
+    assert E.parse_mcq_letter("<answer>\n<MCQ_answer> D </MCQ_answer>", options=OPTS) == "D"
+    assert E.parse_mcq_letter("<answer>A</answer> then <answer>B</answer>", options=OPTS) == "B"  # last tag wins
+    assert E.parse_number("<answer><answer>2.5</answer>") == 2.5
+    assert E.parse_label("<answer><answer>mug</answer>", ["whiteboard", "mug"]) == "mug"
+    # Unclosed prefill with repeated openers: "<answer><answer>B" / "<answer>Preamble <answer>C".
+    assert E.parse_mcq_letter("<answer><answer>B", options=OPTS) == "B"
+    assert E.parse_mcq_letter("<answer> <answer> <answer>B", options=OPTS) == "B"
+    assert E.parse_mcq_letter("<answer>Preamble <answer>C", options=OPTS) == "C"
+
+
+def test_cut_closing_tag_at_token_cap_parses():
+    for cut in ("<", "</", "</a", "</an", "</ans", "</answ", "</answe", "</answer", "</ANS", "</MCQ", "</MCQ_a",
+                "</mcq_answer", " </ans"):
+        assert E._answer_segment("<answer>B" + cut) == "B", cut
+        assert E.parse_mcq_letter("<answer>B" + cut, options=OPTS) == "B", cut
+    assert E.parse_mcq_letter("<answer><answer>B</ans", options=OPTS) == "B"
+    assert E.parse_number("<answer>1.5</answ") == 1.5
+    assert E.parse_label("<answer>mug</an", ["whiteboard", "mug"]) == "mug"
+    assert E.parse_label("<answer>mug</an") == "mug"  # open-label fallback
+    # Prose after the prefill still fails; untagged text is untouched (no tag stripping, no cut-tag stripping).
+    for bad in ("<answer>Based on the images...", "<answer>Based on the images</ans", "<answer></ans"):
+        assert E.parse_mcq_letter(bad, options=OPTS) is None, bad
+    assert E._answer_segment("plain B</ans") == "plain B</ans"
+    assert E._answer_segment("  x < y  ") == "x < y"
+    assert E._answer_segment("The answer is B") == "The answer is B"
+    assert E.parse_mcq_letter("The answer is B", options=OPTS) == "B"
+
+
+def test_hf_prefill_answer_with_bundle_dir_fails_closed(tmp_path):
+    base = ["run", "--bundle-dir", str(tmp_path), "--benchmarks", "dsi", "--data-root", str(tmp_path),
+            "--out-dir", str(tmp_path / "o")]
+    ns = E.build_parser().parse_args(base + ["--hf-prefill-answer"])
+    with pytest.raises(ValueError, match="--hf-prefill-answer applies only to --hf-baseline-dir"):
+        E._validate_model_args(ns)
+    assert E._validate_model_args(E.build_parser().parse_args(base)) is False
+    assert E._validate_model_args(E.build_parser().parse_args(base + ["--no-hf-prefill-answer"])) is False
+    hf = ["run", "--hf-baseline-dir", str(tmp_path), "--benchmarks", "dsi", "--data-root", str(tmp_path),
+          "--out-dir", str(tmp_path / "o"), "--hf-prefill-answer"]
+    assert E._validate_model_args(E.build_parser().parse_args(hf)) is True
+
+
+def test_hf_stop_strings_fallback_is_counted_in_receipt(tmp_path, capsys):
+    strict = _PieceModelStrict(2)
+    ad, _, it = _prefill_adapter(tmp_path / "s", strict, ["B", "</answer>"], prefill_answer=True, max_new_tokens=32)
+    ad.generate(it.model_input)
+    ad.generate(it.model_input)
+    assert ad.stop_strings_receipt() == {"stop_strings": ["</answer>"], "requested_count": 2, "fallback_count": 2,
+                                         "stop_strings_used": False}
+    assert capsys.readouterr().err.count("rejected stop_strings") == 1  # one warning per adapter
+    assert ad.generation_settings()["stop_strings"] == ["</answer>"]
+    ok, _, it = _prefill_adapter(tmp_path / "k", _PieceModelKw(2), ["B", "</answer>"], prefill_answer=True)
+    ok.generate(it.model_input)
+    assert ok.stop_strings_receipt()["stop_strings_used"] is True and ok.stop_strings_receipt()["fallback_count"] == 0
+    off, _, it = _prefill_adapter(tmp_path / "o", _PieceModelKw(1), ["B"])
+    off.generate(it.model_input)
+    assert off.stop_strings_receipt() == {"stop_strings": [], "requested_count": 0, "fallback_count": 0,
+                                          "stop_strings_used": False}
+    assert off.generation_settings()["stop_strings"] == []
+    merged = E._merge_stop_strings([ad.stop_strings_receipt(), ok.stop_strings_receipt()])
+    assert merged["requested_count"] == 3 and merged["fallback_count"] == 2 and merged["stop_strings_used"] is False
+    assert E._merge_stop_strings([ok.stop_strings_receipt(), None]) is None
+
+
+class _EosPieceTok(_PieceTok):
+    def __init__(self, pieces: List[str], eos) -> None:
+        super().__init__(pieces)
+        self.eos_token_id = eos
+
+
+def test_hf_eos_on_last_token_is_not_truncation(tmp_path):
+    # ids 1..2 -> "B", "" (id 2 = EOS); cap 2 lands exactly on the EOS token.
+    for k, eos in enumerate((2, [2, 99], (98, 2))):
+        ad, proc, it = _prefill_adapter(tmp_path / f"eos{k}", _PieceModelKw(2), ["B", ""], max_new_tokens=2)
+        proc.tokenizer = _EosPieceTok(["B", ""], eos)
+        r = ad.generate(it.model_input)
+        assert r.n_new_tokens == 2 and r.text == "B" and r.truncated is False, eos
+    # Same output without an EOS id: the cap rule still marks it truncated.
+    ad, proc, it = _prefill_adapter(tmp_path / "none", _PieceModelKw(2), ["B", ""], max_new_tokens=2)
+    r = ad.generate(it.model_input)
+    assert r.truncated is True
+    # Last token is not EOS: truncated.
+    ad, proc, it = _prefill_adapter(tmp_path / "other", _PieceModelKw(2), ["B", "x"], max_new_tokens=2)
+    proc.tokenizer = _EosPieceTok(["B", "x"], 5)
+    assert ad.generate(it.model_input).truncated is True
+    # EOS id from model.generation_config (tokenizer has none); prefill path without a closing tag.
+    m = _PieceModelKw(2)
+    m.generation_config = type("GC", (), {"eos_token_id": [2]})()
+    ad, proc, it = _prefill_adapter(tmp_path / "gc", m, ["B", ""], prefill_answer=True, max_new_tokens=2)
+    r = ad.generate(it.model_input)
+    assert r.text == "<answer>B" and r.truncated is False
+    assert E._eos_token_ids(type("T", (), {"eos_token_id": True})(), None) == set()  # bools are not ids
+
+
+class _FinishedModel:
+    training = False
+    is_mock = True
+
+    def __init__(self, n: int, finished) -> None:
+        self.n, self.finished = n, finished
+
+    def generate_zero_tool(self, prompt_text: str, model_input: Dict[str, Any], max_new_tokens: int = 32, **_: Any):
+        out = {"generated_ids": torch.arange(1, self.n + 1).unsqueeze(0), "texts": ["B"], "prefill_ms": 1.0,
+               "decode_ms": 1.0}
+        if self.finished is not None:
+            out["finished"] = self.finished
+        return out
+
+
+def test_zero_tool_adapter_respects_finished_and_reports_max_new_tokens():
+    mi = {"qid": "q0", "question": "Q?", "options": list(OPTS)}
+    cases = [
+        (4, torch.tensor([True]), False),  # EOS on token max_new_tokens
+        (4, torch.tensor([False]), True),
+        (4, None, True),  # no flag: cap rule
+        (2, torch.tensor([False]), False),
+        (4, True, False),
+        (4, [True], False),
+        (4, np.array([True]), False),
+    ]
+    for n, fin, want in cases:
+        ad = E.ZeroToolAdapter(_FinishedModel(n, fin), max_new_tokens=4, runtime_guard=False)
+        r = ad.generate(mi)
+        assert r.n_new_tokens == n and r.truncated is want, (n, fin)
+    gs = E.ZeroToolAdapter(_FinishedModel(1, None), max_new_tokens=7, runtime_guard=False).generation_settings()
+    assert gs["max_new_tokens"] == 7 and gs["temperature"] == 0.0
+
+
+def test_bundle_shard_and_merged_receipts_record_bundle_generation(tmp_path):
+    data = tmp_path / "bench"
+    answers = _bench_root(data)
+    (tmp_path / "lineage.json").write_text(json.dumps({"resti_clean": {"qids": ["resti_clean:5"], "scene_ids": ["scene0004"]}}))
+    b = make_bundle(tmp_path, answers={"none": answers})
+    for s in (0, 1):
+        assert _run_7b(tmp_path, b, data, tmp_path / "two", s, 2) == 0
+    rec = json.loads((tmp_path / "two" / "receipt_shard00of02.json").read_text())
+    assert rec["bundle_generation"]["max_new_tokens"] == E.BUNDLE_DEFAULT_MAX_NEW_TOKENS
+    assert "hf_stop_strings" not in rec
+    assert E.main(["merge", "--out-dir", str(tmp_path / "two"), "--num-shards", "2"]) == 0
+    m = json.loads((tmp_path / "two" / "merged_receipt.json").read_text())
+    assert m["bundle_generation"] == rec["bundle_generation"]
+    # Shards with different decode settings refuse to merge.
+    p1 = tmp_path / "two" / "receipt_shard01of02.json"
+    r1 = json.loads(p1.read_text())
+    r1["bundle_generation"]["max_new_tokens"] = 64
+    p1.write_text(json.dumps(r1))
+    with pytest.raises(ValueError, match="different generation settings"):
+        E.main(["merge", "--out-dir", str(tmp_path / "two"), "--num-shards", "2"])

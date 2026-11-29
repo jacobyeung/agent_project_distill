@@ -39,6 +39,7 @@ EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qo
 # `lm.model.visual` (ViT blocks + Qwen merger); the Vision LoRA adapters inside it, the LM LoRA, the Spatial-V2
 # geometry/slot projectors into the LM and the nav head stay trainable.
 FREEZE_QWEN_VISION="${FREEZE_QWEN_VISION:-1}"
+case "${FREEZE_QWEN_VISION}" in 0|1) ;; *) echo "FATAL: FREEZE_QWEN_VISION must be 0 or 1, got '${FREEZE_QWEN_VISION}'" >&2; exit 2 ;; esac
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"      # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
 HISTORY_FRAMES="${HISTORY_FRAMES:-8}"
