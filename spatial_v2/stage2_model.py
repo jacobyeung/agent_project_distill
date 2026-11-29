@@ -26,11 +26,12 @@ Architecture contract:
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
@@ -223,6 +224,95 @@ def verify_gated_deltanet_fp32(
 
 
 _PYTREE_DATACLASSES_REGISTERED = False
+_CREATE_CAUSAL_MASK_NEEDS_CACHE_POS: Optional[bool] = None
+_LINEAR_ATTN_MASK_TAKES_CACHE_POS: Dict[type, bool] = {}
+_DECODER_LAYER_TAKES_CACHE_POS: Dict[type, bool] = {}
+
+
+def _create_causal_mask_compat(
+    *,
+    config: Any,
+    inputs_embeds: torch.Tensor,
+    attention_mask: Optional[torch.Tensor],
+    cache_position: torch.Tensor,
+    position_ids: Optional[torch.Tensor],
+    mask_fn: Any = None,
+) -> Any:
+    """Call `transformers.masking_utils.create_causal_mask` across both transformers 5.3 (requires `cache_position`)
+    and transformers >= 5.12 (removed `cache_position`)."""
+    global _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS
+    fn = create_causal_mask if mask_fn is None else mask_fn
+    if mask_fn is None:
+        if _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS is None:
+            _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS = "cache_position" in inspect.signature(fn).parameters
+        needs_cache_pos = _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS
+    else:
+        needs_cache_pos = "cache_position" in inspect.signature(fn).parameters
+
+    kwargs: Dict[str, Any] = {
+        "config": config,
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "past_key_values": None,
+        "position_ids": position_ids,
+    }
+    if needs_cache_pos:
+        kwargs["cache_position"] = cache_position
+    return fn(**kwargs)
+
+
+def _update_linear_attn_mask_compat(
+    lm_text: nn.Module,
+    attention_mask: Optional[torch.Tensor],
+    cache_position: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """Call `Qwen3_5TextModel._update_linear_attn_mask` across transformers 5.3 (`cache_position`)
+    and transformers >= 5.12 (`past_key_values`)."""
+    cls = type(lm_text)
+    takes_cache_pos = _LINEAR_ATTN_MASK_TAKES_CACHE_POS.get(cls)
+    if takes_cache_pos is None:
+        takes_cache_pos = "cache_position" in inspect.signature(lm_text._update_linear_attn_mask).parameters
+        _LINEAR_ATTN_MASK_TAKES_CACHE_POS[cls] = takes_cache_pos
+    if takes_cache_pos:
+        return lm_text._update_linear_attn_mask(attention_mask, cache_position)
+    return lm_text._update_linear_attn_mask(attention_mask, None)
+
+
+def _register_dataclass_pytree_node(dc_cls: type, pytree_mod: Optional[Any] = None) -> None:
+    """Register a dataclass with `torch.utils._pytree`, compatible with both PyTorch 2.6 (no `register_dataclass`)
+    and PyTorch >= 2.7 (`register_dataclass`)."""
+    if pytree_mod is None:
+        import torch.utils._pytree as pytree_mod  # type: ignore[no-redef]
+
+    if dc_cls in pytree_mod.SUPPORTED_NODES:
+        return
+
+    reg_dc = getattr(pytree_mod, "register_dataclass", None)
+    if callable(reg_dc):
+        reg_dc(dc_cls)
+        return
+
+    field_names = tuple(f.name for f in dataclass_fields(dc_cls))
+
+    def _flatten(obj: Any, _names: Tuple[str, ...] = field_names) -> Tuple[List[Any], Tuple[str, ...]]:
+        return [getattr(obj, n) for n in _names], _names
+
+    def _unflatten(values: Any, context: Tuple[str, ...], _cls: type = dc_cls) -> Any:
+        return _cls(**dict(zip(context, values)))
+
+    reg_kwargs: Dict[str, Any] = {}
+    get_attr_key = getattr(pytree_mod, "GetAttrKey", None)
+    if get_attr_key is not None:
+        def _flatten_with_keys(
+            obj: Any,
+            _names: Tuple[str, ...] = field_names,
+            _key_cls: Any = get_attr_key,
+        ) -> Tuple[List[Tuple[Any, Any]], Tuple[str, ...]]:
+            return [(_key_cls(n), getattr(obj, n)) for n in _names], _names
+
+        reg_kwargs["flatten_with_keys_fn"] = _flatten_with_keys
+
+    pytree_mod.register_pytree_node(dc_cls, _flatten, _unflatten, **reg_kwargs)
 
 
 def _register_fsdp2_pytree_dataclasses() -> None:
@@ -232,7 +322,7 @@ def _register_fsdp2_pytree_dataclasses() -> None:
     global _PYTREE_DATACLASSES_REGISTERED
     if _PYTREE_DATACLASSES_REGISTERED:
         return
-    from torch.utils._pytree import SUPPORTED_NODES, register_dataclass, register_pytree_node
+    import torch.utils._pytree as _pytree
 
     for dc_cls in (
         ArmCTrunkOutput,
@@ -252,14 +342,13 @@ def _register_fsdp2_pytree_dataclasses() -> None:
         ActionDistributionOutput,
         Stage2ForwardOutput,
     ):
-        if dc_cls not in SUPPORTED_NODES:
-            register_dataclass(dc_cls)
+        _register_dataclass_pytree_node(dc_cls, _pytree)
 
     try:
         from addict import Dict as AddictDict  # type: ignore[import-not-found]
 
-        if AddictDict not in SUPPORTED_NODES:
-            register_pytree_node(
+        if AddictDict not in _pytree.SUPPORTED_NODES:
+            _pytree.register_pytree_node(
                 AddictDict,
                 lambda d: (list(d.values()), list(d.keys())),
                 lambda values, keys: AddictDict(zip(keys, values)),
@@ -1557,7 +1646,7 @@ def build_qwen35_config(tiny: bool = False) -> Qwen3_5Config:
             spatial_merge_size=2,
             num_position_embeddings=64,
         )
-        return Qwen3_5Config(text_config=tcfg, vision_config=vcfg)
+        return Qwen3_5Config(text_config=tcfg.to_dict(), vision_config=vcfg.to_dict())
 
     tcfg = Qwen3_5TextConfig(
         hidden_size=4096,
@@ -1584,7 +1673,7 @@ def build_qwen35_config(tiny: bool = False) -> Qwen3_5Config:
         spatial_merge_size=2,
         num_position_embeddings=2304,
     )
-    return Qwen3_5Config(text_config=tcfg, vision_config=vcfg)
+    return Qwen3_5Config(text_config=tcfg.to_dict(), vision_config=vcfg.to_dict())
 
 
 class SpatialV2Stage2Model(nn.Module):
@@ -2874,28 +2963,35 @@ class SpatialV2Stage2Model(nn.Module):
         else:
             mrope_position_ids = position_ids_4[1:]
 
-        causal_mask = create_causal_mask(
+        causal_mask = _create_causal_mask_compat(
             config=lm_text.config,
             inputs_embeds=inputs_embeds,
             attention_mask=full_attention_mask,
-            past_key_values=None,
+            cache_position=pos_1d,
             position_ids=text_position_ids,
         )
-        linear_attn_mask = lm_text._update_linear_attn_mask(full_attention_mask, None)
+        linear_attn_mask = _update_linear_attn_mask_compat(lm_text, full_attention_mask, pos_1d)
 
         hidden_states = inputs_embeds
         position_embeddings = lm_text.rotary_emb(hidden_states, mrope_position_ids)
 
         for i, decoder_layer in enumerate(lm_text.layers[:n_active_layers]):
             layer_mask = linear_attn_mask if lm_text.config.layer_types[i] == "linear_attention" else causal_mask
-            hidden_states = decoder_layer(
-                hidden_states,
-                position_embeddings=position_embeddings,
-                attention_mask=layer_mask,
-                position_ids=text_position_ids,
-                past_key_values=None,
-                use_cache=False,
-            )
+            dl_cls = type(decoder_layer)
+            dl_takes_cache_pos = _DECODER_LAYER_TAKES_CACHE_POS.get(dl_cls)
+            if dl_takes_cache_pos is None:
+                dl_takes_cache_pos = "cache_position" in inspect.signature(decoder_layer.forward).parameters
+                _DECODER_LAYER_TAKES_CACHE_POS[dl_cls] = dl_takes_cache_pos
+            dl_kwargs: Dict[str, Any] = {
+                "position_embeddings": position_embeddings,
+                "attention_mask": layer_mask,
+                "position_ids": text_position_ids,
+                "past_key_values": None,
+                "use_cache": False,
+            }
+            if dl_takes_cache_pos:
+                dl_kwargs["cache_position"] = pos_1d
+            hidden_states = decoder_layer(hidden_states, **dl_kwargs)
             lid = i + 1
             if self.micro_grounder is not None and lid == grounding_lid:
                 # Exact L8 grounding boundary: strictly P0.5 prompt-only L0 + L8 text tokens -> QMG -> SE(3) slots

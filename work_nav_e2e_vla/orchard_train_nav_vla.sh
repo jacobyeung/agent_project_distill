@@ -62,6 +62,9 @@ STOP_OVERSAMPLE_PROB="${STOP_OVERSAMPLE_PROB:-0.0}"
 GCS_RECOVERY_TAR="${GCS_RECOVERY_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_wall_recovery_v3.tar.zst}"
 RECOVERY_MIX_FRAC="${RECOVERY_MIX_FRAC:-0.18}"
 WARMUP_STEPS="${WARMUP_STEPS:-125}"
+MASTER_PORT="${MASTER_PORT:-29527}"
+GCS_NAV_CODE_TAR="${GCS_NAV_CODE_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst}"
+GCS_S2_CODE_TAR="${GCS_S2_CODE_TAR:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_ID="${RUN_ID:-nav_e2e_${ARM}_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
@@ -88,6 +91,7 @@ export TRANSFORMERS_OFFLINE=1
 export OMP_NUM_THREADS=8
 export NCCL_DEBUG=WARN
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+export PYTHONDONTWRITEBYTECODE=1
 mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" "${TRITON_CACHE_DIR}" "${PIP_CACHE_DIR}"
 
 echo "[$(date -u +%FT%TZ)] Starting Nav E2E VLA on $(hostname -s) job=${JOB_TAG} arm=${ARM} sharding=${SHARDING} steps=${STEPS} seed=${SEED} exclude_scenes=${EXCLUDE_SCENES}"
@@ -99,6 +103,89 @@ FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
 if [ "${FREE_TMP_GIB:-0}" -lt 250 ]; then
   echo "FATAL: /tmp has only ${FREE_TMP_GIB} GiB free (< 250 GiB required)" >&2
   exit 1
+fi
+
+extract_zst_tar() {
+  local archive="$1"
+  local dest="$2"
+  mkdir -p "${dest}"
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -dc "${archive}" | tar -xf - -C "${dest}"
+  else
+    tar --zstd -xf "${archive}" -C "${dest}"
+  fi
+}
+
+# 2b. Pin Python + stage lightweight nav & spatial_v2 code into /tmp + upfront import preflight
+ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
+if [ -d "${ENV_BIN}" ]; then
+  export PATH="${ENV_BIN}:${PATH}"
+fi
+PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
+if [ ! -x "${PYTHON_BIN}" ]; then
+  echo "FATAL: Pinned Python binary not found or not executable: ${PYTHON_BIN}" >&2
+  exit 1
+fi
+
+if [ -n "${CODE_DIR:-}" ]; then
+  [ -f "${CODE_DIR}/train_nav_vla.py" ] || { echo "FATAL: Explicit CODE_DIR=${CODE_DIR} missing train_nav_vla.py" >&2; exit 1; }
+else
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [ -f "${SCRIPT_DIR}/train_nav_vla.py" ]; then
+    CODE_DIR="${SCRIPT_DIR}"
+  else
+    CODE_STAGE="${STAGE_ROOT}/code_nav"
+    echo "[$(date -u +%FT%TZ)] Staging nav code from ${GCS_NAV_CODE_TAR} -> ${CODE_STAGE}"
+    gcloud storage cp "${GCS_NAV_CODE_TAR}" "${STAGE_ROOT}/nav_code.tar.zst"
+    extract_zst_tar "${STAGE_ROOT}/nav_code.tar.zst" "${CODE_STAGE}"
+    if [ -f "${CODE_STAGE}/work_nav_e2e_vla/train_nav_vla.py" ]; then
+      CODE_DIR="${CODE_STAGE}/work_nav_e2e_vla"
+    elif [ -f "${CODE_STAGE}/train_nav_vla.py" ]; then
+      CODE_DIR="${CODE_STAGE}"
+    else
+      echo "FATAL: train_nav_vla.py not found in ${GCS_NAV_CODE_TAR}" >&2
+      exit 1
+    fi
+  fi
+fi
+
+S2_CODE_ROOT="${S2_CODE_ROOT:-}"
+if [ "${SHARDING}" = "fsdp2" ] || [ "${ARM}" = "V2" ]; then
+  if [ -n "${S2_CODE_ROOT}" ]; then
+    [ -f "${S2_CODE_ROOT}/spatial_v2/stage2_model.py" ] || { echo "FATAL: Explicit S2_CODE_ROOT=${S2_CODE_ROOT} missing spatial_v2/stage2_model.py" >&2; exit 1; }
+  elif [ -f "$(dirname "${CODE_DIR}")/spatial_v2/stage2_model.py" ]; then
+    S2_CODE_ROOT="$(dirname "${CODE_DIR}")"
+  else
+    S2_STAGE="${STAGE_ROOT}/code_s2"
+    echo "[$(date -u +%FT%TZ)] Staging spatial_v2 code from ${GCS_S2_CODE_TAR} -> ${S2_STAGE}"
+    gcloud storage cp "${GCS_S2_CODE_TAR}" "${STAGE_ROOT}/spatial_v2_code.tar.zst"
+    extract_zst_tar "${STAGE_ROOT}/spatial_v2_code.tar.zst" "${S2_STAGE}"
+    if [ -f "${S2_STAGE}/spatial_v2/stage2_model.py" ]; then
+      S2_CODE_ROOT="${S2_STAGE}"
+    else
+      echo "FATAL: spatial_v2/stage2_model.py not found in ${GCS_S2_CODE_TAR}" >&2
+      exit 1
+    fi
+  fi
+fi
+
+export PYTHONPATH="${CODE_DIR}:${S2_CODE_ROOT:+${S2_CODE_ROOT}:}$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
+echo "[$(date -u +%FT%TZ)] Resolved CODE_DIR=${CODE_DIR} S2_CODE_ROOT=${S2_CODE_ROOT:-<none>} PYTHON_BIN=${PYTHON_BIN}"
+
+# Upfront import preflight BEFORE downloading datasets/weights (catches torch 2.6 / import issues in <5s)
+if [ "${SHARDING}" = "fsdp2" ] || [ "${ARM}" = "V2" ]; then
+  "${PYTHON_BIN}" -B -c '
+import torch, transformers, train_nav_vla
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from spatial_v2.stage2_model import apply_fsdp2_mixed_precision, _register_fsdp2_pytree_dataclasses
+_register_fsdp2_pytree_dataclasses()
+print(f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} fsdp2_pytree=OK", flush=True)
+'
+else
+  "${PYTHON_BIN}" -B -c '
+import torch, transformers, train_nav_vla
+print(f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} sharding=deepspeed", flush=True)
+'
 fi
 
 # 3. Stage R2R-CE 10% causal trajectory shards on node-local /tmp
@@ -177,18 +264,6 @@ case "${ARM}" in
 esac
 
 # 5. Launch 4x H100 training (default: PyTorch FSDP2 FP32-master/BF16-compute; legacy opt-in: SHARDING=deepspeed)
-CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-export PYTHONPATH="${CODE_DIR}:$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
-
-ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
-if [ -d "${ENV_BIN}" ]; then
-  export PATH="${ENV_BIN}:${PATH}"
-fi
-PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
-if [ ! -x "${PYTHON_BIN}" ]; then
-  PYTHON_BIN="$(command -v python3)"
-fi
-
 EXTRA_FLAGS=()
 if [ "${FACTORIZED_STOP_HEAD}" = "1" ]; then
   EXTRA_FLAGS+=(--factorized-stop-head)
@@ -217,21 +292,14 @@ if [ -n "${EXCLUDE_SCENES:-}" ] && [ "${EXCLUDE_SCENES^^}" != "NONE" ]; then
 fi
 
 if [ "${SHARDING}" = "fsdp2" ]; then
-  TORCHRUN_BIN="${TORCHRUN_BIN:-${ENV_BIN}/torchrun}"
-  if [ -x "${TORCHRUN_BIN}" ]; then
-    LAUNCH_CMD=("${TORCHRUN_BIN}" --nproc_per_node="${NGPUS}" --master_port=29527)
-  elif command -v torchrun >/dev/null 2>&1; then
-    LAUNCH_CMD=("$(command -v torchrun)" --nproc_per_node="${NGPUS}" --master_port=29527)
-  else
-    LAUNCH_CMD=("${PYTHON_BIN}" -m torch.distributed.run --nproc_per_node="${NGPUS}" --master_port=29527)
-  fi
+  LAUNCH_CMD=("${PYTHON_BIN}" -B -m torch.distributed.run --standalone --nproc_per_node="${NGPUS}" --master_port="${MASTER_PORT}")
   SHARDING_FLAGS=(--sharding fsdp2 --verify-cold-reload)
 elif [ "${SHARDING}" = "deepspeed" ]; then
   DEEPSPEED_BIN="${DEEPSPEED_BIN:-${ENV_BIN}/deepspeed}"
   if [ ! -x "${DEEPSPEED_BIN}" ]; then
     DEEPSPEED_BIN="$(command -v deepspeed)"
   fi
-  LAUNCH_CMD=("${DEEPSPEED_BIN}" --num_gpus="${NGPUS}" --master_port=29527)
+  LAUNCH_CMD=("${DEEPSPEED_BIN}" --num_gpus="${NGPUS}" --master_port="${MASTER_PORT}")
   SHARDING_FLAGS=(--deepspeed "${CODE_DIR}/ds_z3_nav.json")
 else
   echo "REFUSED: unknown SHARDING=${SHARDING} (expected fsdp2|deepspeed)" >&2
@@ -270,6 +338,7 @@ if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
   echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
   gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
   gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
+  gcloud storage ls "${GCS_DST}/TRAIN_COMPLETE" "${GCS_DST}/run_summary.json" "${GCS_DST}/final_bundle/policy_weights.safetensors" >/dev/null
   echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST}"
 fi
 exit "${rc}"

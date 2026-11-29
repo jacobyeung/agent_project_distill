@@ -2099,4 +2099,113 @@ def test_p1_legacy_zhi_loss_weight_zero_vs_v1_preset_and_dyn4d_frame_guard(tmp_p
         _ = ds_trunc[0]
 
 
+def test_pytree_dataclass_registration_torch26_compat() -> None:
+    """Verify dataclass PyTree registration works cleanly even when `torch.utils._pytree.register_dataclass` is absent."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import torch.utils._pytree as real_pytree
+    from spatial_v2.stage2_model import (
+        Stage2ForwardOutput,
+        _register_dataclass_pytree_node,
+        _register_fsdp2_pytree_dataclasses,
+    )
+
+    @dataclass
+    class _DummyInnerOut:
+        tensor_a: torch.Tensor
+        opt_tensor: Optional[torch.Tensor] = None
+
+    @dataclass
+    class _DummyOuterOut:
+        inner: _DummyInnerOut
+        logits: torch.Tensor
+        tag: str = "ok"
+
+    # Simulate PyTorch 2.6 `_pytree` module (no `register_dataclass` attribute!)
+    torch26_proxy = SimpleNamespace(
+        SUPPORTED_NODES=real_pytree.SUPPORTED_NODES,
+        register_pytree_node=real_pytree.register_pytree_node,
+        GetAttrKey=getattr(real_pytree, "GetAttrKey", None),
+    )
+    assert not hasattr(torch26_proxy, "register_dataclass")
+
+    _register_dataclass_pytree_node(_DummyInnerOut, torch26_proxy)
+    _register_dataclass_pytree_node(_DummyOuterOut, torch26_proxy)
+    assert _DummyInnerOut in real_pytree.SUPPORTED_NODES
+    assert _DummyOuterOut in real_pytree.SUPPORTED_NODES
+
+    t1 = torch.randn(2, 3, requires_grad=True)
+    t2 = torch.randn(2, 4, requires_grad=True)
+    sample = _DummyOuterOut(inner=_DummyInnerOut(tensor_a=t1, opt_tensor=None), logits=t2, tag="v26")
+
+    leaves, spec = real_pytree.tree_flatten(sample)
+    tensors = [x for x in leaves if torch.is_tensor(x)]
+    assert len(tensors) == 2
+    assert tensors[0] is t1 and tensors[1] is t2
+
+    rebuilt = real_pytree.tree_unflatten(leaves, spec)
+    assert isinstance(rebuilt, _DummyOuterOut)
+    assert isinstance(rebuilt.inner, _DummyInnerOut)
+    assert rebuilt.inner.tensor_a is t1
+    assert rebuilt.inner.opt_tensor is None
+    assert rebuilt.logits is t2
+    assert rebuilt.tag == "v26"
+
+    if hasattr(real_pytree, "tree_flatten_with_path"):
+        keyed_leaves, _ = real_pytree.tree_flatten_with_path(sample)
+        assert len(keyed_leaves) == len(leaves)
+
+    # Ensure production Spatial-V2 dataclass registration is idempotent and registers Stage2ForwardOutput
+    _register_fsdp2_pytree_dataclasses()
+    assert Stage2ForwardOutput in real_pytree.SUPPORTED_NODES
+
+
+def test_transformers_53_and_512_mask_compat() -> None:
+    """Verify causal & linear-attention mask helpers work across transformers 5.3 (`cache_position`) and >=5.12."""
+    from spatial_v2.stage2_model import (
+        _create_causal_mask_compat,
+        _update_linear_attn_mask_compat,
+    )
+
+    emb = torch.randn(1, 6, 8)
+    amask = torch.ones(1, 6, dtype=torch.long)
+    pos = torch.arange(6, dtype=torch.long)
+    seen = {}
+
+    def _mask_v53(config, inputs_embeds, attention_mask, cache_position, past_key_values, position_ids=None):
+        seen["v53_cp"] = cache_position
+        return "ok_53"
+
+    def _mask_v512(config, inputs_embeds, attention_mask, past_key_values, position_ids=None):
+        seen["v512_pkv"] = past_key_values
+        return "ok_512"
+
+    assert _create_causal_mask_compat(
+        config=None, inputs_embeds=emb, attention_mask=amask, cache_position=pos, position_ids=pos.unsqueeze(0), mask_fn=_mask_v53
+    ) == "ok_53"
+    assert seen["v53_cp"] is pos
+    assert _create_causal_mask_compat(
+        config=None, inputs_embeds=emb, attention_mask=amask, cache_position=pos, position_ids=pos.unsqueeze(0), mask_fn=_mask_v512
+    ) == "ok_512"
+    assert seen["v512_pkv"] is None
+
+    class _Lm53(nn.Module):
+        def _update_linear_attn_mask(self, attention_mask, cache_position):
+            assert torch.is_tensor(cache_position) and int(cache_position[0].item()) == 0
+            return None if torch.all(attention_mask == 1) else attention_mask
+
+    class _Lm512(nn.Module):
+        def _update_linear_attn_mask(self, attention_mask, past_key_values):
+            assert past_key_values is None
+            return None if torch.all(attention_mask == 1) else attention_mask
+
+    assert _update_linear_attn_mask_compat(_Lm53(), amask, pos) is None
+    assert _update_linear_attn_mask_compat(_Lm512(), amask, pos) is None
+    partial = torch.tensor([[1, 1, 1, 1, 0, 0]], dtype=torch.long)
+    assert _update_linear_attn_mask_compat(_Lm53(), partial, pos) is partial
+    assert _update_linear_attn_mask_compat(_Lm512(), partial, pos) is partial
+
+
+
+
 
