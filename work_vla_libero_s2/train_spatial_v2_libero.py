@@ -8,7 +8,8 @@ Capabilities:
      `QwenOFTHead` + `CanonicalContactHead` + FP32/FP64 `LearnedGeoToBaseSE3Aligner`
      (`slot_pos_geo -> slot_pos_base_hat` when `world_to_base_T=None`, ZERO simulator extrinsics!)
      in-place without mutating `spatial_v2/` source files.
-  3. Trains with paired clean + camera-augmented views (`paired_dist_out` consistency loss
+  3. Trains with paired clean + camera-augmented views in ONE batch-stacked `[clean; aug]` forward
+     (paired-view consistency loss
      `lambda_pair=0.35`, offline demo proprio contact loss `lambda_contact=0.50`, ZERO `.detach()`).
   4. Preserves all `72/72` `fp32` `GatedDeltaNet` (`linear_attn.{A_log, dt_bias, norm.weight}`),
      rotary `inv_freq`/`original_inv_freq`, native FP32 geometry heads, `CanonicalContactHead`
@@ -20,6 +21,7 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import os
@@ -677,6 +679,62 @@ def compute_decomposed_vla_metrics(
         }
 
 
+PAIRED_AUG_SUFFIX = "_aug"
+
+
+def stack_clean_aug_batch(gpu_batch: Dict[str, torch.Tensor]) -> Tuple[Dict[str, torch.Tensor], int]:
+    """Concatenate the clean and camera-augmented views along dim 0 (`[B, ...] -> [2B, ...]`).
+
+    A key `k` with a partner `k + "_aug"` (e.g. `rgb_qwen`, `rgb_da3`) stacks as `[k; k_aug]`; every
+    other batch tensor (`input_ids`, `attention_mask`, `timestamps`, `view_mask`, `proprio`, targets,
+    `vla_valid`, any future `K_supplied`/`frame_indices`) is shared by both views and stacks as `[k; k]`.
+    The `*_aug` keys themselves are dropped from the stacked batch.
+    """
+    n_clean = int(gpu_batch["rgb_qwen"].shape[0])
+    stacked: Dict[str, torch.Tensor] = {}
+    for key, val in gpu_batch.items():
+        if key.endswith(PAIRED_AUG_SUFFIX) and key[: -len(PAIRED_AUG_SUFFIX)] in gpu_batch:
+            continue
+        if not torch.is_tensor(val) or val.ndim == 0 or int(val.shape[0]) != n_clean:
+            raise ValueError(
+                f"Paired single-forward stacking needs a [B={n_clean}, ...] tensor for batch key {key!r}, "
+                f"got {type(val).__name__} with shape {tuple(val.shape) if torch.is_tensor(val) else None}"
+            )
+        partner = gpu_batch.get(key + PAIRED_AUG_SUFFIX)
+        if partner is not None and tuple(partner.shape) != tuple(val.shape):
+            raise ValueError(f"{key}{PAIRED_AUG_SUFFIX} shape {tuple(partner.shape)} != {key} shape {tuple(val.shape)}")
+        stacked[key] = torch.cat([val, partner if partner is not None else val], dim=0)
+    return stacked, n_clean
+
+
+def split_action_distribution(
+    dist_out: ActionDistributionOutput,
+    n_rows_clean: int,
+) -> Tuple[ActionDistributionOutput, ActionDistributionOutput]:
+    """Slice a stacked `[clean; aug]` `ActionDistributionOutput` into its clean and aug halves."""
+    clean_kw: Dict[str, Any] = {}
+    aug_kw: Dict[str, Any] = {}
+    for fld in dataclasses.fields(dist_out):
+        val = getattr(dist_out, fld.name)
+        if torch.is_tensor(val):
+            if int(val.shape[0]) != 2 * n_rows_clean:
+                raise ValueError(
+                    f"ActionDistributionOutput.{fld.name} has {int(val.shape[0])} rows, expected {2 * n_rows_clean}"
+                )
+            clean_kw[fld.name] = val[:n_rows_clean]
+            aug_kw[fld.name] = val[n_rows_clean:]
+        else:
+            clean_kw[fld.name] = val
+            aug_kw[fld.name] = val
+    return type(dist_out)(**clean_kw), type(dist_out)(**aug_kw)
+
+
+def _resolve_s2(train_engine: nn.Module) -> Tuple[nn.Module, SpatialV2Stage2Model]:
+    raw_mod = train_engine.module if hasattr(train_engine, "module") else train_engine
+    s2 = raw_mod.s2 if isinstance(raw_mod, LiberoSpatialV2PolicyModel) else raw_mod
+    return raw_mod, s2
+
+
 def run_paired_vla_microstep(
     train_engine: nn.Module,
     gpu_batch: Dict[str, torch.Tensor],
@@ -693,78 +751,95 @@ def run_paired_vla_microstep(
     Runs `LiberoSpatialV2PolicyModel` with `world_to_base_T=None` so `LearnedGeoToBaseSE3Aligner`
     transforms `slot_pos_geo -> slot_pos_base_hat` BEFORE `CanonicalContactHead` computes
     `r_target_hat = p_target_base_hat - eef_pos_base` with ZERO `.detach()`!
+
+    With paired views the clean and augmented views run as ONE forward on the batch-stacked
+    `[clean; aug]` inputs, so every FSDP2 unit appears once in the autograd graph (two forwards
+    before one backward break FSDP2 + gradient-checkpoint recompute in torch 2.6). The loss equals the
+    two-forward recipe exactly:
+      `0.5 * (L_clean + L_aug) + 0.5 * w_vla * P_head(aug, clean) + 0.5 * P(aug, clean)`,
+    where `L_*` are the in-model VLA losses without the pair term (the stacked in-model loss is their
+    mean because every term is an equal-size batch mean), `P_head` is the pair term `QwenOFTHead`
+    added inside `L_aug` via `paired_dist_out`, and `P` is the explicit `lambda_pair`/`lambda_contact`
+    consistency term.
     """
-    base_vla_batch: Dict[str, Any] = {
-        "actions_gt": gpu_batch["actions_gt"],
-        "proprio": gpu_batch["proprio"],
-        "gripper_vel": gpu_batch["gripper_vel"],
-        "p_target_gt": gpu_batch["p_target_gt"],
-        "p_ref_gt": gpu_batch["p_ref_gt"],
-        "vla_valid": gpu_batch["vla_valid"],
+    paired = bool(use_paired_views and "rgb_qwen_aug" in gpu_batch)
+    if paired:
+        model_batch, n_clean = stack_clean_aug_batch(gpu_batch)
+    else:
+        model_batch, n_clean = gpu_batch, int(gpu_batch["rgb_qwen"].shape[0])
+
+    vla_batch: Dict[str, Any] = {
+        "actions_gt": model_batch["actions_gt"],
+        "proprio": model_batch["proprio"],
+        "gripper_vel": model_batch["gripper_vel"],
+        "p_target_gt": model_batch["p_target_gt"],
+        "p_ref_gt": model_batch["p_ref_gt"],
+        "vla_valid": model_batch["vla_valid"],
     }
 
+    # Rows the model keeps for the VLA loss (`stage2_model.compute_joint_loss` drops `vla_valid=False`
+    # rows whenever at least one row is valid). Stacked `vla_valid` is `[m; m]`, so kept rows split evenly.
+    keep = gpu_batch["vla_valid"].bool().reshape(-1)
+    has_any_valid = bool(keep.any().item())
+    keep_all = bool(keep.all().item())
+    n_rows_clean = n_clean if (keep_all or not has_any_valid) else int(keep.sum().item())
+
+    raw_mod, s2 = _resolve_s2(train_engine)
+
     with torch.amp.autocast(device_type=amp_device_type, dtype=amp_dtype, enabled=use_amp):
-        out_clean, loss_clean, _ = train_engine(
-            rgb_qwen=gpu_batch["rgb_qwen"],
-            rgb_da3=gpu_batch["rgb_da3"],
-            input_ids=gpu_batch["input_ids"],
-            attention_mask=gpu_batch["attention_mask"],
-            prompt_attention_mask=gpu_batch["prompt_attention_mask"],
-            timestamps=gpu_batch["timestamps"],
-            view_mask=gpu_batch["view_mask"],
+        out, loss_model, _ = train_engine(
+            rgb_qwen=model_batch["rgb_qwen"],
+            rgb_da3=model_batch["rgb_da3"],
+            input_ids=model_batch["input_ids"],
+            attention_mask=model_batch["attention_mask"],
+            prompt_attention_mask=model_batch["prompt_attention_mask"],
+            timestamps=model_batch["timestamps"],
+            view_mask=model_batch["view_mask"],
             world_to_base_T=None,
             base_transform_valid=None,
-            batch=base_vla_batch,
+            batch=vla_batch,
             return_logits=False,
             allow_full_prompt_slots=False,
             run_aux_tap_heads=False,
         )
-        dist_clean = out_clean.action_distribution
-        assert dist_clean is not None
+        dist_all = out.action_distribution
+        assert dist_all is not None
 
         # Explicitly verify LearnedGeoToBaseSE3Aligner executed in pose-free canonical contact mode
-        raw_mod = train_engine.module if hasattr(train_engine, "module") else train_engine
         if isinstance(raw_mod, LiberoSpatialV2PolicyModel) and raw_mod.s2.canonical_contact_conditioning:
             if raw_mod.last_align_diag.get("geo_to_base_mode") != "learned_se3" or not raw_mod.last_align_diag.get("applied_learned_se3"):
                 raise RuntimeError(
                     f"Expected geo_to_base_mode='learned_se3' on pose-free step, got {raw_mod.last_align_diag}"
                 )
 
-        if use_paired_views and "rgb_qwen_aug" in gpu_batch:
-            aug_vla_batch = dict(base_vla_batch)
-            aug_vla_batch["paired_dist_out"] = dist_clean  # LIVE differentiable paired consistency!
-            out_aug, loss_aug, _ = train_engine(
-                rgb_qwen=gpu_batch["rgb_qwen_aug"],
-                rgb_da3=gpu_batch["rgb_da3_aug"],
-                input_ids=gpu_batch["input_ids"],
-                attention_mask=gpu_batch["attention_mask"],
-                prompt_attention_mask=gpu_batch["prompt_attention_mask"],
-                timestamps=gpu_batch["timestamps"],
-                view_mask=gpu_batch["view_mask"],
-                world_to_base_T=None,
-                base_transform_valid=None,
-                batch=aug_vla_batch,
-                return_logits=False,
-                allow_full_prompt_slots=False,
-                run_aux_tap_heads=False,
+        if paired:
+            dist_clean, dist_aug = split_action_distribution(dist_all, n_rows_clean)
+            # Pair term QwenOFTHead.compute_loss adds to L_aug when given `paired_dist_out` (head cfg weights)
+            head_cfg = s2.qwen_oft_head.cfg
+            w_vla = float(s2.vla_loss_weight) if bool(s2.use_vla_aux) and has_any_valid else 0.0
+            l_pair_head = QwenOFTHead.compute_paired_view_consistency_loss(
+                dist_aug,
+                dist_clean,
+                pair_action_weight=float(head_cfg.canonical_pair_consistency_weight),
+                pair_pos_weight=float(head_cfg.canonical_contact_aux_weight),
             )
-            dist_aug = out_aug.action_distribution
-            assert dist_aug is not None
             # Balance clean + aug action/contact losses equally while preserving full 1.0 * paired consistency
             l_pair_extra = QwenOFTHead.compute_paired_view_consistency_loss(
                 dist_aug, dist_clean, pair_action_weight=lambda_pair, pair_pos_weight=lambda_contact
             )
-            total_loss = 0.5 * (loss_clean + loss_aug) + 0.5 * l_pair_extra
+            total_loss = loss_model + 0.5 * w_vla * l_pair_head + 0.5 * l_pair_extra
         else:
+            dist_clean = dist_all
             dist_aug = None
-            total_loss = loss_clean
+            total_loss = loss_model
 
+    sel = keep if (has_any_valid and not keep_all) else None
     metrics = compute_decomposed_vla_metrics(
         dist_clean=dist_clean,
         dist_aug=dist_aug,
-        actions_gt=gpu_batch["actions_gt"],
-        p_target_gt=gpu_batch["p_target_gt"],
-        p_ref_gt=gpu_batch["p_ref_gt"],
+        actions_gt=gpu_batch["actions_gt"] if sel is None else gpu_batch["actions_gt"][sel],
+        p_target_gt=gpu_batch["p_target_gt"] if sel is None else gpu_batch["p_target_gt"][sel],
+        p_ref_gt=gpu_batch["p_ref_gt"] if sel is None else gpu_batch["p_ref_gt"][sel],
         lambda_pair=lambda_pair,
         lambda_contact=lambda_contact,
     )

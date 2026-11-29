@@ -5,7 +5,7 @@ Verifies:
   1. QA-sealed (`vla_head_mode="none"`) `spatial_v2_v1_tiny` bundle -> cold load -> cleanly attach
      `QwenOFTHead` + FP32 `CanonicalContactHead` + FP32/FP64 `LearnedGeoToBaseSE3Aligner` ->
      fail-closed frame guard (no raw geometry-frame subtraction!) + `calibrated_T` vs `learned_se3` ->
-     2-step paired-view training (`paired_dist_out`) -> nonzero finite gradients into
+     2-step paired-view training (one stacked `[clean; aug]` forward) -> nonzero finite gradients into
      `LearnedGeoToBaseSE3Aligner`, `CanonicalContactHead`, `StructuredSE3ControlSlots`, and `lm`
      (AST-verified zero `.detach()` in training/aligner paths) -> `export_libero_policy_bundle` ->
      isolated offline cold reload with exact `0.0` action, contact, and SE(3) parity + FP32 invariants.
@@ -1043,3 +1043,315 @@ def test_read_mp4_frames_real_pyav_roundtrip(tmp_path: Path):
             c.mux(pk)
     out = data_mod._read_mp4_frames(vid)
     assert out.shape == (5, 32, 32, 3) and out.dtype == np.uint8
+
+
+# ---------------------------------------------------------------------------
+# Test: Single Stacked [clean; aug] Forward == Two-Forward Paired Recipe (one model.forward per microstep)
+# ---------------------------------------------------------------------------
+
+_VLA_BATCH_KEYS = ("actions_gt", "proprio", "gripper_vel", "p_target_gt", "p_ref_gt", "vla_valid")
+
+
+def _two_forward_paired_reference(policy_model, batch, lambda_pair: float, lambda_contact: float):
+    """Reference paired recipe with SEPARATE clean and aug forwards (live `paired_dist_out` on the aug pass)."""
+    from spatial_v2.vla_expert import QwenOFTHead
+
+    common = dict(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        prompt_attention_mask=batch["prompt_attention_mask"],
+        timestamps=batch["timestamps"],
+        view_mask=batch["view_mask"],
+        world_to_base_T=None,
+        base_transform_valid=None,
+        return_logits=False,
+        allow_full_prompt_slots=False,
+        run_aux_tap_heads=False,
+    )
+    base = {k: batch[k] for k in _VLA_BATCH_KEYS}
+    out_c, loss_c, _ = policy_model(rgb_qwen=batch["rgb_qwen"], rgb_da3=batch["rgb_da3"], batch=base, **common)
+    dist_c = out_c.action_distribution
+    aug_b = dict(base)
+    aug_b["paired_dist_out"] = dist_c
+    out_a, loss_a, _ = policy_model(rgb_qwen=batch["rgb_qwen_aug"], rgb_da3=batch["rgb_da3_aug"], batch=aug_b, **common)
+    dist_a = out_a.action_distribution
+    l_pair_extra = QwenOFTHead.compute_paired_view_consistency_loss(
+        dist_a, dist_c, pair_action_weight=lambda_pair, pair_pos_weight=lambda_contact
+    )
+    total = 0.5 * (loss_c + loss_a) + 0.5 * l_pair_extra
+    metrics = train_mod.compute_decomposed_vla_metrics(
+        dist_clean=dist_c,
+        dist_aug=dist_a,
+        actions_gt=batch["actions_gt"],
+        p_target_gt=batch["p_target_gt"],
+        p_ref_gt=batch["p_ref_gt"],
+        lambda_pair=lambda_pair,
+        lambda_contact=lambda_contact,
+    )
+    metrics["total_loss"] = float(total.detach().item())
+    return total, metrics, dist_c, dist_a
+
+
+def _attach_tiny_policy(qa_bundle: Path):
+    policy_model, _ = train_mod.load_libero_policy_bundle(
+        qa_bundle, device="cpu", param_dtype=torch.float32, require_geo_to_base=False
+    )
+    train_mod.seed_everything(17)
+    train_mod.attach_libero_qwen_oft_head(
+        policy_model, enable_canonical_contact=True, lambda_pair=0.35, lambda_contact=0.50, keep_canonical_head_fp32=True
+    )
+    return policy_model
+
+
+def _grads(model) -> dict:
+    return {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def test_paired_single_stacked_forward_matches_two_forward_losses_and_grads(tmp_path: Path):
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_bundle_stack", seed=17)
+    policy_model = _attach_tiny_policy(qa_bundle)
+    policy_model.eval()  # dropout off -> both recipes are deterministic
+
+    ds = data_mod.SyntheticLiberoContactDataset(
+        num_samples=8, qwen_hw=(128, 128), da3_hw=(112, 112), seq_len=16,
+        vocab_size=int(policy_model.s2.lm.config.text_config.vocab_size), seed=17,
+    )
+    batch = data_mod.collate_libero_contact_batch([ds[0], ds[1], ds[2]])
+    bsz = int(batch["rgb_qwen"].shape[0])
+    assert not torch.equal(batch["rgb_qwen"], batch["rgb_qwen_aug"]), "synthetic aug view must differ from clean"
+
+    # Stacking contract: [clean; aug] for image keys, [x; x] for shared keys, *_aug keys dropped
+    stacked, n_clean = train_mod.stack_clean_aug_batch(batch)
+    assert n_clean == bsz
+    assert "rgb_qwen_aug" not in stacked and "rgb_da3_aug" not in stacked
+    for k in ("rgb_qwen", "rgb_da3"):
+        assert torch.equal(stacked[k][:bsz], batch[k]) and torch.equal(stacked[k][bsz:], batch[k + "_aug"])
+    for k in ("input_ids", "attention_mask", "timestamps", "view_mask", "proprio", "actions_gt", "vla_valid"):
+        assert torch.equal(stacked[k][:bsz], batch[k]) and torch.equal(stacked[k][bsz:], batch[k])
+
+    calls = {"policy": 0, "s2": 0}
+    captured = {}
+
+    def _count(name):
+        def _hook(_m, _a):
+            calls[name] += 1
+        return _hook
+
+    def _capture(_m, _a, out):
+        captured["dist"] = out[0].action_distribution
+
+    h1 = policy_model.register_forward_pre_hook(_count("policy"))
+    h2 = policy_model.s2.register_forward_pre_hook(_count("s2"))
+    h3 = policy_model.register_forward_hook(_capture)
+    policy_model.zero_grad(set_to_none=True)
+    loss_new, m_new = train_mod.run_paired_vla_microstep(
+        train_engine=policy_model, gpu_batch=batch, use_paired_views=True, lambda_pair=0.35, lambda_contact=0.50,
+        amp_device_type="cpu", amp_dtype=torch.float32, use_amp=False,
+    )
+    assert calls == {"policy": 1, "s2": 1}, f"paired microstep must run exactly ONE model.forward, got {calls}"
+    loss_new.backward()
+    g_new = _grads(policy_model)
+    h1.remove(); h2.remove(); h3.remove()
+    dist_stacked = captured["dist"]
+    assert dist_stacked.actions_mean.shape[0] == 2 * bsz
+
+    policy_model.zero_grad(set_to_none=True)
+    loss_ref, m_ref, dist_c, dist_a = _two_forward_paired_reference(policy_model, batch, 0.35, 0.50)
+    loss_ref.backward()
+    g_ref = _grads(policy_model)
+
+    # Outputs: stacked halves equal the separate clean / aug forwards (no cross-batch coupling in forward)
+    d_clean, d_aug = train_mod.split_action_distribution(dist_stacked, bsz)
+    for fld in ("actions_mean", "actions_log_std", "p_target_base", "p_ref_base", "r_target", "r_ref", "actions_canon"):
+        for half, ref in ((d_clean, dist_c), (d_aug, dist_a)):
+            a, b = getattr(half, fld), getattr(ref, fld)
+            assert (a is None) == (b is None), fld
+            if a is not None:
+                assert torch.allclose(a, b, atol=1e-5, rtol=1e-5), f"{fld} max diff {(a - b).abs().max().item()}"
+
+    # Losses: identical total, l_action, l_contact, l_pair within 1e-5 FP32
+    assert abs(float(loss_new.item()) - float(loss_ref.item())) <= 1e-5 * max(1.0, abs(float(loss_ref.item())))
+    for k in ("total_loss", "l_action", "l_contact", "l_pair_cons", "pair_act_l1"):
+        assert abs(m_new[k] - m_ref[k]) <= 1e-5 * max(1.0, abs(m_ref[k])), f"{k}: new={m_new[k]} ref={m_ref[k]}"
+    assert m_new["l_pair_cons"] > 0.0 and m_new["l_action"] > 0.0 and m_new["l_contact"] > 0.0
+
+    # Gradients: same parameter set, same values
+    assert set(g_new) == set(g_ref)
+    g_scale = max(float(g.abs().max().item()) for g in g_ref.values())
+    worst = max(float((g_new[n] - g_ref[n]).abs().max().item()) for n in g_ref)
+    assert g_scale > 0.0 and worst <= 1e-5 * max(1.0, g_scale), f"grad mismatch {worst} (scale {g_scale})"
+
+    # Partial vla_valid: stacked path keeps [m; m] rows, equal to the two-forward recipe on the valid rows only
+    part = dict(batch)
+    part["vla_valid"] = torch.tensor([True, False, True])
+    calls.update(policy=0, s2=0)
+    h1 = policy_model.register_forward_pre_hook(_count("policy"))
+    with torch.no_grad():
+        loss_part, m_part = train_mod.run_paired_vla_microstep(
+            train_engine=policy_model, gpu_batch=part, use_paired_views=True, lambda_pair=0.35, lambda_contact=0.50,
+            amp_device_type="cpu", amp_dtype=torch.float32, use_amp=False,
+        )
+        h1.remove()
+        sel = part["vla_valid"]
+        sub = {k: v[sel] for k, v in part.items()}
+        loss_sub, m_sub, _, _ = _two_forward_paired_reference(policy_model, sub, 0.35, 0.50)
+    assert calls["policy"] == 1
+    assert abs(float(loss_part.item()) - float(loss_sub.item())) <= 1e-5 * max(1.0, abs(float(loss_sub.item())))
+    for k in ("l_action", "l_contact", "l_pair_cons"):
+        assert abs(m_part[k] - m_sub[k]) <= 1e-5 * max(1.0, abs(m_sub[k])), f"partial {k}: {m_part[k]} vs {m_sub[k]}"
+
+    # No paired views -> single clean forward, no pair term
+    calls.update(policy=0, s2=0)
+    h1 = policy_model.register_forward_pre_hook(_count("policy"))
+    with torch.no_grad():
+        _, m_clean = train_mod.run_paired_vla_microstep(
+            train_engine=policy_model, gpu_batch=batch, use_paired_views=False, lambda_pair=0.35, lambda_contact=0.50,
+            amp_device_type="cpu", amp_dtype=torch.float32, use_amp=False,
+        )
+    h1.remove()
+    assert calls["policy"] == 1 and m_clean["l_pair_cons"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Test: 2-Rank Gloo FSDP2 + Gradient Checkpointing Paired Step (JOB 177309 setup)
+# ---------------------------------------------------------------------------
+
+
+def _emulate_torch26_fsdp2_pre_forward() -> None:
+    """Make FSDP2 `_pre_forward` skip the unshard for a unit in `PRE_BACKWARD`, as torch 2.6 does.
+
+    torch >= 2.7 re-unshards there ("nested FSDP and multiple forward passes before backward"); torch 2.6
+    (Orchard JOB 177309) returns early, so a checkpoint recompute after that unit's post-backward reshard
+    sees a sharded DTensor weight. torch 2.6 FSDP2 itself cannot run nested units on CPU, so the CPU test
+    reproduces the 2.6 branch on the installed torch. Call before `fully_shard` (hooks bind at wrap time).
+    """
+    from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+    from torch.distributed.fsdp._fully_shard._fsdp_state import FSDPState
+
+    if getattr(FSDPState, "_torch26_emulated", False):
+        return
+    orig = FSDPState._pre_forward
+
+    def _pre_forward_torch26(self, module, args, kwargs):
+        if self._training_state == TrainingState.PRE_BACKWARD:
+            return args, kwargs
+        return orig(self, module, args, kwargs)
+
+    FSDPState._pre_forward = _pre_forward_torch26
+    FSDPState._torch26_emulated = True
+
+
+def _fsdp2_ckpt_paired_worker(
+    rank: int, world_size: int, port: int, qa_bundle_str: str, out_dir_str: str, emulate_torch26: bool = False
+) -> None:
+    import datetime
+
+    from torch.distributed.fsdp import FSDPModule
+
+    if emulate_torch26:
+        _emulate_torch26_fsdp2_pre_forward()
+
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size, timeout=datetime.timedelta(seconds=300))
+    res = {"rank": rank, "torch": torch.__version__, "emulate_torch26": bool(emulate_torch26)}
+    try:
+        # Same path as run_training: FP32 FSDP2 master weights + HF non-reentrant gradient checkpointing
+        policy_model, _ = train_mod.load_or_init_model(
+            bundle_dir=qa_bundle_str, tiny_synthetic_init=False, device=torch.device("cpu"), sharding="fsdp2",
+            gradient_checkpointing=True, enable_canonical_contact=True, lambda_pair=0.35, lambda_contact=0.50,
+            freeze_qwen_vision=False, seed=17,
+        )
+        lm_text = policy_model.s2.lm.model.language_model
+        res["grad_ckpt_layers"] = sum(
+            1 for m in lm_text.modules() if m is not lm_text and bool(getattr(m, "gradient_checkpointing", False))
+        ) + int(bool(getattr(lm_text, "gradient_checkpointing", False)))
+        train_mod.apply_libero_fsdp2_mixed_precision(policy_model)
+        res["sharded_in_proj_qkv"] = sum(
+            1 for n, m in policy_model.named_modules() if n.endswith("linear_attn.in_proj_qkv") and isinstance(m, FSDPModule)
+        )
+        train_mod.seed_everything(17 + rank)
+        opt = torch.optim.AdamW(
+            policy_model.build_param_groups(lm_lr=1e-3, frontend_lr=1e-3, head_lr=2e-3, weight_decay=0.01),
+            betas=(0.9, 0.95),
+        )
+        ds = data_mod.SyntheticLiberoContactDataset(
+            num_samples=16, qwen_hw=(128, 128), da3_hw=(112, 112), seq_len=16,
+            vocab_size=int(policy_model.s2.lm.config.text_config.vocab_size), seed=17,
+        )
+        calls = {"n": 0}
+
+        def _count(_m, _a):
+            calls["n"] += 1
+
+        hook = policy_model.register_forward_pre_hook(_count)
+        policy_model.train()
+        res["losses"], res["forwards"], res["grad_ok"] = [], [], []
+        for step in range(2):
+            i0 = rank * 8 + step * 2
+            batch = data_mod.collate_libero_contact_batch([ds[i0], ds[i0 + 1]])
+            opt.zero_grad(set_to_none=True)
+            calls["n"] = 0
+            loss, metrics = train_mod.run_paired_vla_microstep(
+                train_engine=policy_model, gpu_batch=batch, use_paired_views=True, lambda_pair=0.35,
+                lambda_contact=0.50, amp_device_type="cpu", amp_dtype=torch.float32, use_amp=False,
+            )
+            res["forwards"].append(calls["n"])
+            loss.backward()
+            gmax = [
+                float(p.grad.full_tensor().abs().max().item()) if hasattr(p.grad, "full_tensor") else float(p.grad.abs().max().item())
+                for p in policy_model.parameters()
+                if p.grad is not None
+            ]
+            res["grad_ok"].append(bool(gmax) and all(np.isfinite(gmax)) and max(gmax) > 0.0)
+            res["losses"].append(float(loss.item()))
+            res["l_pair_cons"] = float(metrics["l_pair_cons"])
+            opt.step()
+        hook.remove()
+
+        # Diagnostic: the two-forward-then-one-backward recipe under the same FSDP2 + checkpoint setup
+        try:
+            opt.zero_grad(set_to_none=True)
+            batch = data_mod.collate_libero_contact_batch([ds[rank * 8 + 4], ds[rank * 8 + 5]])
+            loss_ref, _, _, _ = _two_forward_paired_reference(policy_model, batch, 0.35, 0.50)
+            loss_ref.backward()
+            res["two_forward_error"] = None
+        except RuntimeError as exc:
+            res["two_forward_error"] = str(exc).splitlines()[0][:300]
+        res["status"] = "OK"
+    except Exception as exc:  # surface the worker failure in the parent assertion
+        res["status"] = f"FAIL {type(exc).__name__}: {str(exc).splitlines()[0][:400] if str(exc) else ''}"
+        raise
+    finally:
+        Path(out_dir_str, f"rank{rank}_emu{int(emulate_torch26)}.json").write_text(json.dumps(res, indent=2), encoding="utf-8")
+        dist.destroy_process_group()
+
+
+def test_two_rank_gloo_fsdp2_grad_ckpt_paired_microstep_backward(tmp_path: Path):
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_bundle_ckpt", seed=17)
+    out_dir = tmp_path / "fsdp2_ckpt"
+    out_dir.mkdir()
+    # emulate_torch26=True reproduces the JOB 177309 FSDP2 branch; False runs the installed torch as is
+    for emulate in (True, False):
+        mp.spawn(
+            _fsdp2_ckpt_paired_worker,
+            args=(2, _find_free_port(), str(qa_bundle), str(out_dir), emulate),
+            nprocs=2,
+            join=True,
+        )
+        for rank in range(2):
+            res = json.loads((out_dir / f"rank{rank}_emu{int(emulate)}.json").read_text(encoding="utf-8"))
+            assert res["status"] == "OK", res
+            assert res["grad_ckpt_layers"] > 0, "gradient checkpointing must be active on the LM decoder"
+            assert res["sharded_in_proj_qkv"] > 0, "linear_attn.in_proj_qkv must be its own FSDP2 unit (177309 setup)"
+            assert res["forwards"] == [1, 1], res["forwards"]
+            assert all(res["grad_ok"]) and all(np.isfinite(res["losses"])), res
+            assert res["l_pair_cons"] > 0.0
+            if emulate:
+                # Two forwards before one backward fail exactly as JOB 177309 did; the stacked forward does not
+                err = res["two_forward_error"]
+                assert err is not None and "mixed torch.Tensor and DTensor" in err, res
