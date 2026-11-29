@@ -2750,3 +2750,182 @@ class StructuredSE3ControlSlots(nn.Module):
             rel_sin_chiral=rel_sin_out,
         )
 
+
+
+# ===========================================================================
+# Stage-3 AuxSlotReadout (BS4 `Arm R2`) + LM-injection slot interventions (G3)
+# ===========================================================================
+
+# Task -> (target key `[B, D]` or `[B]`, validity key `[B]` bool) in the training batch.
+AUX_SLOT_TARGET_KEYS: Dict[str, Tuple[str, str]] = {
+    "chiral": ("aux_chiral_cossin", "aux_chiral_valid"),  # egocentric bearing (cos, sin)
+    "yaw": ("aux_yaw_cossin", "aux_yaw_valid"),  # relative camera / object yaw (cos, sin)
+    "dist": ("aux_log_dist", "aux_dist_valid"),  # log1p(metric distance in m)
+    "size": ("aux_log_size", "aux_size_valid"),  # log1p(principal 3D extent in m)
+    "count": ("aux_log1p_count", "aux_count_valid"),  # log1p(3D instance count)
+}
+AUX_SLOT_TASKS: Tuple[str, ...] = tuple(AUX_SLOT_TARGET_KEYS.keys())
+_AUX_SLOT_OUT_DIMS: Dict[str, int] = {"chiral": 2, "yaw": 2, "dist": 1, "size": 1, "count": 1}
+# Relational-token routing (QueryConditionedSE3RelationalSlots order: chiral, cam-motion, size/dist, count)
+_AUX_SLOT_REL_ROUTE: Tuple[int, ...] = (0, 1, 2, 2, 3)
+
+
+class AuxSlotReadout(nn.Module):
+    """Lightweight auxiliary readout over injected slot tokens (`StructuredSE3ControlSlots` + relational tokens).
+
+    Five learned task queries attention-pool all `K` slot tokens; each pooled vector is concatenated with
+    its routed `RelationalSlotToken` (or the slot mean when relational slots are off) and read out by a
+    2-layer MLP. Outputs (`float32`): `chiral` / `yaw` unit `(cos, sin)` `[B, 2]`, `dist` / `size` /
+    `count` `[B]` log-space scalars. Training-only supervision: targets come from the batch, never from
+    runtime inputs, and the readout never feeds the LM.
+    """
+
+    def __init__(self, slot_dim: int, hidden: int = 256, num_rel_tokens: int = 0) -> None:
+        super().__init__()
+        self.slot_dim = int(slot_dim)
+        self.hidden = int(hidden)
+        self.num_rel_tokens = int(num_rel_tokens)
+        n_tasks = len(AUX_SLOT_TASKS)
+        self.task_queries = nn.Parameter(torch.randn(n_tasks, self.slot_dim) * 0.02)
+        self.in_norm = RMSNorm(self.slot_dim)
+        self.k_proj = nn.Linear(self.slot_dim, self.slot_dim, bias=False)
+        self.v_proj = nn.Linear(self.slot_dim, self.slot_dim, bias=False)
+        self.heads = nn.ModuleDict(
+            {
+                t: nn.Sequential(
+                    nn.Linear(2 * self.slot_dim, self.hidden),
+                    nn.GELU(),
+                    nn.Linear(self.hidden, _AUX_SLOT_OUT_DIMS[t]),
+                )
+                for t in AUX_SLOT_TASKS
+            }
+        )
+
+    def forward(self, slot_tokens: torch.Tensor) -> Dict[str, torch.Tensor]:
+        w_dtype = self.k_proj.weight.dtype
+        with torch.amp.autocast(device_type=slot_tokens.device.type, enabled=False):
+            x = self.in_norm(slot_tokens.to(w_dtype))  # [B, K, S]
+            k = self.k_proj(x)
+            v = self.v_proj(x)
+            q = self.task_queries.to(w_dtype)  # [T, S]
+            attn = torch.softmax(torch.einsum("ts,bks->btk", q, k) / math.sqrt(float(self.slot_dim)), dim=-1)
+            pooled = torch.einsum("btk,bks->bts", attn, v)  # [B, T, S]
+            if self.num_rel_tokens >= 4 and x.shape[1] >= 4:
+                rel = x[:, -self.num_rel_tokens :][:, : 4]
+                routed = rel[:, list(_AUX_SLOT_REL_ROUTE)]  # [B, T, S]
+            else:
+                routed = x.mean(dim=1, keepdim=True).expand(-1, len(AUX_SLOT_TASKS), -1)
+            feats = torch.cat([pooled, routed], dim=-1)
+            out: Dict[str, torch.Tensor] = {}
+            for i, t in enumerate(AUX_SLOT_TASKS):
+                o = self.heads[t](feats[:, i]).float()
+                out[t] = F.normalize(o, dim=-1, eps=1e-6) if _AUX_SLOT_OUT_DIMS[t] == 2 else o.squeeze(-1)
+            return out
+
+
+def compute_aux_slot_readout_loss(
+    aux_out: Dict[str, torch.Tensor],
+    batch: Optional[Dict[str, object]],
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Masked aux slot readout loss (cosine for `(cos, sin)`, smooth-L1 for log scalars).
+
+    Gated strictly on target-key presence (never on validity counts) and anchored with `0.0 * sum(outputs)`
+    so every FSDP2 rank runs the same collective sequence even when ranks hold zero valid targets.
+    """
+    anchor = sum(v.float().sum() for v in aux_out.values()) * 0.0
+    total = anchor
+    metrics: Dict[str, torch.Tensor] = {}
+    if batch is None:
+        return total, metrics
+    for task, (t_key, v_key) in AUX_SLOT_TARGET_KEYS.items():
+        if t_key not in batch or v_key not in batch:
+            continue
+        pred = aux_out[task]
+        tgt = torch.as_tensor(batch[t_key], device=pred.device).float()
+        valid_f = torch.as_tensor(batch[v_key], device=pred.device).bool().reshape(-1).float()
+        if pred.ndim == 2:
+            tgt_n = F.normalize(tgt.reshape(pred.shape), dim=-1, eps=1e-6)
+            per = 1.0 - (pred * tgt_n).sum(dim=-1)
+        else:
+            per = F.smooth_l1_loss(pred, tgt.reshape(pred.shape), reduction="none", beta=0.1)
+        per = torch.where(valid_f > 0.0, per, torch.zeros_like(per))
+        l_task = (per * valid_f).sum() / valid_f.sum().clamp_min(1.0)
+        total = total + l_task
+        metrics[f"aux_{task}"] = l_task.detach()
+        metrics[f"aux_{task}_n"] = valid_f.sum().detach()
+    return total, metrics
+
+
+SLOT_INTERVENTION_MODES: Tuple[str, ...] = ("none", "shuffle", "zero")
+
+
+def _seeded_derangement(n: int, gen: torch.Generator) -> torch.Tensor:
+    """Uniform-ish fixed-point-free permutation: `sigma(i) = P[(P^{-1}(i) + r) % n]`, `r in [1, n-1]`."""
+    if n < 2:
+        return torch.arange(n, dtype=torch.long)
+    perm = torch.randperm(n, generator=gen)
+    inv = torch.empty_like(perm)
+    inv[perm] = torch.arange(n, dtype=torch.long)
+    r = int(torch.randint(1, n, (1,), generator=gen).item())
+    return perm[(inv + r) % n]
+
+
+def slot_shuffle_permutations(num_slots: int, slot_dim: int, seed: int = 0) -> torch.Tensor:
+    """Deterministic per-channel-group slot derangements `[G, K]` (`G` = largest of 8/4/2 dividing `slot_dim`).
+
+    `GatedSlotCrossAttention` carries no slot positional code, so permuting WHOLE slot tokens within a
+    sample is an exact no-op on the LM. Deranging each channel group across slots independently instead
+    rebinds every slot's content to other slots' content (per-channel marginals preserved), which destroys
+    slot identity at any batch size, including `B=1`, with batch-composition-independent results.
+    """
+    groups = next((g for g in (8, 4, 2) if slot_dim % g == 0), 1)
+    if groups == 1:
+        raise ValueError(f"slot_dim={slot_dim} must be even for slot_intervention_mode='shuffle'")
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 7919 * int(num_slots))
+    perms = [_seeded_derangement(num_slots, gen) for _ in range(groups)]
+    if num_slots >= 3:
+        for g in range(1, groups):
+            tries = 0
+            while torch.equal(perms[g], perms[0]) and tries < 16:
+                perms[g] = _seeded_derangement(num_slots, gen)
+                tries += 1
+    return torch.stack(perms, dim=0)
+
+
+def _shuffle_slot_channels(x: torch.Tensor, perms: torch.Tensor) -> torch.Tensor:
+    groups, n_slots = perms.shape
+    s_dim = x.shape[-1]
+    xs = x.reshape(*x.shape[:-1], groups, s_dim // groups)  # [..., K, G, c]
+    idx = perms.to(device=x.device)
+    parts = [xs[..., idx[g], g, :] for g in range(groups)]  # each [..., K, c]
+    return torch.stack(parts, dim=-2).reshape(x.shape)
+
+
+def apply_slot_intervention(
+    slot_tokens: torch.Tensor,
+    mode: str = "none",
+    seed: int = 0,
+    slot_tokens_per_view: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Apply a G3 slot intervention to the tokens entering LM slot cross-attention.
+
+    - `none`: returns the inputs unchanged (identity objects -> exact `0.0` parity).
+    - `zero`: zeroes all injected slot tokens (`kv_norm(0) = 0` -> the slot residual vanishes).
+    - `shuffle`: per-channel-group seeded slot derangement (see `slot_shuffle_permutations`).
+    """
+    if mode == "none":
+        return slot_tokens, slot_tokens_per_view
+    if mode == "zero":
+        return torch.zeros_like(slot_tokens), (
+            torch.zeros_like(slot_tokens_per_view) if slot_tokens_per_view is not None else None
+        )
+    if mode == "shuffle":
+        perms = slot_shuffle_permutations(int(slot_tokens.shape[-2]), int(slot_tokens.shape[-1]), seed=seed)
+        pv: Optional[torch.Tensor] = None
+        if slot_tokens_per_view is not None:
+            pv_perms = slot_shuffle_permutations(
+                int(slot_tokens_per_view.shape[-2]), int(slot_tokens_per_view.shape[-1]), seed=seed
+            )
+            pv = _shuffle_slot_channels(slot_tokens_per_view, pv_perms)
+        return _shuffle_slot_channels(slot_tokens, perms), pv
+    raise ValueError(f"Unsupported slot_intervention_mode={mode!r}; expected one of {SLOT_INTERVENTION_MODES}")

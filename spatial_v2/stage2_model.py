@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, fields as dataclass_fields
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
@@ -93,6 +94,8 @@ from .losses import DecoupledDepthLoss, PoseAnd4DLoss, SpatialForcing2Loss
 from .micro_grounder import QwenMicroGrounder, QwenMicroGrounderOutput, compute_micro_grounder_loss
 from .native_depth import NativeGeometryOutput, NativeMetricDepthHead, NativePoseScaleGravityHead
 from .native_slots import (
+    SLOT_INTERVENTION_MODES,
+    AuxSlotReadout,
     GatedSlotCrossAttention,
     GeoControlSlots,
     GeoControlSlotsOutput,
@@ -101,6 +104,8 @@ from .native_slots import (
     QMGSE3BridgeOutput,
     QueryConditionedSE3RelationalSlots,
     StructuredSE3ControlSlots,
+    apply_slot_intervention,
+    compute_aux_slot_readout_loss,
 )
 from .nav_head import FactorizedNavActionHead
 from .qwen_vision_features import (
@@ -237,6 +242,7 @@ def _create_causal_mask_compat(
     cache_position: torch.Tensor,
     position_ids: Optional[torch.Tensor],
     mask_fn: Any = None,
+    past_key_values: Any = None,
 ) -> Any:
     """Call `transformers.masking_utils.create_causal_mask` across both transformers 5.3 (requires `cache_position`)
     and transformers >= 5.12 (removed `cache_position`)."""
@@ -253,7 +259,7 @@ def _create_causal_mask_compat(
         "config": config,
         "inputs_embeds": inputs_embeds,
         "attention_mask": attention_mask,
-        "past_key_values": None,
+        "past_key_values": past_key_values,
         "position_ids": position_ids,
     }
     if needs_cache_pos:
@@ -531,6 +537,11 @@ def apply_fsdp2_mixed_precision(
     sd_mod = getattr(model, "scale_donor", None)
     if sd_mod is not None and any(True for _ in sd_mod.parameters()):
         _shard(sd_mod, fp32_mp, "fp32_groups")
+
+    # 2d. Optional Stage-3 AuxSlotReadout computes in strict FP32 (absent -> no extra FSDP group)
+    aux_mod = getattr(model, "aux_slot_readout", None)
+    if aux_mod is not None and any(True for _ in aux_mod.parameters()):
+        _shard(aux_mod, fp32_mp, "fp32_groups")
 
     # 3. Root model: all remaining unsharded params share uniform storage dtype (FP32 master or BF16)
     _shard(model, bf16_nocast_mp, "bf16_groups")
@@ -1616,6 +1627,9 @@ class Stage2ForwardOutput:
     last_hidden: Optional[torch.Tensor] = None
     micro_grounder_out: Optional[QwenMicroGrounderOutput] = None
     next_kv_cache: Optional[ArmCKVCache] = None
+    # Stage-3 (default None): AuxSlotReadout predictions and the exact slot tokens injected into the LM
+    aux_slot_readout: Optional[Dict[str, torch.Tensor]] = None
+    injected_slot_tokens: Optional[torch.Tensor] = None
 
 
 def build_qwen35_config(tiny: bool = False) -> Qwen3_5Config:
@@ -1742,6 +1756,10 @@ class SpatialV2Stage2Model(nn.Module):
         zhi_loss_weight: float = 0.0,
         qmg_ckpt: Optional[str | Path] = None,
         qmg_grounder_only: Optional[bool] = None,
+        # Stage-3 AuxSlotReadout (default off -> 0 extra params, exact 0.0 legacy parity!)
+        use_aux_slot_readout: bool = False,
+        aux_slot_readout_weight: float = 0.2,
+        aux_slot_readout_hidden: Optional[int] = None,
     ) -> None:
         super().__init__()
         if frontend not in ("arm_c_native", "corresp_stem", "da3_nested"):
@@ -1798,6 +1816,11 @@ class SpatialV2Stage2Model(nn.Module):
         self.whole_vis_mask_prob = float(whole_vis_mask_prob)
         self.qmg_loss_weight = float(qmg_loss_weight)
         self.zhi_loss_weight = float(zhi_loss_weight)
+        self.use_aux_slot_readout = bool(use_aux_slot_readout)
+        self.aux_slot_readout_weight = float(aux_slot_readout_weight)
+        self.aux_slot_readout_hidden = (
+            int(aux_slot_readout_hidden) if aux_slot_readout_hidden is not None else (64 if tiny else 256)
+        )
         self.qmg_grounder_only = bool(freeze_qwen_vision) if qmg_grounder_only is None else bool(qmg_grounder_only)
         self._skip_pretrained_load = bool(skip_pretrained_load)
         self.optimizer_steps: int = 0
@@ -1847,6 +1870,9 @@ class SpatialV2Stage2Model(nn.Module):
                 relational_tau_max=self.relational_tau_max,
                 slot_gate_init=self.slot_gate_init,
                 whole_vis_mask_prob=self.whole_vis_mask_prob,
+                use_aux_slot_readout=self.use_aux_slot_readout,
+                aux_slot_readout_weight=self.aux_slot_readout_weight,
+                aux_slot_readout_hidden=self.aux_slot_readout_hidden,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -1928,6 +1954,9 @@ class SpatialV2Stage2Model(nn.Module):
                 relational_tau_max=self.relational_tau_max,
                 slot_gate_init=self.slot_gate_init,
                 whole_vis_mask_prob=self.whole_vis_mask_prob,
+                use_aux_slot_readout=self.use_aux_slot_readout,
+                aux_slot_readout_weight=self.aux_slot_readout_weight,
+                aux_slot_readout_hidden=self.aux_slot_readout_hidden,
             )
             self.vla_head_cfg = VLAActionHeadConfig(
                 vla_head_mode=self.vla_head_mode,
@@ -2183,6 +2212,11 @@ class SpatialV2Stage2Model(nn.Module):
                 load_vision_lora=(not self.qmg_grounder_only),
             )
 
+        # 7. Optional Stage-3 AuxSlotReadout (default off -> attribute None, 0 params, 0 state_dict keys)
+        self.aux_slot_readout: Optional[AuxSlotReadout] = None
+        if self.use_aux_slot_readout:
+            self._build_aux_slot_readout()
+
         # Cast non-protected submodules to param_dtype if requested while keeping protected tensors strict fp32
         if param_dtype is not None and param_dtype != torch.float32:
             self.to(dtype=param_dtype)
@@ -2365,11 +2399,53 @@ class SpatialV2Stage2Model(nn.Module):
         ):
             self.canonical_contact_conditioning = True
             self.qwen_oft_head.enable_canonical_contact(slot_dim=self.geo_slots_cfg.slot_dim)
+        # Auto-attach the Stage-3 AuxSlotReadout on cold reload of a bundle that carries `aux_slot_readout.*`
+        # tensors, so legacy cold loaders (e.g. `cold_load_consolidated_bundle`) stay strict on Stage-3 bundles.
+        if self._skip_pretrained_load and self.aux_slot_readout is None:
+            aux_hidden_key = "aux_slot_readout.heads.chiral.0.weight"
+            if aux_hidden_key in state_dict:
+                self.enable_aux_slot_readout(hidden=int(state_dict[aux_hidden_key].shape[0]))
         # P0.3: Promote protected target params to fp32 BEFORE copy_ so fp32 checkpoint values NEVER truncate!
         self.enforce_gated_deltanet_fp32()
         res = super().load_state_dict(state_dict, strict=strict, assign=assign)
         self.enforce_gated_deltanet_fp32()
         return res
+
+    def _build_aux_slot_readout(self, device: Optional[torch.device] = None) -> AuxSlotReadout:
+        if not self.use_geo_slots:
+            raise ValueError("use_aux_slot_readout=True requires use_geo_slots=True (arm_c_native frontend)")
+        mod = AuxSlotReadout(
+            slot_dim=int(self.geo_slots_cfg.slot_dim),
+            hidden=int(self.aux_slot_readout_hidden),
+            num_rel_tokens=4 if self.enable_relational_slots else 0,
+        )
+        if device is not None:
+            mod = mod.to(device=device)
+        self.aux_slot_readout = mod
+        return mod
+
+    def enable_aux_slot_readout(
+        self,
+        weight: Optional[float] = None,
+        hidden: Optional[int] = None,
+    ) -> AuxSlotReadout:
+        """Attach a freshly initialized FP32 AuxSlotReadout (Stage-2 bundle -> Stage-3 warm load).
+
+        All pre-existing tensors stay untouched, so a strict Stage-2 load followed by this call is an exact
+        "strict-minus-new-aux-head" warm start. Must run BEFORE FSDP2 sharding and optimizer construction.
+        """
+        if weight is not None:
+            self.aux_slot_readout_weight = float(weight)
+        if self.aux_slot_readout is not None:
+            return self.aux_slot_readout
+        if hidden is not None:
+            self.aux_slot_readout_hidden = int(hidden)
+        self.use_aux_slot_readout = True
+        self.geo_slots_cfg.use_aux_slot_readout = True
+        self.geo_slots_cfg.aux_slot_readout_weight = float(self.aux_slot_readout_weight)
+        self.geo_slots_cfg.aux_slot_readout_hidden = int(self.aux_slot_readout_hidden)
+        ref = next(self.parameters())
+        return self._build_aux_slot_readout(device=ref.device)
 
     def _load_qwen_visual_safetensors(self, ckpt_path: Path) -> int:
         sd: Dict[str, torch.Tensor] = {}
@@ -2745,7 +2821,16 @@ class SpatialV2Stage2Model(nn.Module):
         attention_mode: Optional[ArmCAttentionMode] = None,
         action_exit_layer: Optional[int] = None,
         run_aux_tap_heads: Optional[bool] = None,
+        # Stage-3 controls (all defaults -> exact legacy path)
+        slot_intervention_mode: str = "none",
+        slot_intervention_seed: int = 0,
+        lm_past_key_values: Optional[Any] = None,
+        logits_to_keep: int = 0,
     ) -> Stage2ForwardOutput | Tuple[Stage2ForwardOutput, torch.Tensor, Dict[str, torch.Tensor]]:
+        if slot_intervention_mode not in SLOT_INTERVENTION_MODES:
+            raise ValueError(
+                f"Unsupported slot_intervention_mode={slot_intervention_mode!r}; expected {SLOT_INTERVENTION_MODES}"
+            )
         bsz, n_views = rgb_qwen.shape[:2]
         device = rgb_qwen.device
 
@@ -2919,6 +3004,7 @@ class SpatialV2Stage2Model(nn.Module):
             and self.vla_head_mode != "none"
             and batch is None
             and labels is None
+            and lm_past_key_values is None
             and int(eff_action_exit) < n_total_layers
         )
         n_active_layers = int(eff_action_exit) if can_early_exit else n_total_layers
@@ -2939,6 +3025,8 @@ class SpatialV2Stage2Model(nn.Module):
 
         captured_taps: Dict[int, torch.Tensor] = {}
         slots_out = front_out.slots_out
+        inj_slot_tokens: Optional[torch.Tensor] = None
+        inj_slot_pv: Optional[torch.Tensor] = None
         qmg_out: Optional[QwenMicroGrounderOutput] = None
         qmg_sup_out: Optional[QwenMicroGrounderOutput] = None
         grounding_lid = int(self.micro_grounder_cfg.grounding_lm_layer)
@@ -2986,8 +3074,8 @@ class SpatialV2Stage2Model(nn.Module):
                 "position_embeddings": position_embeddings,
                 "attention_mask": layer_mask,
                 "position_ids": text_position_ids,
-                "past_key_values": None,
-                "use_cache": False,
+                "past_key_values": lm_past_key_values,
+                "use_cache": lm_past_key_values is not None,
             }
             if dl_takes_cache_pos:
                 dl_kwargs["cache_position"] = pos_1d
@@ -3083,10 +3171,19 @@ class SpatialV2Stage2Model(nn.Module):
                     )
                     front_out.slots_out = slots_out
             if lid in slot_layer_ids and slots_out is not None:
+                if inj_slot_tokens is None:
+                    # G3 interventions act strictly on the tokens entering LM slot cross-attention
+                    # (`none` returns the identical tensors -> exact 0.0 legacy parity).
+                    inj_slot_tokens, inj_slot_pv = apply_slot_intervention(
+                        slots_out.slot_tokens,
+                        mode=slot_intervention_mode,
+                        seed=slot_intervention_seed,
+                        slot_tokens_per_view=slots_out.slot_tokens_per_view,
+                    )
                 hidden_states = self.slot_cross_attns[str(lid)](
                     hidden_states,
-                    slot_tokens=slots_out.slot_tokens,
-                    slot_tokens_per_view=slots_out.slot_tokens_per_view,
+                    slot_tokens=inj_slot_tokens,
+                    slot_tokens_per_view=inj_slot_pv,
                     vis_tokens_per_view=vis_per_view,
                     num_views=n_views,
                     streaming_causal=streaming_causal,
@@ -3219,7 +3316,15 @@ class SpatialV2Stage2Model(nn.Module):
                 )
                 action_dist = ActionDistributionOutput(mode="flow_expert", actions_mean=sampled)
 
-        logits = self.lm.lm_head(last_hidden) if want_logits else None
+        aux_slot_out: Optional[Dict[str, torch.Tensor]] = None
+        if self.aux_slot_readout is not None and slots_out is not None:
+            aux_slot_out = self.aux_slot_readout(slots_out.slot_tokens)
+
+        if want_logits:
+            logits_src = last_hidden if int(logits_to_keep) <= 0 else last_hidden[:, -int(logits_to_keep) :, :]
+            logits = self.lm.lm_head(logits_src)
+        else:
+            logits = None
 
         out = Stage2ForwardOutput(
             logits=logits,
@@ -3235,6 +3340,8 @@ class SpatialV2Stage2Model(nn.Module):
             last_hidden=last_hidden if not want_logits else None,
             micro_grounder_out=qmg_out,
             next_kv_cache=front_out.trunk_out.next_kv_cache if front_out.trunk_out is not None else None,
+            aux_slot_readout=aux_slot_out,
+            injected_slot_tokens=inj_slot_tokens,
         )
 
         if batch is not None or labels is not None:
@@ -3835,6 +3942,15 @@ class SpatialV2Stage2Model(nn.Module):
             + (self.zhi_loss_weight * l_zhi if self.zhi_loss_weight > 0.0 else 0.0)
             + (self.qmg_loss_weight * l_qmg if self.micro_grounder is not None else 0.0)
         )
+        # 7. L_aux_slot: Stage-3 AuxSlotReadout (term exists ONLY when the head is attached -> legacy parity)
+        if self.aux_slot_readout is not None:
+            if out.aux_slot_readout is not None:
+                l_aux_slot, aux_m = compute_aux_slot_readout_loss(out.aux_slot_readout, batch)
+                metrics.update(aux_m)
+            else:
+                l_aux_slot = sum(p.float().sum() for p in self.aux_slot_readout.parameters()) * 0.0
+            metrics["l_aux_slot"] = l_aux_slot.detach()
+            total_loss = total_loss + self.aux_slot_readout_weight * l_aux_slot
         metrics["total_loss"] = total_loss.detach()
         metrics["fusion_gate"] = out.frontend_out.fusion_gate_value
         return total_loss, metrics
@@ -3959,7 +4075,7 @@ class SpatialV2Stage2Model(nn.Module):
         """Map a parameter name to its subsystem (`lm`, `geometry`, `slots`, `vla`, or `aux`)."""
         if param_name.startswith(("flow_expert.", "qwen_oft_head.", "nav_action_head.")):
             return "vla"
-        if param_name.startswith(("frontend.geo_slots.", "slot_cross_attns.", "micro_grounder.")):
+        if param_name.startswith(("frontend.geo_slots.", "slot_cross_attns.", "micro_grounder.", "aux_slot_readout.")):
             return "slots"
         if param_name.startswith(
             ("frontend.", "front_pose_head.", "front_depth_head.", "tap_pose_heads.", "tap_depth_heads.", "tap_cam_projs.")
@@ -4042,6 +4158,8 @@ class SpatialV2Stage2Model(nn.Module):
         prev_entity_state: Optional[StructuredEntityState] = None,
         attention_mode: Optional[ArmCAttentionMode] = None,
         action_exit_layer: Optional[int] = None,
+        slot_intervention_mode: str = "none",
+        slot_intervention_seed: int = 0,
     ) -> Stage2ForwardOutput:
         """Single-checkpoint unified SpatialV2 contract (ZERO external tool calls!).
 
@@ -4201,9 +4319,278 @@ class SpatialV2Stage2Model(nn.Module):
             prev_entity_state=prev_entity_state,
             attention_mode=attention_mode,
             action_exit_layer=action_exit_layer,
+            slot_intervention_mode=slot_intervention_mode,
+            slot_intervention_seed=slot_intervention_seed,
         )
         assert isinstance(out, Stage2ForwardOutput)
         return out
+
+    # ------------------------------------------------------------------
+    # Stage-3 zero-tool KV-cached generation
+    # ------------------------------------------------------------------
+
+    def new_lm_cache(self) -> Any:
+        """Fresh hybrid KV + GatedDeltaNet state cache for the Qwen3.5 text stack.
+
+        transformers 5.3 ships `Qwen3_5DynamicCache` (conv/recurrent lists + KV lists, `has_previous_state`
+        property, `cache_position`-driven decode); transformers >= 5.12 folds the same state into
+        `DynamicCache(config=...)` (`has_previous_state(layer_idx)`). Both expose the layer API the decoder uses.
+        """
+        lm_text = self.lm.model.language_model
+        import transformers.models.qwen3_5.modeling_qwen3_5 as _qwen35_modeling
+
+        legacy_cls = getattr(_qwen35_modeling, "Qwen3_5DynamicCache", None)
+        if legacy_cls is not None:
+            return legacy_cls(config=lm_text.config)
+        from transformers.cache_utils import DynamicCache
+
+        return DynamicCache(config=lm_text.config)
+
+    def lm_decode_step(
+        self,
+        token_ids: torch.Tensor,
+        cache: Any,
+        cache_pos: int,
+        attention_mask_2d: Optional[torch.Tensor],
+        slot_tokens: Optional[torch.Tensor],
+        mrope_time_offset: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """One cached autoregressive step: `token_ids [B, 1]` at absolute position `cache_pos` -> `(logits, h)`.
+
+        Mirrors the prefill decoder loop exactly (flat text position ids, MRoPE temporal offset for
+        frame-anchored prompts, slot cross-attention at the same layers with the same injected tokens).
+        Slots are prompt-only and fixed after prefill, so generated tokens never feed back into them.
+        """
+        lm_text = self.lm.model.language_model
+        bsz = int(token_ids.shape[0])
+        emb = lm_text.embed_tokens(token_ids)
+        device = emb.device
+        pos = torch.full((1,), int(cache_pos), device=device, dtype=torch.long)
+        text_pos = pos.view(1, 1).expand(bsz, 1)
+        mrope = text_pos.unsqueeze(0).expand(3, bsz, 1).clone()
+        if mrope_time_offset is not None:
+            mrope[0] = mrope[0] + mrope_time_offset.to(device=device, dtype=torch.long).view(bsz, 1)
+        causal_mask = _create_causal_mask_compat(
+            config=lm_text.config,
+            inputs_embeds=emb,
+            attention_mask=attention_mask_2d,
+            cache_position=pos,
+            position_ids=text_pos,
+            past_key_values=cache,
+        )
+        slot_layer_ids = (
+            set(self.slot_inject_layers) if (self.use_geo_slots and len(self.slot_cross_attns) > 0) else set()
+        )
+        hidden = emb
+        position_embeddings = lm_text.rotary_emb(hidden, mrope)
+        for i, decoder_layer in enumerate(lm_text.layers):
+            is_linear = lm_text.config.layer_types[i] == "linear_attention"
+            dl_cls = type(decoder_layer)
+            dl_takes_cache_pos = _DECODER_LAYER_TAKES_CACHE_POS.get(dl_cls)
+            if dl_takes_cache_pos is None:
+                dl_takes_cache_pos = "cache_position" in inspect.signature(decoder_layer.forward).parameters
+                _DECODER_LAYER_TAKES_CACHE_POS[dl_cls] = dl_takes_cache_pos
+            dl_kwargs: Dict[str, Any] = {
+                "position_embeddings": position_embeddings,
+                "attention_mask": None if is_linear else causal_mask,
+                "position_ids": text_pos,
+                "past_key_values": cache,
+                "use_cache": True,
+            }
+            if dl_takes_cache_pos:
+                dl_kwargs["cache_position"] = pos
+            hidden = decoder_layer(hidden, **dl_kwargs)
+            lid = i + 1
+            if lid in slot_layer_ids and slot_tokens is not None:
+                hidden = self.slot_cross_attns[str(lid)](hidden, slot_tokens=slot_tokens)
+        hidden = lm_text.norm(hidden)
+        return self.lm.lm_head(hidden), hidden
+
+    @torch.no_grad()
+    def generate_zero_tool(
+        self,
+        rgb_da3: torch.Tensor,
+        rgb_qwen: torch.Tensor,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        *,
+        max_new_tokens: int = 64,
+        temperature: float = 0.0,
+        slot_intervention_mode: str = "none",
+        slot_intervention_seed: int = 0,
+        frame_indices: Optional[torch.Tensor] = None,
+        timestamps: Optional[torch.Tensor] = None,
+        view_mask: Optional[torch.Tensor] = None,
+        stream_ids: Optional[torch.Tensor] = None,
+        prompt_attention_mask: Optional[torch.Tensor] = None,
+        K_supplied: Optional[torch.Tensor] = None,
+        K_ref_hw: Optional[Tuple[int, int]] = None,
+        eos_token_id: Optional[int | Sequence[int]] = None,
+        pad_token_id: Optional[int] = None,
+        tokenizer: Optional[Any] = None,
+        sample_seed: int = 0,
+        return_step_logits: bool = False,
+        slot_shuffle_seed: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Zero-tool QA generation: one visual + Arm C + L8 QMG + SE(3)/relational slot prefill, then
+        greedy (or temperature) KV-cached decoding that reuses `past_key_values` and explicit `cache_position`.
+
+        `input_ids` must hold the prompt only (zero gold tokens); slots read it via
+        `allow_full_prompt_slots=True` (or `prompt_attention_mask` when given). Runs in `eval()` so
+        WholeVisMask is exactly off, then restores the caller's train/eval mode.
+        Returns `generated_ids [B, T]` (pad after EOS), `texts`, `prefill_ms`, `decode_ms`, `z_final`,
+        `finished`, `slots`, and (optionally) `step_logits` (fp32 next-token logits per step).
+        `texts` holds the `<answer>...</answer>` payload when present (else the full decode); `raw_texts`
+        holds the full decode. `slot_shuffle_seed` aliases `slot_intervention_seed` (eval-lane contract).
+        """
+        if slot_shuffle_seed is not None:
+            slot_intervention_seed = int(slot_shuffle_seed)
+        if slot_intervention_mode not in SLOT_INTERVENTION_MODES:
+            raise ValueError(
+                f"Unsupported slot_intervention_mode={slot_intervention_mode!r}; expected {SLOT_INTERVENTION_MODES}"
+            )
+        if int(max_new_tokens) < 1:
+            raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
+        was_training = self.training
+        self.eval()
+        try:
+            device = input_ids.device
+            bsz, n_views = int(rgb_qwen.shape[0]), int(rgb_qwen.shape[1])
+
+            def _sync() -> None:
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+
+            if eos_token_id is None and tokenizer is not None:
+                eos_token_id = getattr(tokenizer, "eos_token_id", None)
+            eos_ids = (
+                []
+                if eos_token_id is None
+                else ([int(eos_token_id)] if isinstance(eos_token_id, int) else [int(x) for x in eos_token_id])
+            )
+            if pad_token_id is None:
+                tok_pad = getattr(tokenizer, "pad_token_id", None) if tokenizer is not None else None
+                pad_token_id = int(tok_pad) if tok_pad is not None else (eos_ids[0] if eos_ids else 0)
+            eos_t = torch.tensor(eos_ids, device=device, dtype=torch.long) if eos_ids else None
+            gen = torch.Generator(device=device).manual_seed(int(sample_seed)) if float(temperature) > 0.0 else None
+
+            def _select(logits_2d: torch.Tensor) -> torch.Tensor:
+                if float(temperature) <= 0.0:
+                    return logits_2d.argmax(dim=-1)
+                probs = torch.softmax(logits_2d.float() / float(temperature), dim=-1)
+                return torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)
+
+            cache = self.new_lm_cache()
+            _sync()
+            t_pre0 = time.perf_counter()
+            out = self.forward(
+                rgb_qwen=rgb_qwen,
+                rgb_da3=rgb_da3,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                prompt_attention_mask=prompt_attention_mask,
+                timestamps=timestamps,
+                stream_ids=stream_ids,
+                view_mask=view_mask,
+                frame_ids=frame_indices,
+                K_supplied=K_supplied,
+                K_ref_hw=K_ref_hw,
+                return_logits=True,
+                allow_full_prompt_slots=True,
+                run_aux_tap_heads=False,
+                slot_intervention_mode=slot_intervention_mode,
+                slot_intervention_seed=slot_intervention_seed,
+                lm_past_key_values=cache,
+                logits_to_keep=1,
+            )
+            assert isinstance(out, Stage2ForwardOutput) and out.logits is not None
+            logits_last = out.logits[:, -1, :].float()
+            next_tok = _select(logits_last)
+            _sync()
+            prefill_ms = (time.perf_counter() - t_pre0) * 1000.0
+
+            l_vis = int(out.vis_base.shape[1] * out.vis_base.shape[2])
+            seq_prefill = l_vis + int(input_ids.shape[1])
+            vm_bool = (
+                view_mask.to(device=device).bool()
+                if view_mask is not None
+                else torch.ones((bsz, n_views), dtype=torch.bool, device=device)
+            )
+            attn_2d: Optional[torch.Tensor] = None
+            if attention_mask is not None or not bool(vm_bool.all().item()):
+                vis_attn = vm_bool.unsqueeze(-1).expand(bsz, n_views, l_vis // n_views).reshape(bsz, l_vis).long()
+                txt_attn = (
+                    attention_mask.to(device=device, dtype=torch.long)
+                    if attention_mask is not None
+                    else torch.ones((bsz, int(input_ids.shape[1])), dtype=torch.long, device=device)
+                )
+                attn_2d = torch.cat([vis_attn, txt_attn], dim=1)
+            mrope_off: Optional[torch.Tensor] = None
+            if frame_indices is not None:
+                f_ids = torch.as_tensor(frame_indices, device=device, dtype=torch.long)
+                if f_ids.ndim == 1:
+                    f_ids = f_ids.unsqueeze(0).expand(bsz, -1)
+                if tuple(f_ids.shape) == (bsz, n_views):
+                    mrope_off = f_ids.clamp_min(0).max(dim=1).values
+
+            step_logits: Optional[List[torch.Tensor]] = [logits_last] if return_step_logits else None
+            finished = torch.zeros((bsz,), dtype=torch.bool, device=device)
+            gen_cols: List[torch.Tensor] = []
+            _sync()
+            t_dec0 = time.perf_counter()
+            for t in range(int(max_new_tokens)):
+                tok = torch.where(finished, torch.full_like(next_tok, int(pad_token_id)), next_tok)
+                gen_cols.append(tok)
+                if eos_t is not None:
+                    finished = finished | torch.isin(tok, eos_t)
+                if t == int(max_new_tokens) - 1 or bool(finished.all().item()):
+                    break
+                if attn_2d is not None:
+                    attn_2d = torch.cat([attn_2d, torch.ones((bsz, 1), dtype=attn_2d.dtype, device=device)], dim=1)
+                logits_step, _ = self.lm_decode_step(
+                    tok.view(bsz, 1),
+                    cache,
+                    cache_pos=seq_prefill + t,
+                    attention_mask_2d=attn_2d,
+                    slot_tokens=out.injected_slot_tokens,
+                    mrope_time_offset=mrope_off,
+                )
+                logits_last = logits_step[:, -1, :].float()
+                if step_logits is not None:
+                    step_logits.append(logits_last)
+                next_tok = _select(logits_last)
+            _sync()
+            decode_ms = (time.perf_counter() - t_dec0) * 1000.0
+
+            generated_ids = torch.stack(gen_cols, dim=1)
+            texts: Optional[List[str]] = None
+            raw_texts: Optional[List[str]] = None
+            if tokenizer is not None and hasattr(tokenizer, "decode"):
+                texts, raw_texts = [], []
+                for row in generated_ids.tolist():
+                    cut = next((j for j, x in enumerate(row) if x in eos_ids), len(row))
+                    raw = str(tokenizer.decode(row[:cut], skip_special_tokens=True))
+                    m_ans = re.search(r"<answer>(.*?)(?:</answer>|$)", raw, flags=re.DOTALL)
+                    raw_texts.append(raw)
+                    texts.append(m_ans.group(1).strip() if m_ans is not None else raw.strip())
+            return {
+                "generated_ids": generated_ids,
+                "texts": texts,
+                "raw_texts": raw_texts,
+                "tool_calls": 0,
+                "prefill_ms": float(prefill_ms),
+                "decode_ms": float(decode_ms),
+                "z_final": out.geometry.z_final if out.geometry is not None else None,
+                "finished": finished,
+                "slots": out.slots,
+                "slot_intervention_mode": slot_intervention_mode,
+                "prompt_len": int(input_ids.shape[1]),
+                "prefill_seq_len": int(seq_prefill),
+                "step_logits": step_logits,
+            }
+        finally:
+            if was_training:
+                self.train()
 
     def export_config_dict(self) -> Dict[str, Any]:
         """Serialize complete self-contained architecture config (zero Trinity YAML/path dependencies, P0.8)."""
@@ -4262,6 +4649,9 @@ class SpatialV2Stage2Model(nn.Module):
             "relational_tau_max": float(self.relational_tau_max),
             "slot_gate_init": float(self.slot_gate_init),
             "whole_vis_mask_prob": float(self.whole_vis_mask_prob),
+            "use_aux_slot_readout": bool(self.aux_slot_readout is not None),
+            "aux_slot_readout_weight": float(self.aux_slot_readout_weight),
+            "aux_slot_readout_hidden": int(self.aux_slot_readout_hidden),
             "qmg_loss_weight": float(self.qmg_loss_weight),
             "zhi_loss_weight": float(self.zhi_loss_weight),
             "optimizer_steps": int(getattr(self, "optimizer_steps", 0)),
@@ -4406,6 +4796,9 @@ class SpatialV2Stage2Model(nn.Module):
             whole_vis_mask_prob=float(cfg.get("whole_vis_mask_prob", gs_cfg_d.get("whole_vis_mask_prob", 0.0))),
             qmg_loss_weight=float(cfg.get("qmg_loss_weight", 0.5)),
             zhi_loss_weight=float(cfg.get("zhi_loss_weight", 0.0)),
+            use_aux_slot_readout=bool(cfg.get("use_aux_slot_readout", False)),
+            aux_slot_readout_weight=float(cfg.get("aux_slot_readout_weight", 0.2)),
+            aux_slot_readout_hidden=cfg.get("aux_slot_readout_hidden"),
         )
 
         # Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -4463,6 +4856,9 @@ class SpatialV2Stage2Model(nn.Module):
             slot_gate_init=cfg.geo_slots.slot_gate_init,
             whole_vis_mask_prob=cfg.geo_slots.whole_vis_mask_prob,
             zhi_loss_weight=cfg.zhi_loss_weight,
+            use_aux_slot_readout=cfg.geo_slots.use_aux_slot_readout,
+            aux_slot_readout_weight=cfg.geo_slots.aux_slot_readout_weight,
+            aux_slot_readout_hidden=cfg.geo_slots.aux_slot_readout_hidden,
         )
         kwargs.update(overrides)
         return cls(**kwargs)  # type: ignore[arg-type]

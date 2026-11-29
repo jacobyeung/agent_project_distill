@@ -1,0 +1,454 @@
+"""CPU tests for `eval_g3_gate.py`, `eval_7bench_qa.py`, and `orchard_eval_qa_launch.sh`."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from spatial_v2 import eval_7bench_qa as E
+from spatial_v2 import eval_g3_gate as G
+
+SPATIAL_V2_DIR = Path(E.__file__).resolve().parent
+MOCK_SPEC = f"{__name__}:make_mock_model"
+
+
+# ---------------------------------------------------------------------------------------------------
+# Mock zero-tool model + synthetic sealed bundle
+# ---------------------------------------------------------------------------------------------------
+
+
+class MockZeroToolModel:
+    """Answers from `mock_answers.json` in the bundle dir: {"none": {qid: text}, "shuffle": {qid: text}}."""
+
+    is_mock = True
+    training = False
+
+    def __init__(self, answers: Dict[str, Dict[str, str]], behavior: str = "") -> None:
+        self.answers = answers
+        self.behavior = behavior
+        self.calls: List[str] = []
+
+    def generate_zero_tool(self, prompt_text: str, model_input: Dict[str, Any], max_new_tokens: int = 32,
+                           temperature: float = 0.0, slot_intervention_mode: str = "none", **_: Any) -> Dict[str, Any]:
+        assert temperature == 0.0
+        assert "gold" not in model_input and "answer" not in model_input
+        qid = model_input["qid"]
+        self.calls.append(f"{slot_intervention_mode}:{qid}")
+        if self.behavior == "subprocess":
+            subprocess.run(["true"])
+        table = self.answers.get(slot_intervention_mode) or self.answers["none"]
+        text = table.get(qid, self.answers["none"].get(qid, ""))
+        return {"generated_ids": None, "texts": [text], "prefill_ms": 10.0, "decode_ms": 5.0}
+
+
+def make_mock_model(bundle_dir: str) -> MockZeroToolModel:
+    cfg = json.loads((Path(bundle_dir) / "mock_answers.json").read_text())
+    return MockZeroToolModel(cfg["answers"], cfg.get("behavior", ""))
+
+
+GDN_NAMES = [f"lm.model.language_model.layers.{i}.linear_attn.{p}" for i in range(2) for p in ("A_log", "dt_bias", "norm.weight")]
+
+
+def make_bundle(root: Path, *, gdn_dtype: torch.dtype = torch.float32, extra_keys: Optional[List[str]] = None,
+                answers: Optional[Dict[str, Dict[str, str]]] = None, behavior: str = "") -> Path:
+    b = root / "bundle"
+    b.mkdir(parents=True, exist_ok=True)
+    sd = {n: torch.zeros(4, dtype=gdn_dtype) for n in GDN_NAMES}
+    sd["lm.model.embed_tokens.weight"] = torch.randn(8, 4, dtype=torch.bfloat16)
+    for k in extra_keys or []:
+        sd[k] = torch.zeros(2)
+    save_file(sd, str(b / "model_consolidated.safetensors"))
+    sha = hashlib.sha256((b / "model_consolidated.safetensors").read_bytes()).hexdigest()
+    (b / "model_config.json").write_text(json.dumps({"tiny": True, "requires_teacher_files": False,
+                                                     "external_tool_calls_at_inference": False}))
+    (b / "dtype_manifest.json").write_text(json.dumps({
+        "weights_file": "model_consolidated.safetensors", "weights_sha256": sha,
+        "gated_deltanet_fp32_count": len(GDN_NAMES), "gated_deltanet_fp32_tensors": {n: "torch.float32" for n in GDN_NAMES},
+        "requires_teacher_files": False}))
+    (b / "mock_answers.json").write_text(json.dumps({"answers": answers or {"none": {}}, "behavior": behavior}))
+    return b
+
+
+def write_jsonl(path: Path, rows: List[Dict[str, Any]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path
+
+
+# ---------------------------------------------------------------------------------------------------
+# 1. Canonical parsers and VSIBench MRA
+# ---------------------------------------------------------------------------------------------------
+
+
+def _lab_mra(pred, target, start=0.5, end=0.95, interval=0.05):
+    """Verbatim copy of agent/evaluation/scoring.py::mean_relative_accuracy (official VSIBench)."""
+    if pred is None or target is None or target == 0:
+        return 0.0
+    num_pts = (end - start) / interval + 2
+    conf = np.linspace(start, end, int(num_pts))
+    return float(((abs(pred - target) / target) <= 1 - conf).mean())
+
+
+OPTS = ["A. 1.2 m", "B. 2.3 m", "C. 3.1 m", "D. 4.0 m"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("B", "B"), ("B.", "B"), ("(C)", "C"), ("**D**", "D"), ("Answer: A", "A"), ("The answer is (B).", "B"),
+        ("<answer>C</answer>", "C"), ("<think>maybe A</think> D", "D"), ("B) 2.3 m", "B"), ("2.3 m", "B"),
+        ("A or B", None), ("A, B", None), ("Answer: A ... answer: B", None), ("E", None), ("", None),
+        ("I cannot tell from the video.", None), ("a chair is closer", None), ("b", "B"), ("A chair", None),
+    ],
+)
+def test_parse_mcq_letter(text, expected):
+    assert E.parse_mcq_letter(text, options=OPTS) == expected
+
+
+def test_mcq_scoring_gold_forms():
+    assert E.score_prediction("mcq", "B", "B", OPTS)[0] == 1.0
+    assert E.score_prediction("mcq", "B", "2.3 m", OPTS)[0] == 1.0  # gold given as option text
+    assert E.score_prediction("mcq", "B", 1, OPTS)[0] == 1.0  # gold given as option index
+    assert E.score_prediction("mcq", "A or B", "B", OPTS)[0] == 0.0
+    assert E.score_prediction("mcq", "garbage!!", "B", OPTS)[0] == 0.0
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [("3.5", 3.5), ("about 1,234 cm", 1234.0), ("45%", 45.0), (".5 meters", 0.5), ("Answer: 7", 7.0),
+     ("<answer>2.25</answer>", 2.25), ("first 2 then 3", 3.0), ("three chairs", 3.0), ("", None),
+     ("I cannot determine the distance.", None), ("unknown", None), ("-1.5", -1.5)],
+)
+def test_parse_number(text, expected):
+    assert E.parse_number(text) == expected
+
+
+def test_mra_matches_official_grid_and_edges():
+    assert len(np.linspace(0.5, 0.95, int((0.95 - 0.5) / 0.05 + 2))) == 10
+    for gt in (0.37, 1.0, 2.5, 13.0, 250.0):
+        for ratio in np.linspace(0.0, 2.2, 89):
+            p = float(gt * ratio)
+            assert E.mean_relative_accuracy(p, gt) == _lab_mra(p, gt)
+    assert E.mean_relative_accuracy(2.0, 2.0) == 1.0
+    assert E.mean_relative_accuracy(1.5, 1.0) == pytest.approx(0.1)
+    assert E.mean_relative_accuracy(1.05, 1.0) == _lab_mra(1.05, 1.0)  # tie on the 0.95 boundary
+    assert E.mean_relative_accuracy(None, 1.0) == 0.0
+    assert E.mean_relative_accuracy(1.0, 0.0) == 0.0
+    assert E.score_prediction("numeric", "I refuse", "3")[0] == 0.0
+    assert E.score_prediction("numeric", "{malformed", "3")[0] == 0.0
+    assert E.score_prediction("numeric", "50%", "50")[0] == 1.0
+    assert E.score_prediction("numeric", "1,000", "1000")[0] == 1.0
+
+
+def test_parse_label_closed_set():
+    yaw = ["clockwise", "counterclockwise"]
+    assert E.parse_label("Counterclockwise (left).", yaw) == "counterclockwise"
+    assert E.parse_label("counter-clockwise", yaw) == "counterclockwise"
+    assert E.parse_label("clockwise", yaw) == "clockwise"
+    assert E.parse_label("clockwise or counterclockwise", yaw) is None
+    assert E.parse_label("The babyfoot table is larger.", ["table", "babyfoot table"]) == "babyfoot table"
+    assert E.parse_label("", yaw) is None
+    assert E.score_prediction("label", "Answer: left", "left", None, ["front", "right", "back", "left"])[0] == 1.0
+
+
+def test_gold_never_reaches_model_and_tool_markers():
+    with pytest.raises(E.GoldLeakError):
+        E.assert_no_gold_in_model_input({"qid": "x", "media": {"ground_truth": 3}})
+    with pytest.raises(E.ZeroToolViolation):
+        E.assert_zero_tool_text("<tool_obs>depth=3</tool_obs> 3.0")
+    with pytest.raises(E.ZeroToolViolation):
+        E.assert_zero_tool_text('{"tool_calls": [1]}')
+    E.assert_zero_tool_text("The chair is 3.0 m away")
+
+
+# ---------------------------------------------------------------------------------------------------
+# 2. Sealed bundle verification
+# ---------------------------------------------------------------------------------------------------
+
+
+def test_bundle_verification_fail_closed(tmp_path):
+    b = make_bundle(tmp_path / "ok")
+    info = E.verify_sealed_bundle(b)
+    assert info["da3_metric_exported"] is False and info["gated_deltanet_fp32"] == "6/6"
+    with pytest.raises(E.BundleVerificationError):
+        E.verify_sealed_bundle(b, expected_sha256="0" * 64)
+    b2 = make_bundle(tmp_path / "da3", extra_keys=["frontend.da3_metric.head.weight"])
+    with pytest.raises(E.BundleVerificationError):
+        E.verify_sealed_bundle(b2)
+    b3 = make_bundle(tmp_path / "bf16", gdn_dtype=torch.bfloat16)
+    with pytest.raises(E.BundleVerificationError):
+        E.verify_sealed_bundle(b3)
+    b4 = make_bundle(tmp_path / "tamper")
+    with (b4 / "model_consolidated.safetensors").open("ab") as f:
+        f.write(b"\x00")
+    with pytest.raises(E.BundleVerificationError):
+        E.verify_sealed_bundle(b4)
+    cfg = json.loads((b / "model_config.json").read_text())
+    cfg["tiny"] = False
+    (b / "model_config.json").write_text(json.dumps(cfg))
+    with pytest.raises(E.BundleVerificationError):  # non-tiny bundle needs 72/72
+        E.verify_sealed_bundle(b)
+
+
+# ---------------------------------------------------------------------------------------------------
+# 3. G3 gate end-to-end with a mock generate_zero_tool model
+# ---------------------------------------------------------------------------------------------------
+
+
+def _g3_data(root: Path) -> Dict[str, Any]:
+    r0 = []
+    for i in range(20):
+        if i % 2 == 0:
+            r0.append({"qid": f"r0:{i}", "category": "rel_dist", "question": f"Which is closest? {i}", "options": OPTS,
+                       "answer_type": "mcq", "gold": "B"})
+        else:
+            r0.append({"qid": f"r0:{i}", "category": "abs_dist", "question": f"How far? {i}", "answer_type": "numeric", "gold": "2.0"})
+    tw = []
+    yaw = ["clockwise", "counterclockwise"]
+    for p in range(10):
+        ga, gb = ("clockwise", "counterclockwise") if p % 2 == 0 else ("counterclockwise", "clockwise")
+        for role, g in (("a", ga), ("b", gb)):
+            tw.append({"qid": f"tw:{p}{role}", "category": "motion_yaw", "question": f"Turn? {p}{role}", "answer_type": "label",
+                       "label_set": yaw, "gold": g, "twin_pair_id": f"pair{p}", "twin_role": role, "twin_type": "motion_yaw_reversal",
+                       "is_ordinary_non_twin": False})
+    for j in range(10):
+        tw.append({"qid": f"tw:o{j}", "category": "metric_distance", "question": f"Distance {j}?", "answer_type": "numeric",
+                   "gold": "1.0", "is_ordinary_non_twin": True})
+    return {"r0": write_jsonl(root / "r0_dev.jsonl", r0), "tw": write_jsonl(root / "dev_twins.jsonl", tw), "r0_rows": r0, "tw_rows": tw}
+
+
+def _perfect(rows):
+    out = {}
+    for r in rows:
+        out[r["qid"]] = r["gold"]
+    return out
+
+
+def _run_g3(tmp_path: Path, answers: Dict[str, Dict[str, str]], baseline: Dict[str, str], extra: Optional[List[str]] = None):
+    d = _g3_data(tmp_path / "data")
+    b = make_bundle(tmp_path / "b", answers=answers)
+    bl = write_jsonl(tmp_path / "b0.jsonl", [{"_header": {"model": "B0"}}] + [{"qid": q, "pred_text": t} for q, t in baseline.items()])
+    out = tmp_path / "out"
+    argv = ["--bundle-dir", str(b), "--mock-model", MOCK_SPEC, "--r0-dev-jsonl", str(d["r0"]), "--dev-twins-jsonl", str(d["tw"]),
+            "--baseline-preds-jsonl", str(bl), "--out-dir", str(out)] + (extra or [])
+    rc = G.main(argv)
+    return rc, json.loads((out / "g3_gate_receipt.json").read_text()), d, out
+
+
+def _answers_for(d_r0, d_tw, r0_wrong: int, tw_pairs_wrong: int, ord_wrong: int):
+    none = _perfect(d_r0 + d_tw)
+    for i in range(r0_wrong):
+        q = f"r0:{i}"
+        none[q] = "A" if i % 2 == 0 else "9.0"
+    for p in range(tw_pairs_wrong):
+        none[f"tw:{p}b"] = none[f"tw:{p}a"]  # invariant answer -> pair fails
+    for j in range(ord_wrong):
+        none[f"tw:o{j}"] = "5.0"
+    shuffle = {q: ("C" if q.startswith("r0:") and int(q.split(":")[1]) % 2 == 0 else "clockwise" if q.startswith("tw:") and "o" not in q else "9.0")
+               for q in none}
+    return {"none": none, "shuffle": shuffle}
+
+
+def test_g3_gate_pass(tmp_path):
+    d = _g3_data(tmp_path / "probe")
+    ans = _answers_for(d["r0_rows"], d["tw_rows"], r0_wrong=0, tw_pairs_wrong=1, ord_wrong=0)
+    base = dict(ans["none"])
+    for i in range(4):  # B0 misses 4/20 R0 items -> +20 pp
+        base[f"r0:{i}"] = "A" if i % 2 == 0 else "9.0"
+    rc, rec, _, out = _run_g3(tmp_path, ans, base)
+    g = rec["gates"]
+    assert rc == 0 and rec["overall"] == "PASS", rec
+    assert g["r0_dev_delta"]["delta_pp"] == pytest.approx(20.0) and g["r0_dev_delta"]["verdict"] == "PASS"
+    assert g["dev_twins"]["both_twins_correct_pct"] == pytest.approx(90.0)
+    assert g["dev_twins"]["correct_flip_pct"] == pytest.approx(90.0)
+    assert g["dev_twins"]["spurious_invariance_pct"] == pytest.approx(10.0)
+    assert g["dev_twins"]["ordinary_drop_pp"] == pytest.approx(0.0)
+    assert g["slot_shuffle_drop"]["verdict"] == "PASS" and g["slot_shuffle_drop"]["drop_pp"] > 10.0
+    assert g["geometry"]["verdict"] == "SKIPPED"
+    assert rec["bundle"]["da3_metric_exported"] is False and rec["eval_state"]["whole_vis_mask_eval"] == 0.0
+    assert rec["zero_tool"]["tool_calls"] == 0 and len(rec["bundle_sha256"]) == 64
+    hdr, rows = E.read_pred_jsonl(out / "preds_shuffle.jsonl")
+    assert hdr["bundle_sha256"] == rec["bundle_sha256"] and {r["slot_intervention_mode"] for r in rows} == {"shuffle"}
+    assert len(rows) == 20 + 30  # exact same questions as the clean pass
+
+
+def test_g3_gate_threshold_fails(tmp_path):
+    d = _g3_data(tmp_path / "probe")
+    # (a) R0 delta exactly +2.5 pp?  20 items -> +5 pp per item; use 0 vs 0 -> delta 0 -> FAIL
+    ans = _answers_for(d["r0_rows"], d["tw_rows"], 0, 0, 0)
+    rc, rec, _, _ = _run_g3(tmp_path / "a", ans, dict(ans["none"]))
+    assert rc == 1 and rec["gates"]["r0_dev_delta"]["verdict"] == "FAIL" and rec["overall"] == "FAIL"
+    assert rec["gates"]["dev_twins"]["verdict"] == "PASS"
+    # (b) both_twins 70% (< 80) and ordinary drop 10 pp (> 1)
+    ans_b = _answers_for(d["r0_rows"], d["tw_rows"], 0, 3, 1)
+    base_b = _answers_for(d["r0_rows"], d["tw_rows"], 4, 0, 0)["none"]
+    rc, rec, _, _ = _run_g3(tmp_path / "b", ans_b, base_b)
+    tw = rec["gates"]["dev_twins"]
+    assert tw["both_twins_correct_pct"] == pytest.approx(70.0) and tw["ordinary_drop_pp"] == pytest.approx(10.0)
+    assert tw["verdict"] == "FAIL" and rec["gates"]["r0_dev_delta"]["verdict"] == "PASS"
+    # (c) shuffle identical to clean -> 0 pp drop -> FAIL
+    ans_c = _answers_for(d["r0_rows"], d["tw_rows"], 0, 0, 0)
+    ans_c["shuffle"] = dict(ans_c["none"])
+    rc, rec, _, _ = _run_g3(tmp_path / "c", ans_c, base_b)
+    assert rec["gates"]["slot_shuffle_drop"]["drop_pp"] == 0.0 and rec["gates"]["slot_shuffle_drop"]["verdict"] == "FAIL"
+    # (d) exact-threshold boundary: delta == +3.0 pp passes with a custom 3.0 bar on 5 pp granularity -> use 5.0 bar
+    rc, rec, _, _ = _run_g3(tmp_path / "d", ans, _answers_for(d["r0_rows"], d["tw_rows"], 1, 0, 0)["none"],
+                            ["--r0-min-delta-pp", "5.0"])
+    assert rec["gates"]["r0_dev_delta"]["delta_pp"] == pytest.approx(5.0) and rec["gates"]["r0_dev_delta"]["verdict"] == "PASS"
+    # (e) missing baseline -> FAIL closed
+    rc, rec, _, _ = _run_g3(tmp_path / "e", ans, {})
+    assert rec["gates"]["r0_dev_delta"]["verdict"] == "FAIL" and rec["gates"]["dev_twins"]["verdict"] == "FAIL"
+
+
+def test_g3_prepare_dev_twins_from_bs4_cache(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    rows = [
+        {"row_id": "m_f", "idx": 0, "split": "dev_twins", "head_type": "motion_yaw_2way", "task_family": "motion_yaw_forward",
+         "prompt": "Did the camera turn clockwise or counterclockwise?", "canonical_answer": "clockwise", "canonical_scene": "arkitscenes/1",
+         "dataset": "arkitscenes", "is_ordinary_non_twin": False},
+        {"row_id": "m_r", "idx": 1, "split": "dev_twins", "head_type": "motion_yaw_2way", "task_family": "motion_yaw_reversed",
+         "prompt": "Reversed: clockwise or counterclockwise?", "canonical_answer": "counterclockwise", "canonical_scene": "arkitscenes/1",
+         "dataset": "arkitscenes", "is_ordinary_non_twin": False},
+        {"row_id": "rs", "idx": 2, "split": "dev_twins", "head_type": "rel_size_2way", "task_family": "relative_size_neighbor_guard",
+         "prompt": "Between the mug and the whiteboard, identify the larger one.", "canonical_answer": "whiteboard",
+         "meta": {"obj_a": "mug", "obj_b": "whiteboard"},
+         "canonical_scene": "scannetpp/x", "dataset": "scannetpp", "is_ordinary_non_twin": False},
+        {"row_id": "d", "idx": 3, "split": "dev_twins", "head_type": "reg_distance_m", "task_family": "metric_distance",
+         "prompt": "How far?", "canonical_answer": "1.98", "canonical_scene": "scannetpp/x", "dataset": "scannetpp", "is_ordinary_non_twin": True},
+        {"row_id": "t", "idx": 4, "split": "train", "head_type": "reg_count", "task_family": "count", "prompt": "Count",
+         "canonical_answer": "3", "canonical_scene": "scannet/scene0700", "dataset": "scannet", "is_ordinary_non_twin": True},
+    ]
+    pairs = [{"pair_id": "motyaw_0", "twin_type": "motion_yaw_reversal", "split": "dev_twins", "idx_a": 0, "idx_b": 1}]
+    (cache / "dataset_rows.json").write_text(json.dumps(rows))
+    (cache / "twin_pairs.json").write_text(json.dumps(pairs))
+    info = G.prepare_dev_twins(str(cache), str(tmp_path / "tw.jsonl"))
+    assert info["n_items"] == 4 and info["n_pairs"] == 1 and info["n_ordinary"] == 1
+    items = {it.qid: it for it in E.load_items(tmp_path / "tw.jsonl")}
+    assert items["dev_twins:rs"].label_set == ["mug", "whiteboard"] and "label_set" not in items["dev_twins:rs"].model_input
+    assert "gold" not in items["dev_twins:m_f"].model_input and items["dev_twins:m_f"].extra["twin_role"] == "a"
+
+
+# ---------------------------------------------------------------------------------------------------
+# 4. 7-benchmark evaluator: sharding, merge equivalence, fail-closed checks
+# ---------------------------------------------------------------------------------------------------
+
+
+def _bench_root(root: Path) -> Dict[str, str]:
+    answers: Dict[str, str] = {}
+    cats = ["object_counting", "object_rel_distance", "room_size_estimation"]
+    for bm, n in (("vsi5130", 13), ("revsi999", 7), ("resti_clean", 6)):
+        rows = []
+        for i in range(n):
+            cat = cats[i % 3]
+            qid = f"{bm}:{i}"
+            if cat == "object_rel_distance":
+                rows.append({"qid": qid, "benchmark": bm, "category": cat, "question": f"q{i}", "options": OPTS, "answer_type": "mcq",
+                             "gold": "C", "scene_id": f"scene{i:04d}"})
+                answers[qid] = "C" if i % 2 else "A"
+            else:
+                rows.append({"qid": qid, "benchmark": bm, "category": cat, "question": f"q{i}", "answer_type": "numeric",
+                             "gold": str(2.0 + i), "scene_id": f"scene{i:04d}"})
+                answers[qid] = str((2.0 + i) * (1.0 + 0.07 * (i % 5)))
+        write_jsonl(root / f"{bm}.jsonl", rows)
+    return answers
+
+
+def _run_7b(tmp_path: Path, bundle: Path, data: Path, out: Path, shard: int, n: int, extra: Optional[List[str]] = None):
+    return E.main(["run", "--bundle-dir", str(bundle), "--mock-model", MOCK_SPEC, "--benchmarks", "vsi5130,revsi999,resti_clean",
+                   "--data-root", str(data), "--out-dir", str(out), "--shard-idx", str(shard), "--num-shards", str(n),
+                   "--allow-count-mismatch", "--lineage-exclusions", str(tmp_path / "lineage.json")] + (extra or []))
+
+
+def test_7bench_two_shard_merge_equals_one_shard(tmp_path):
+    data = tmp_path / "bench"
+    answers = _bench_root(data)
+    (tmp_path / "lineage.json").write_text(json.dumps({"resti_clean": {"qids": ["resti_clean:5"], "scene_ids": ["scene0004"]}}))
+    b = make_bundle(tmp_path, answers={"none": answers})
+    assert _run_7b(tmp_path, b, data, tmp_path / "one", 0, 1) == 0
+    one = E.main(["--merge-shards", "--out-dir", str(tmp_path / "one"), "--num-shards", "1"])
+    assert one == 0
+    for s in (0, 1):
+        assert _run_7b(tmp_path, b, data, tmp_path / "two", s, 2) == 0
+    assert E.main(["merge", "--out-dir", str(tmp_path / "two"), "--num-shards", "2"]) == 0
+    m1 = json.loads((tmp_path / "one" / "merged_receipt.json").read_text())
+    m2 = json.loads((tmp_path / "two" / "merged_receipt.json").read_text())
+    assert m1["tables"] == m2["tables"] and m1["n_items"] == m2["n_items"] == 13 + 7 + 4
+    assert m1["bundle_sha256"] == m2["bundle_sha256"] == E.verify_sealed_bundle(b)["bundle_sha256"]
+    assert m2["dataset_meta"]["counts"]["resti_clean"]["n_lineage_excluded"] == 2
+    p1 = [json.dumps(r, sort_keys=True) for r in E.read_pred_jsonl(tmp_path / "one" / "merged_preds.jsonl")[1]]
+    p2 = [json.dumps(r, sort_keys=True) for r in E.read_pred_jsonl(tmp_path / "two" / "merged_preds.jsonl")[1]]
+    assert p1 == p2
+    t = m2["tables"]["vsi5130"]
+    assert t["official_pct"] == t["macro_over_categories_pct"] and set(t["per_category"]) == {
+        "object_counting", "object_rel_distance", "room_size_estimation"}
+    for s in (0, 1):
+        hdr, _ = E.read_pred_jsonl(tmp_path / "two" / f"preds_shard{s:02d}of02.jsonl")
+        assert hdr["bundle_sha256"] == m2["bundle_sha256"]
+    # Missing shard -> merge fails closed
+    (tmp_path / "three").mkdir()
+    assert _run_7b(tmp_path, b, data, tmp_path / "three", 0, 2) == 0
+    with pytest.raises(ValueError):
+        E.main(["merge", "--out-dir", str(tmp_path / "three"), "--num-shards", "2"])
+
+
+def test_7bench_fail_closed_sha_lineage_and_zero_tool(tmp_path):
+    data = tmp_path / "bench"
+    answers = _bench_root(data)
+    (tmp_path / "lineage.json").write_text(json.dumps({"resti_clean": {"qids": []}}))
+    b = make_bundle(tmp_path, answers={"none": answers})
+    with pytest.raises(E.BundleVerificationError):
+        _run_7b(tmp_path, b, data, tmp_path / "o1", 0, 1, ["--expected-bundle-sha256", "f" * 64])
+    with pytest.raises(ValueError, match="lineage"):
+        E.main(["run", "--bundle-dir", str(b), "--mock-model", MOCK_SPEC, "--benchmarks", "resti_clean", "--data-root", str(data),
+                "--out-dir", str(tmp_path / "o2"), "--allow-count-mismatch"])
+    with pytest.raises(ValueError, match="expected"):
+        E.main(["run", "--bundle-dir", str(b), "--mock-model", MOCK_SPEC, "--benchmarks", "vsi5130", "--data-root", str(data),
+                "--out-dir", str(tmp_path / "o3")])
+    bad = dict(answers)
+    bad["vsi5130:0"] = "<tool_obs>depth 3.1</tool_obs> 3.1"
+    b2 = make_bundle(tmp_path / "toolout", answers={"none": bad})
+    with pytest.raises(E.ZeroToolViolation):
+        _run_7b(tmp_path, b2, data, tmp_path / "o4", 0, 1)
+    b3 = make_bundle(tmp_path / "toolproc", answers={"none": answers}, behavior="subprocess")
+    with pytest.raises(E.ZeroToolViolation):
+        _run_7b(tmp_path, b3, data, tmp_path / "o5", 0, 1)
+    # Different bundle SHA across shards -> merge refuses
+    b4 = make_bundle(tmp_path / "other", answers={"none": answers}, gdn_dtype=torch.float32, extra_keys=["x.y"])
+    assert _run_7b(tmp_path, b, data, tmp_path / "mix", 0, 2) == 0
+    assert _run_7b(tmp_path, b4, data, tmp_path / "mix", 1, 2) == 0
+    with pytest.raises(ValueError, match="Inconsistent"):
+        E.main(["merge", "--out-dir", str(tmp_path / "mix")])
+
+
+def test_7bench_prepare_vsibench_style_rows(tmp_path):
+    raw = [{"id": 1, "question_type": "object_rel_distance", "question": "Which?", "options": ["A. x", "B. y"], "ground_truth": "B",
+            "scene_name": "scene0001"},
+           {"id": 2, "question_type": "object_counting", "question": "How many?", "options": None, "ground_truth": "4",
+            "scene_name": "scene0002"}]
+    (tmp_path / "raw.json").write_text(json.dumps(raw))
+    (tmp_path / "ids.txt").write_text("1\n2\n")
+    E.main(["prepare", "--benchmark", "vsi5130", "--raw", str(tmp_path / "raw.json"), "--id-filter", str(tmp_path / "ids.txt"),
+            "--out", str(tmp_path / "vsi5130.jsonl")])
+    items = E.load_items(tmp_path / "vsi5130.jsonl")
+    assert [it.answer_type for it in items] == ["mcq", "numeric"]
+    assert all("ground_truth" not in it.model_input and "gold" not in it.model_input for it in items)
+    assert items[0].gold == "B" and items[1].model_input["scene_id"] == "scene0002"
+
+
+def test_orchard_eval_launcher_bash_n():
+    sh = SPATIAL_V2_DIR / "orchard_eval_qa_launch.sh"
+    assert sh.is_file()
+    res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    txt = sh.read_text()
+    assert "set -euo pipefail" in txt and "CUDA_VISIBLE_DEVICES=\"${i}\"" in txt and "EXPECTED_BUNDLE_SHA256" in txt

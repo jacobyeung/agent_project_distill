@@ -340,6 +340,11 @@ class GeoControlSlotsConfig:
     relational_tau_max: float = 64.0
     slot_gate_init: float = 0.0
     whole_vis_mask_prob: float = 0.0
+    # Stage-3 `AuxSlotReadout` (BS4 `Arm R2`): dense chiral-bearing / yaw / distance / size / count readout
+    # over the injected slot tokens. Default off -> 0 extra params and exact 0.0 legacy parity.
+    use_aux_slot_readout: bool = False
+    aux_slot_readout_weight: float = 0.2
+    aux_slot_readout_hidden: int = 256
 
 
 @dataclass
@@ -555,6 +560,8 @@ class SpatialV2UnifiedConfig:
         slot_gate_init: float = 0.25,
         whole_vis_mask_prob: float = 0.25,
         zhi_loss_weight: float = 0.30,
+        use_aux_slot_readout: bool = False,
+        aux_slot_readout_weight: float = 0.2,
     ) -> "SpatialV2UnifiedConfig":
         """Canonical Spatial-V2 v1.1 recipe enabling all promoted Blue-Sky winners cleanly."""
         use_canon = (vla_head_mode == "qwen_oft") if canonical_contact_conditioning is None else bool(canonical_contact_conditioning)
@@ -568,6 +575,9 @@ class SpatialV2UnifiedConfig:
             base.geo_slots.relational_tau_max = float(relational_tau_max)
             base.geo_slots.slot_gate_init = float(slot_gate_init)
             base.geo_slots.whole_vis_mask_prob = float(whole_vis_mask_prob)
+            base.geo_slots.use_aux_slot_readout = bool(use_aux_slot_readout)
+            base.geo_slots.aux_slot_readout_weight = float(aux_slot_readout_weight)
+            base.geo_slots.aux_slot_readout_hidden = 64
             base.micro_grounder = MicroGrounderConfig(
                 enabled=True,
                 d_model=64,
@@ -623,6 +633,8 @@ class SpatialV2UnifiedConfig:
                 relational_tau_max=float(relational_tau_max),
                 slot_gate_init=float(slot_gate_init),
                 whole_vis_mask_prob=float(whole_vis_mask_prob),
+                use_aux_slot_readout=bool(use_aux_slot_readout),
+                aux_slot_readout_weight=float(aux_slot_readout_weight),
             ),
             micro_grounder=MicroGrounderConfig(
                 enabled=True,
