@@ -1646,6 +1646,9 @@ class SpatialV2Stage2Model(nn.Module):
         fast_deltanet_cfg: Optional[FastDeltaNetConfig] = None,
         nav_v1_cfg: Optional[NavV1Config] = None,
         serving_cfg: Optional[ServingConfig] = None,
+        canonical_contact_conditioning: bool = False,
+        canonical_pair_consistency_weight: float = 0.35,
+        canonical_contact_aux_weight: float = 0.50,
     ) -> None:
         super().__init__()
         if frontend not in ("arm_c_native", "corresp_stem", "da3_nested"):
@@ -1694,6 +1697,8 @@ class SpatialV2Stage2Model(nn.Module):
         self.fast_deltanet_cfg = fast_deltanet_cfg if fast_deltanet_cfg is not None else FastDeltaNetConfig(backend="reference")
         self.nav_v1_cfg = nav_v1_cfg if nav_v1_cfg is not None else NavV1Config(factorized_stop=False, native_spatial_conditioning=False)
         self.serving_cfg = serving_cfg if serving_cfg is not None else ServingConfig(cuda_graph=False, action_exit_layer=None)
+        self.canonical_contact_conditioning = bool(canonical_contact_conditioning)
+        self._skip_pretrained_load = bool(skip_pretrained_load)
         self.optimizer_steps: int = 0
         self.trained_subsystems: Dict[str, bool] = {
             "lm": False,
@@ -1746,6 +1751,9 @@ class SpatialV2Stage2Model(nn.Module):
                 proprio_dim=self.cfg.flow_expert.proprio_dim,
                 tap_layers=self.cfg.flow_expert.tap_layers,
                 detach_backbone=self.detach_vla_backbone,
+                canonical_contact_conditioning=self.canonical_contact_conditioning,
+                canonical_pair_consistency_weight=float(canonical_pair_consistency_weight),
+                canonical_contact_aux_weight=float(canonical_contact_aux_weight),
             )
         else:
             enc_dim = 1024 if frontend == "corresp_stem" else 3072
@@ -1819,6 +1827,9 @@ class SpatialV2Stage2Model(nn.Module):
                 proprio_dim=flow_cfg.proprio_dim,
                 tap_layers=(12, 16, 24),
                 detach_backbone=self.detach_vla_backbone,
+                canonical_contact_conditioning=self.canonical_contact_conditioning,
+                canonical_pair_consistency_weight=float(canonical_pair_consistency_weight),
+                canonical_contact_aux_weight=float(canonical_contact_aux_weight),
             )
 
         # 2. Initialize Qwen3.5-9B Backbone (`step-544` / base `Qwen3.5-9B` OR synthetic exact 9B config)
@@ -2025,7 +2036,9 @@ class SpatialV2Stage2Model(nn.Module):
                 self.flow_expert.subgoal_gate.fill_(0.05)
 
         self.qwen_oft_head: Optional[QwenOFTHead] = (
-            QwenOFTHead(self.vla_head_cfg, lm_hidden_size=d_lm) if self.vla_head_mode == "qwen_oft" else None
+            QwenOFTHead(self.vla_head_cfg, lm_hidden_size=d_lm, slot_dim=self.geo_slots_cfg.slot_dim)
+            if self.vla_head_mode == "qwen_oft"
+            else None
         )
         if self.vla_head_mode == "nav_head":
             if self.nav_v1_cfg.factorized_stop or self.nav_v1_cfg.native_spatial_conditioning:
@@ -2220,6 +2233,16 @@ class SpatialV2Stage2Model(nn.Module):
         return self.enforce_gated_deltanet_fp32()
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):  # type: ignore[override]
+        # Auto-attach CanonicalContactHead during cold-reload (`skip_pretrained_load=True`) when loading
+        # a bundle that contains `qwen_oft_head.canonical_contact.*` tensors (e.g. cold_load_consolidated_bundle).
+        if (
+            self._skip_pretrained_load
+            and self.qwen_oft_head is not None
+            and self.qwen_oft_head.canonical_contact is None
+            and any(k.startswith("qwen_oft_head.canonical_contact.") for k in state_dict.keys())
+        ):
+            self.canonical_contact_conditioning = True
+            self.qwen_oft_head.enable_canonical_contact(slot_dim=self.geo_slots_cfg.slot_dim)
         # P0.3: Promote protected target params to fp32 BEFORE copy_ so fp32 checkpoint values NEVER truncate!
         self.enforce_gated_deltanet_fp32()
         res = super().load_state_dict(state_dict, strict=strict, assign=assign)
@@ -2322,6 +2345,42 @@ class SpatialV2Stage2Model(nn.Module):
         )
         return v_out.vis_base, v_out.merged_hw[0], v_out.merged_hw[1]
 
+    @staticmethod
+    def _extract_canonical_slot_inputs(
+        slots_out: Optional[GeoControlSlotsOutput],
+        view_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, Optional[torch.Tensor]]:
+        """Extract robot-base entity slot geometry for `CanonicalContactHead` (ZERO `.detach()`, ZERO eigenvectors)."""
+        if slots_out is None:
+            return {
+                "slot_pos_base": None,
+                "slot_log_sigma": None,
+                "slot_conf": None,
+                "slot_tokens": None,
+            }
+        slot_tokens_ent = slots_out.slot_tokens[:, 1:, :]  # [B, E, S] (skip slot 0 camera summary)
+        slot_pos_base = slots_out.center_3d                # [B, E, 3] (already in robot-base frame when base_valid)
+        if slots_out.cov_3x3 is not None:
+            trace_mean = (
+                slots_out.cov_3x3[..., 0, 0] + slots_out.cov_3x3[..., 1, 1] + slots_out.cov_3x3[..., 2, 2]
+            ) / 3.0
+            slot_log_sigma = 0.5 * torch.log(trace_mean.float().clamp(min=1e-6))
+        else:
+            slot_log_sigma = 0.5 * torch.log(slots_out.cov_3d.float().mean(dim=-1).clamp(min=1e-6))
+        if view_mask is not None:
+            vm_f = view_mask.float()
+            slot_conf = (slots_out.visibility.float() * vm_f.unsqueeze(-1)).sum(dim=1) / vm_f.sum(
+                dim=1, keepdim=True
+            ).clamp(min=1.0)
+        else:
+            slot_conf = slots_out.visibility.float().mean(dim=1)
+        return {
+            "slot_pos_base": slot_pos_base,
+            "slot_log_sigma": slot_log_sigma,
+            "slot_conf": slot_conf.clamp(min=1e-4, max=1.0),
+            "slot_tokens": slot_tokens_ent,
+        }
+
     def _run_geo_heads_at_tap(
         self,
         pose_head: GeoPoseHead,
@@ -2420,6 +2479,7 @@ class SpatialV2Stage2Model(nn.Module):
         world_to_base_T: Optional[torch.Tensor] = None,
         base_transform_valid: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
+        gripper_vel: Optional[torch.Tensor] = None,
         t_goal: Optional[torch.Tensor] = None,
         prev_state: Optional[GeoSlotStreamState] = None,
         streaming_causal: bool = False,
@@ -2460,6 +2520,8 @@ class SpatialV2Stage2Model(nn.Module):
                 base_transform_valid = batch["base_transform_valid"]
             if proprio is None and "proprio" in batch:
                 proprio = batch["proprio"]
+            if gripper_vel is None:
+                gripper_vel = batch.get("gripper_vel", batch.get("vel"))
             if t_goal is None and "t_goal" in batch:
                 t_goal = batch["t_goal"]
             if prompt_attention_mask is None and "prompt_attention_mask" in batch:
@@ -2782,11 +2844,16 @@ class SpatialV2Stage2Model(nn.Module):
             if self.qwen_oft_head is not None:
                 vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
                 vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps))
+                canon_kw: Dict[str, Optional[torch.Tensor]] = {}
+                if self.vla_head_cfg.canonical_contact_conditioning:
+                    canon_kw = self._extract_canonical_slot_inputs(slots_out, view_mask=vm_bool)
+                    canon_kw["gripper_vel"] = gripper_vel
                 action_dist = self.qwen_oft_head(
                     backbone_taps=vla_taps,
                     proprio=proprio,
                     memory_mask=vla_mem_mask,
                     detach_backbone=self.detach_vla_backbone,
+                    **canon_kw,
                 )
             elif self.nav_action_head is not None:
                 vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
@@ -2861,6 +2928,7 @@ class SpatialV2Stage2Model(nn.Module):
                 vla_base_mask=vla_base_mask,
                 vis_attn_bool=vis_attn_bool,
                 proprio=proprio,
+                gripper_vel=gripper_vel,
                 t_goal=t_goal,
             )
             return out, loss, loss_dict
@@ -3036,6 +3104,7 @@ class SpatialV2Stage2Model(nn.Module):
         vla_base_mask: Optional[torch.Tensor] = None,
         vis_attn_bool: Optional[torch.Tensor] = None,
         proprio: Optional[torch.Tensor] = None,
+        gripper_vel: Optional[torch.Tensor] = None,
         t_goal: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         metrics: Dict[str, torch.Tensor] = {}
@@ -3118,16 +3187,32 @@ class SpatialV2Stage2Model(nn.Module):
                         )
                     vla_taps = {lid: captured_taps[lid] for lid in self.vla_head_cfg.tap_layers if lid in captured_taps}
                     vla_mem_mask = vla_base_mask.repeat(1, len(vla_taps)) if vla_base_mask is not None else None
+                    canon_full_kw: Dict[str, Any] = {}
+                    if self.vla_head_cfg.canonical_contact_conditioning:
+                        canon_full_kw = self._extract_canonical_slot_inputs(out.slots, view_mask=view_mask)
+                        canon_full_kw["gripper_vel"] = (
+                            gripper_vel if gripper_vel is not None else batch.get("gripper_vel", batch.get("vel"))
+                        )
+                    p_tgt_gt = batch.get("p_target_gt")
+                    p_ref_gt = batch.get("p_ref_gt")
+                    paired_dist_out = batch.get("paired_dist_out")
                     if has_any_vla_valid:
                         if vla_keep_mask is not None and not bool(vla_keep_mask.all().item()):
                             sel = vla_keep_mask
                             sub_taps = {k: v[sel] for k, v in vla_taps.items()}
+                            sub_canon = {
+                                k: (v[sel] if torch.is_tensor(v) else v) for k, v in canon_full_kw.items()
+                            }
                             l_vla, dist_out = self.qwen_oft_head.compute_loss(
                                 actions_gt=act_gt[sel],
                                 backbone_taps=sub_taps,
                                 proprio=prop_src[sel] if prop_src is not None else None,
                                 memory_mask=vla_mem_mask[sel] if vla_mem_mask is not None else None,
                                 detach_backbone=self.detach_vla_backbone,
+                                p_target_gt=p_tgt_gt[sel] if p_tgt_gt is not None else None,
+                                p_ref_gt=p_ref_gt[sel] if p_ref_gt is not None else None,
+                                paired_dist_out=paired_dist_out,
+                                **sub_canon,
                             )
                         else:
                             l_vla, dist_out = self.qwen_oft_head.compute_loss(
@@ -3136,6 +3221,10 @@ class SpatialV2Stage2Model(nn.Module):
                                 proprio=prop_src,
                                 memory_mask=vla_mem_mask,
                                 detach_backbone=self.detach_vla_backbone,
+                                p_target_gt=p_tgt_gt,
+                                p_ref_gt=p_ref_gt,
+                                paired_dist_out=paired_dist_out,
+                                **canon_full_kw,
                             )
                         out.action_distribution = dist_out
                     else:
@@ -3144,6 +3233,7 @@ class SpatialV2Stage2Model(nn.Module):
                             proprio=prop_src,
                             memory_mask=vla_mem_mask,
                             detach_backbone=self.detach_vla_backbone,
+                            **canon_full_kw,
                         )
                         assert dist_out.actions_mean is not None and dist_out.actions_log_std is not None
                         l_vla = (dist_out.actions_mean.float().sum() + dist_out.actions_log_std.float().sum()) * 0.0
@@ -3466,6 +3556,7 @@ class SpatialV2Stage2Model(nn.Module):
         K: Optional[torch.Tensor] = None,
         K_ref_hw: Optional[Tuple[int, int]] = None,
         proprio: Optional[torch.Tensor] = None,
+        gripper_vel: Optional[torch.Tensor] = None,
         t_goal: Optional[torch.Tensor] = None,
         state: Optional[GeoSlotStreamState] = None,
         fk_baseline_m: Optional[torch.Tensor] = None,
@@ -3614,6 +3705,7 @@ class SpatialV2Stage2Model(nn.Module):
             world_to_base_T=world_to_base_T,
             base_transform_valid=base_transform_valid,
             proprio=proprio,
+            gripper_vel=gripper_vel,
             t_goal=t_goal,
             prev_state=state,
             streaming_causal=streaming_causal,
@@ -3767,6 +3859,7 @@ class SpatialV2Stage2Model(nn.Module):
             else "legacy",
         )
 
+        vla_cfg_d = cfg.get("vla_head_cfg", {}) if isinstance(cfg.get("vla_head_cfg"), dict) else {}
         model = cls(
             frontend=cfg["frontend"],
             init_ckpt=None,
@@ -3810,6 +3903,9 @@ class SpatialV2Stage2Model(nn.Module):
             fast_deltanet_cfg=fd_cfg,
             nav_v1_cfg=nv_cfg,
             serving_cfg=sv_cfg,
+            canonical_contact_conditioning=bool(vla_cfg_d.get("canonical_contact_conditioning", False)),
+            canonical_pair_consistency_weight=float(vla_cfg_d.get("canonical_pair_consistency_weight", 0.35)),
+            canonical_contact_aux_weight=float(vla_cfg_d.get("canonical_contact_aux_weight", 0.50)),
         )
 
         # Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -3858,6 +3954,9 @@ class SpatialV2Stage2Model(nn.Module):
             fast_deltanet_cfg=cfg.fast_deltanet,
             nav_v1_cfg=cfg.nav,
             serving_cfg=cfg.serving,
+            canonical_contact_conditioning=cfg.vla_head.canonical_contact_conditioning,
+            canonical_pair_consistency_weight=cfg.vla_head.canonical_pair_consistency_weight,
+            canonical_contact_aux_weight=cfg.vla_head.canonical_contact_aux_weight,
         )
         kwargs.update(overrides)
         return cls(**kwargs)  # type: ignore[arg-type]

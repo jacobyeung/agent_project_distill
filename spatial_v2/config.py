@@ -432,6 +432,12 @@ class VLAActionHeadConfig:
     proprio_dim: int = 8
     nav_num_actions: int = 4  # STOP, FORWARD, TURN_LEFT, TURN_RIGHT
     detach_backbone: bool = False
+    # BS4 Candidate #1: Canonical robot-frame contact conditioning (`r_target = p_target^base - p_gripper^base`)
+    # Strictly default False -> 0 extra params, 0 extra ops, exact 0.0 legacy identity!
+    canonical_contact_conditioning: bool = False
+    canonical_contact_dim: int = 24
+    canonical_pair_consistency_weight: float = 0.35
+    canonical_contact_aux_weight: float = 0.50
 
 
 @dataclass
@@ -534,10 +540,13 @@ class SpatialV2UnifiedConfig:
         factorized_stop: bool = False,
         native_spatial_conditioning: bool = False,
         action_exit_layer: Optional[int] = None,
+        canonical_contact_conditioning: Optional[bool] = None,
     ) -> "SpatialV2UnifiedConfig":
-        """Canonical Spatial-V2 v1.0 recipe enabling all four Blue-Sky winners cleanly."""
+        """Canonical Spatial-V2 v1.0 recipe enabling all Blue-Sky winners cleanly."""
+        use_canon = (vla_head_mode == "qwen_oft") if canonical_contact_conditioning is None else bool(canonical_contact_conditioning)
         if tiny:
             base = cls.tiny_g0(vla_head_mode=vla_head_mode)
+            base.vla_head.canonical_contact_conditioning = use_canon
             base.geo_slots.implementation = "structured_se3"
             base.micro_grounder = MicroGrounderConfig(
                 enabled=True,
@@ -574,6 +583,10 @@ class SpatialV2UnifiedConfig:
             use_4d_flow=True,
             use_gauge_twins=False,
             vla_head_mode=vla_head_mode,
+            vla_head=VLAActionHeadConfig(
+                vla_head_mode=vla_head_mode,
+                canonical_contact_conditioning=use_canon,
+            ),
             geo_slots=GeoControlSlotsConfig(
                 num_slots=32,
                 slot_dim=256,

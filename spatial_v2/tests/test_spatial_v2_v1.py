@@ -60,6 +60,11 @@ from spatial_v2.stage2_model import (
 )
 from spatial_v2.stream_state import ArmCKVCache, ObservationKey, StreamState
 from spatial_v2.train_stage2 import cold_load_consolidated_bundle, export_consolidated_bundle
+from spatial_v2.vla_expert import (
+    CanonicalContactHead,
+    QwenOFTHead,
+    compute_canonical_contact_descriptor,
+)
 
 
 def _find_free_port() -> int:
@@ -719,3 +724,330 @@ def test_v1_fsdp2_2rank_gloo_full_v1_and_cold_reload_parity() -> None:
         mp.spawn(_fsdp2_v1_worker, args=(2, port, bdir, out_f), nprocs=2, join=True)
         txt = Path(out_f).read_text().strip()
         assert txt.startswith("OK "), f"Unexpected worker output: {txt}"
+
+
+def test_v1_canonical_contact_default_off_zero_overhead() -> None:
+    """Default `canonical_contact_conditioning=False` allocates 0 extra params, exact 0.0 legacy diff, and zero .detach()/eigenvectors."""
+    import ast
+    import inspect
+    from spatial_v2.config import VLAActionHeadConfig
+
+    default_cfg = VLAActionHeadConfig()
+    assert default_cfg.canonical_contact_conditioning is False
+    assert default_cfg.canonical_pair_consistency_weight == 0.35
+    assert default_cfg.canonical_contact_aux_weight == 0.50
+
+    torch.manual_seed(2026)
+    m_off_a = SpatialV2Stage2Model(
+        frontend="arm_c_native",
+        teacher_dim=64,
+        vla_head_mode="qwen_oft",
+        tiny=True,
+        gradient_checkpointing=False,
+    ).eval()
+    assert m_off_a.qwen_oft_head is not None
+    assert m_off_a.qwen_oft_head.canonical_contact is None
+    assert not any("canonical_contact" in k for k in m_off_a.state_dict().keys())
+
+    torch.manual_seed(2026)
+    m_off_b = SpatialV2Stage2Model(
+        frontend="arm_c_native",
+        teacher_dim=64,
+        vla_head_mode="qwen_oft",
+        canonical_contact_conditioning=False,
+        tiny=True,
+        gradient_checkpointing=False,
+    ).eval()
+    assert list(m_off_a.state_dict().keys()) == list(m_off_b.state_dict().keys())
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=91
+    )
+    proprio = torch.randn(1, 8)
+    with torch.no_grad():
+        oa = m_off_a(
+            batch["rgb_qwen"],
+            batch["rgb_da3"],
+            batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            proprio=proprio,
+            return_logits=False,
+            return_action_distribution=True,
+        )
+        ob = m_off_b(
+            batch["rgb_qwen"],
+            batch["rgb_da3"],
+            batch["input_ids"],
+            attention_mask=batch["attention_mask"],
+            prompt_attention_mask=batch["prompt_attention_mask"],
+            proprio=proprio,
+            return_logits=False,
+            return_action_distribution=True,
+        )
+    assert oa.action_distribution is not None and ob.action_distribution is not None
+    assert oa.action_distribution.p_target_base is None
+    assert oa.action_distribution.p_ref_base is None
+    assert oa.action_distribution.r_target is None
+    assert oa.action_distribution.r_ref is None
+    assert (oa.action_distribution.actions_mean - ob.action_distribution.actions_mean).abs().max().item() == 0.0
+
+    # AST audit: ZERO `.detach()` and ZERO eigenvector/SVD ops in compute_canonical_contact_descriptor & CanonicalContactHead!
+    for obj in (compute_canonical_contact_descriptor, CanonicalContactHead):
+        src = inspect.getsource(obj)
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                assert node.attr not in ("detach", "eigh", "eig", "eigvalsh", "svd", "svdvals"), (
+                    f"Forbidden op `{node.attr}` found in {obj.__name__}"
+                )
+
+    # Confirm spatial_v2_v1 VLA preset enables canonical_contact_conditioning automatically for qwen_oft!
+    v1_cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="qwen_oft", tiny=True)
+    assert v1_cfg.vla_head.canonical_contact_conditioning is True
+    v1_nav_cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="nav_head", tiny=True)
+    assert v1_nav_cfg.vla_head.canonical_contact_conditioning is False
+
+
+def test_v1_canonical_contact_se3_camera_extrinsic_invariance() -> None:
+    """Exact <1e-5 SE(3) camera-extrinsic invariance of p_target_base, r_target, r_ref, and decoded a_canon + smooth r_target=0 grads."""
+    torch.manual_seed(2027)
+    bsz, n_views, h, w = 2, 2, 28, 28
+    # Random SO(3) camera-frame / world-gauge transform (R, t) with det=+1
+    q, r = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64))
+    q = q * torch.sign(torch.diag(r)).unsqueeze(0)
+    if torch.linalg.det(q) < 0:
+        q[:, 0] *= -1
+    R_cam = q.float()
+    t_cam = torch.tensor([1.8, -0.9, 2.7], dtype=torch.float32)
+
+    # Camera-frame poses in world A vs camera-extrinsic-shifted world B, with matching world_to_base_T
+    R_w2c_a = torch.eye(3).view(1, 1, 3, 3).repeat(bsz, n_views, 1, 1)
+    t_w2c_a = torch.tensor([[0.0, 0.0, 0.0], [0.35, -0.15, 0.25]], dtype=torch.float32).unsqueeze(0).expand(bsz, -1, -1).clone()
+    R_w2c_b = torch.einsum("bnij,kj->bnik", R_w2c_a, R_cam)
+    t_w2c_b = t_w2c_a - torch.einsum("bnij,j->bni", R_w2c_b, t_cam)
+
+    # World-to-base transforms: base = T_b_wA @ x_wA = T_b_wB @ (R_cam x_wA + t_cam) => R_bB = R_bA R_cam^T, t_bB = t_bA - R_bA R_cam^T t_cam
+    T_bw_a = torch.eye(4, dtype=torch.float64).unsqueeze(0).repeat(bsz, 1, 1)
+    T_bw_a[:, :3, 3] = torch.tensor([0.2, -0.1, 0.9], dtype=torch.float64)
+    T_cam_d = torch.eye(4, dtype=torch.float64)
+    T_cam_d[:3, :3] = R_cam.double()
+    T_cam_d[:3, 3] = t_cam.double()
+    T_cam_inv = torch.linalg.inv(T_cam_d).unsqueeze(0).expand(bsz, -1, -1)
+    T_bw_b = torch.bmm(T_bw_a, T_cam_inv)
+
+    K = torch.tensor([[[28.0, 0.0, 14.0], [0.0, 28.0, 14.0], [0.0, 0.0, 1.0]]]).expand(bsz, n_views, 3, 3).clone()
+    z_hi = torch.full((bsz, n_views, h, w), 1.8, dtype=torch.float32)
+    z_conf = torch.full((bsz, n_views, h, w), 0.9, dtype=torch.float32)
+    boxes = torch.tensor([[[[0.45, 0.5, 0.25, 0.25], [0.65, 0.45, 0.2, 0.2]]]]).expand(bsz, n_views, 2, 4).clone()
+    masks = torch.full((bsz, n_views, 2, 14, 14), 3.0)
+    pres = torch.full((bsz, n_views), 2.5)
+    peaks = torch.full((bsz, n_views, 2), 0.85)
+    vm = torch.ones((bsz, n_views), dtype=torch.bool)
+
+    bridge = QMGToSE3SlotBridge(QMGSE3BridgeConfig(slot_dim=64, mask_size=14)).eval()
+    with torch.no_grad():
+        ba = bridge(boxes, masks, pres, peaks, z_hi, K, R_w2c_a, t_w2c_a, depth_conf=z_conf, view_mask=vm)
+        bb = bridge(boxes, masks, pres, peaks, z_hi, K, R_w2c_b, t_w2c_b, depth_conf=z_conf, view_mask=vm)
+
+        # Lift into robot-base frame using exact fp64->fp32 T_base_world
+        def _to_base(pos_w: torch.Tensor, cov_w: torch.Tensor, T_bw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            Rw = T_bw[:, :3, :3]
+            tw = T_bw[:, :3, 3]
+            pb = (torch.einsum("bij,bkj->bki", Rw, pos_w.double()) + tw[:, None, :]).float()
+            cb = torch.einsum("bij,bkjl,bml->bkim", Rw, cov_w.double(), Rw).float()
+            return pb, cb
+
+        # Build 4 entity slots per sample in world A vs world B
+        pos_w_a = torch.stack([ba.pos_3d, ba.pos_3d + torch.tensor([0.15, -0.1, 0.05]), ba.pos_3d + torch.tensor([-0.1, 0.2, 0.0]), ba.pos_3d + torch.tensor([0.05, 0.15, -0.05])], dim=1)
+        pos_w_b = torch.einsum("ij,bkj->bki", R_cam, pos_w_a) + t_cam.view(1, 1, 3)
+        cov_w_a = ba.cov_3x3.unsqueeze(1).expand(bsz, 4, 3, 3).clone()
+        cov_w_b = torch.einsum("ij,bkjl,ml->bkim", R_cam, cov_w_a, R_cam)
+
+        pos_base_a, cov_base_a = _to_base(pos_w_a, cov_w_a, T_bw_a)
+        pos_base_b, cov_base_b = _to_base(pos_w_b, cov_w_b, T_bw_b)
+        lsig_a = 0.5 * torch.log(((cov_base_a[..., 0, 0] + cov_base_a[..., 1, 1] + cov_base_a[..., 2, 2]) / 3.0).clamp(min=1e-6))
+        lsig_b = 0.5 * torch.log(((cov_base_b[..., 0, 0] + cov_base_b[..., 1, 1] + cov_base_b[..., 2, 2]) / 3.0).clamp(min=1e-6))
+        s_tok_a = ba.slot_token.unsqueeze(1).expand(bsz, 4, 64).clone()
+        s_tok_b = bb.slot_token.unsqueeze(1).expand(bsz, 4, 64).clone()
+        s_conf = torch.full((bsz, 4), 0.9)
+
+        head = CanonicalContactHead(d_model=64, slot_dim=64, chunk_size=8, action_dim=7, num_heads=4).eval()
+        mem = torch.randn(bsz, 10, 64)
+        proprio = torch.randn(bsz, 8)
+        gvel = torch.randn(bsz, 3)
+
+        ca = head(mem, pos_base_a, lsig_a, s_conf, s_tok_a, proprio=proprio, gripper_vel=gvel)
+        cb = head(mem, pos_base_b, lsig_b, s_conf, s_tok_b, proprio=proprio, gripper_vel=gvel)
+
+    assert (ca["p_target_base"] - cb["p_target_base"]).abs().max().item() < 1e-5
+    assert (ca["p_ref_base"] - cb["p_ref_base"]).abs().max().item() < 1e-5
+    assert (ca["r_target"] - cb["r_target"]).abs().max().item() < 1e-5
+    assert (ca["r_ref"] - cb["r_ref"]).abs().max().item() < 1e-5
+    assert (ca["canon_desc"] - cb["canon_desc"]).abs().max().item() < 1e-5
+    assert (ca["a_canon"] - cb["a_canon"]).abs().max().item() < 1e-5
+
+    # Smooth finite gradients even at exact contact singularity r_target == 0 and r_ref == 0!
+    p_same = torch.tensor([[0.3, -0.2, 0.95]], requires_grad=True)
+    z0 = torch.zeros((1, 1), requires_grad=True)
+    desc, rt, rr = compute_canonical_contact_descriptor(
+        p_same, p_same, z0, torch.ones((1, 1)), z0, torch.ones((1, 1)),
+        p_same, torch.zeros((1, 3)), torch.full((1, 1), 0.04),
+    )
+    assert rt.abs().max().item() == 0.0 and rr.abs().max().item() == 0.0
+    desc.pow(2).sum().backward()
+    assert p_same.grad is not None and bool(torch.isfinite(p_same.grad).all())
+
+
+def test_v1_canonical_contact_action_loss_only_full_gradient_flow() -> None:
+    """With LM slot_gates=0.0, pure action_loss ONLY flows gradients through CanonicalContactHead -> StructuredSE3ControlSlots -> QMG + z_hi + Arm C!"""
+    model = _make_v1_tiny_model(seed=2028, vla_head_mode="qwen_oft")
+    assert model.qwen_oft_head is not None and model.qwen_oft_head.canonical_contact is not None
+    # Deliberately keep ALL LM slot cross-attn gates AND frontend fusion_gate at ZERO!
+    # The ONLY path from action_loss to slots / QMG / depth / pose / Arm C is through CanonicalContactHead!
+    model.set_all_gates_zero()
+    model.train()
+
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=51
+    )
+    proprio = torch.randn(1, 8)
+    gripper_vel = torch.randn(1, 3)
+    actions_gt = torch.randn(1, 8, 7)
+
+    out = model(
+        batch["rgb_qwen"],
+        batch["rgb_da3"],
+        batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        prompt_attention_mask=batch["prompt_attention_mask"],
+        proprio=proprio,
+        gripper_vel=gripper_vel,
+        return_logits=False,
+        return_action_distribution=True,
+    )
+    ad = out.action_distribution
+    assert ad is not None and ad.actions_mean is not None
+    assert ad.p_target_base is not None and ad.p_ref_base is not None
+    assert ad.r_target is not None and ad.r_ref is not None
+
+    action_loss = (ad.actions_mean - actions_gt).pow(2).mean()
+    action_loss.backward()
+
+    def _max_grad(mod: nn.Module) -> float:
+        vals = [float(p.grad.detach().float().abs().max().item()) for p in mod.parameters() if p.grad is not None]
+        assert vals and all(torch.isfinite(torch.tensor(v)) for v in vals)
+        return max(vals)
+
+    assert _max_grad(model.qwen_oft_head.canonical_contact) > 0.0
+    assert _max_grad(model.frontend.geo_slots) > 0.0
+    assert _max_grad(model.frontend.geo_slots.qmg_bridge) > 0.0
+    assert _max_grad(model.micro_grounder) > 0.0
+    assert _max_grad(model.frontend.depth_head) > 0.0
+    assert _max_grad(model.frontend.pose_head) > 0.0
+    assert _max_grad(model.frontend.trunk) > 0.0
+
+
+def test_v1_canonical_contact_paired_consistency_aux_loss_and_cold_reload() -> None:
+    """Paired-view consistency + offline 3D contact aux loss finiteness + FSDP2/cold-reload parity for CanonicalContactHead."""
+    model = _make_v1_tiny_model(seed=2029, vla_head_mode="qwen_oft")
+    _open_v1_gates(model, slot_gate=0.25, fusion_gate=0.15)
+    model.train()
+
+    batch1, _ = build_synthetic_stage2_batch(
+        batch_size=2, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=61
+    )
+    batch2, _ = build_synthetic_stage2_batch(
+        batch_size=2, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=62
+    )
+    proprio = torch.randn(2, 8)
+    gvel = torch.randn(2, 3)
+    act_gt = torch.randn(2, 8, 7)
+    p_tgt_gt = torch.randn(2, 3) * 0.3 + torch.tensor([0.1, 0.0, 0.95])
+    p_ref_gt = torch.randn(2, 3) * 0.3 + torch.tensor([-0.1, 0.1, 0.95])
+
+    # Run paired cam2 view (live graph!) then cam1 with offline contact aux + paired-view consistency loss!
+    out2 = model(
+        batch2["rgb_qwen"],
+        batch2["rgb_da3"],
+        batch1["input_ids"],
+        attention_mask=batch1["attention_mask"],
+        prompt_attention_mask=batch1["prompt_attention_mask"],
+        proprio=proprio,
+        gripper_vel=gvel,
+        return_logits=False,
+        return_action_distribution=True,
+    )
+    assert out2.action_distribution is not None
+
+    batch1["proprio"] = proprio
+    batch1["gripper_vel"] = gvel
+    batch1["actions_gt"] = act_gt
+    batch1["p_target_gt"] = p_tgt_gt
+    batch1["p_ref_gt"] = p_ref_gt
+    batch1["paired_dist_out"] = out2.action_distribution
+
+    out1, loss, loss_dict = model(
+        batch1["rgb_qwen"],
+        batch1["rgb_da3"],
+        batch1["input_ids"],
+        attention_mask=batch1["attention_mask"],
+        prompt_attention_mask=batch1["prompt_attention_mask"],
+        batch=batch1,
+        return_logits=False,
+    )
+    assert torch.isfinite(loss) and float(loss_dict["l_vla_aux"].item()) > 0.0
+    assert out1.action_distribution is not None and out1.action_distribution.r_target is not None
+    loss.backward()
+    for n, p in model.qwen_oft_head.canonical_contact.named_parameters():
+        assert p.grad is not None and bool(torch.isfinite(p.grad).all()), f"Bad grad on {n}"
+
+    # Verify BOTH consolidated bundle (`cold_load_consolidated_bundle`) AND unified bundle (`load_unified_bundle`)
+    # roundtrip CanonicalContactHead with strict=True and exact <1e-5 parity!
+    model.eval()
+    with torch.no_grad():
+        ref = model(
+            batch1["rgb_qwen"][:1],
+            batch1["rgb_da3"][:1],
+            batch1["input_ids"][:1],
+            attention_mask=batch1["attention_mask"][:1],
+            prompt_attention_mask=batch1["prompt_attention_mask"][:1],
+            proprio=proprio[:1],
+            gripper_vel=gvel[:1],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+    assert ref.action_distribution is not None and ref.action_distribution.r_target is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        cdir = Path(td) / "consolidated"
+        udir = Path(td) / "unified"
+        export_consolidated_bundle(bundle_dir=cdir, model=model, is_dist=False, sharding="none", rank=0)
+        model.save_unified_bundle(udir)
+
+        rel_c, _ = cold_load_consolidated_bundle(cdir, device="cpu", dtype=torch.float32, offline=True, verify_sha256=True)
+        rel_u = SpatialV2Stage2Model.load_unified_bundle(udir, device="cpu", param_dtype=torch.float32, strict=True)
+        rel_c.eval()
+        rel_u.eval()
+        assert rel_c.qwen_oft_head is not None and rel_c.qwen_oft_head.canonical_contact is not None
+        assert rel_u.qwen_oft_head is not None and rel_u.qwen_oft_head.canonical_contact is not None
+
+        for rel in (rel_c, rel_u):
+            with torch.no_grad():
+                ro = rel(
+                    batch1["rgb_qwen"][:1],
+                    batch1["rgb_da3"][:1],
+                    batch1["input_ids"][:1],
+                    attention_mask=batch1["attention_mask"][:1],
+                    prompt_attention_mask=batch1["prompt_attention_mask"][:1],
+                    proprio=proprio[:1],
+                    gripper_vel=gvel[:1],
+                    return_logits=False,
+                    return_action_distribution=True,
+                )
+            assert ro.action_distribution is not None
+            assert (ro.action_distribution.actions_mean - ref.action_distribution.actions_mean).abs().max().item() < 1e-5
+            assert (ro.action_distribution.p_target_base - ref.action_distribution.p_target_base).abs().max().item() < 1e-5
+            assert (ro.action_distribution.r_target - ref.action_distribution.r_target).abs().max().item() < 1e-5
+            assert (ro.action_distribution.r_ref - ref.action_distribution.r_ref).abs().max().item() < 1e-5
+
