@@ -1112,6 +1112,47 @@ def select_anchor_views(n_anchor: int, num_views: int, required: Sequence[int] =
     return sorted(req + fill)
 
 
+def _per_camera_endpoints(cams: Sequence[Optional[str]], times: Optional[Sequence[float]]) -> List[int]:
+    """For multi-camera frame lists: every camera's first and last frame (by capture time, else list order)."""
+    if len({c for c in cams if c is not None}) <= 1:
+        return []
+    by_cam: Dict[str, List[int]] = {}
+    for i, c in enumerate(cams):
+        if c is not None:
+            by_cam.setdefault(str(c), []).append(i)
+    out: List[int] = []
+    for idxs in by_cam.values():
+        if times is not None:
+            first = min(idxs, key=lambda i: (float(times[i]), i))
+            last = max(idxs, key=lambda i: (float(times[i]), -i))
+        else:
+            first, last = idxs[0], idxs[-1]
+        out.extend([first, last])
+    return sorted(set(out))
+
+
+def _fmt_mmss(t: float) -> str:
+    """Seconds -> `MM:SS.s` (the format egoexo4d_2ab questions use, e.g. `00:58.2`)."""
+    t = round(max(0.0, float(t)), 1)
+    m = int(t // 60)
+    return f"{m:02d}:{t - 60 * m:04.1f}"
+
+
+def format_camera_view_prompt(prompt: str, view_cams: Sequence[Optional[str]], view_secs: Optional[Sequence[float]]) -> str:
+    """Multi-camera header: `Views (1-indexed): [1: aria03@00:58.2, 2: cam01@00:58.2, ...]` + prompt.
+
+    Used only for camera-labelled frame lists (`media.frames`, e.g. egoexo4d_2ab), so a question that names a camera
+    and an `MM:SS.s` time can be grounded to a view. Every other benchmark keeps `format_frame_index_prompt`.
+    """
+    parts = []
+    for j, c in enumerate(view_cams):
+        lab = str(c) if c is not None else "view"
+        if view_secs is not None:
+            lab += "@" + _fmt_mmss(view_secs[j])
+        parts.append(f"{j + 1}: {lab}")
+    return f"Views (1-indexed): [{', '.join(parts)}]\n{str(prompt).strip()}"
+
+
 def _norm_ts(ts: Sequence[float]) -> List[float]:
     lo, hi = min(ts), max(ts)
     den = max(hi - lo, 1e-6)
@@ -1150,6 +1191,9 @@ def select_zero_tool_eval_views(
     # Anchor grid (paths or decoded frames) + per-anchor raw timestamps.
     ts_sec: Optional[List[float]] = None
     pinned_anchor_pos: List[int] = []
+    cam_end_anchor_pos: List[int] = []
+    anchor_cams: Optional[List[Optional[str]]] = None
+    anchor_true_sec: Optional[List[float]] = None
     anchor_paths: Optional[List[str]] = None
     anchor_frames: Optional[List[np.ndarray]] = None
     if res["kind"] == "frames":
@@ -1157,8 +1201,19 @@ def select_zero_tool_eval_views(
         if not dense:
             raise EvalMediaNotFound(f"Empty frame list for {model_input.get('qid')!r}")
         pins = [int(i) for i in (res.get("pinned_indices") or []) if 0 <= int(i) < len(dense)]
-        a_idx = select_anchor_views(len(dense), n_anchor_max, required=pins) if len(dense) > n_anchor_max else list(range(len(dense)))
+        fcams = res.get("frame_cameras")
+        fcams = list(fcams) if isinstance(fcams, (list, tuple)) and len(fcams) == len(dense) and any(c is not None for c in fcams) else None
+        raw_ts0 = res.get("timestamps")
+        fsec = ([float(t) for t in raw_ts0] if isinstance(raw_ts0, (list, tuple)) and len(raw_ts0) == len(dense)
+                and res.get("timestamps_are_sec", True) else None)
+        cam_ends = _per_camera_endpoints(fcams, fsec) if fcams is not None else []
+        keep = sorted(set(pins) | set(cam_ends))
+        a_idx = select_anchor_views(len(dense), n_anchor_max, required=keep) if len(dense) > n_anchor_max else list(range(len(dense)))
         pinned_anchor_pos = [a_idx.index(i) for i in pins if i in a_idx]
+        cam_end_anchor_pos = [a_idx.index(i) for i in cam_ends if i in a_idx]
+        if fcams is not None:
+            anchor_cams = [fcams[i] for i in a_idx]
+            anchor_true_sec = [fsec[i] for i in a_idx] if fsec is not None else None
         anchor_paths = [dense[i] for i in a_idx]
         raw_ts = res.get("timestamps")
         fps = res.get("fps")
@@ -1183,6 +1238,11 @@ def select_zero_tool_eval_views(
 
     if "reverse" in applied:
         pinned_anchor_pos = [n_anchor - 1 - p for p in pinned_anchor_pos]
+        cam_end_anchor_pos = [n_anchor - 1 - p for p in cam_end_anchor_pos]
+        if anchor_cams is not None:
+            anchor_cams = anchor_cams[::-1]
+        if anchor_true_sec is not None:
+            anchor_true_sec = anchor_true_sec[::-1]
         if anchor_paths is not None:
             anchor_paths = anchor_paths[::-1]
         if anchor_frames is not None:
@@ -1198,7 +1258,7 @@ def select_zero_tool_eval_views(
     media = model_input.get("media") or {}
     contact = [int(x) for x in (media.get("contact_frames_0idx") or []) if 0 <= int(x) < n_anchor]
     refs = referenced_anchor_frames(question, n_anchor=K1_NUM_ANCHORS) if n_anchor == K1_NUM_ANCHORS else []
-    sel = select_anchor_views(n_anchor, int(num_views), required=contact + refs + pinned_anchor_pos)
+    sel = select_anchor_views(n_anchor, int(num_views), required=contact + refs + pinned_anchor_pos + cam_end_anchor_pos)
     if sel and max(sel) >= n_anchor_max:
         raise AssertionError(f"frame_indices {sel} exceed the {n_anchor_max}-anchor grid")
 
@@ -1208,7 +1268,11 @@ def select_zero_tool_eval_views(
         question = question + "\n" + "\n".join(f"{letters[i]}. {_strip_option_prefix(o)}" for i, o in enumerate(opts))
     from .stage2_data import format_frame_index_prompt
 
-    prompt = format_frame_index_prompt(question, sel)
+    if anchor_cams is not None:  # camera-labelled frame list (egoexo4d_2ab): per-view camera@MM:SS.s labels
+        prompt = format_camera_view_prompt(question, [anchor_cams[i] for i in sel],
+                                           [anchor_true_sec[i] for i in sel] if anchor_true_sec is not None else None)
+    else:
+        prompt = format_frame_index_prompt(question, sel)
     for mk in TOOL_MARKERS:
         if mk in prompt:
             raise ZeroToolViolation(f"Tool marker {mk!r} in eval prompt")
@@ -1223,7 +1287,9 @@ def select_zero_tool_eval_views(
         raise ValueError(f"Unknown timestamp_mode {timestamp_mode!r}")
     return {"res": res, "applied": applied, "baked": baked, "anchor_paths": anchor_paths, "anchor_frames": anchor_frames,
             "sel": sel, "do_hflip": do_hflip, "prompt": prompt, "ts_all": ts_all, "ts_sec": ts_sec, "n_anchor": n_anchor,
-            "n_dense": n_dense, "contact": contact, "refs": refs, "media": media}
+            "n_dense": n_dense, "contact": contact, "refs": refs, "media": media,
+            "view_cameras": [anchor_cams[i] for i in sel] if anchor_cams is not None else None,
+            "camera_endpoint_anchors": sorted(cam_end_anchor_pos)}
 
 
 def load_selected_view_images(views: Dict[str, Any], height: int, width: int) -> List[Any]:
@@ -1265,6 +1331,7 @@ def zero_tool_eval_media_meta(model_input: Dict[str, Any], views: Dict[str, Any]
         "timestamps_sec": [round(float(ts_sec[i]), 6) for i in sel] if ts_sec is not None else None,
         "twin_type": model_input.get("twin_type"),
         "twin_pixel_transform": "identity" if model_input.get("twin_type") else None,
+        **({"view_cameras": list(views["view_cameras"])} if views.get("view_cameras") is not None else {}),
     }
 
 

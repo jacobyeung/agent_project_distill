@@ -827,11 +827,17 @@ def run_paired_vla_microstep(
             l_pair_extra = QwenOFTHead.compute_paired_view_consistency_loss(
                 dist_aug, dist_clean, pair_action_weight=lambda_pair, pair_pos_weight=lambda_contact
             )
-            total_loss = loss_model + 0.5 * w_vla * l_pair_head + 0.5 * l_pair_extra
+            # No valid VLA row: the explicit pair term is gated to 0.0 too (graph kept for FSDP, zero gradient).
+            pair_gate = 1.0 if has_any_valid else 0.0
+            total_loss = loss_model + 0.5 * w_vla * l_pair_head + 0.5 * pair_gate * l_pair_extra
         else:
             dist_clean = dist_all
             dist_aug = None
             total_loss = loss_model
+
+    if not has_any_valid:
+        # Invalid targets never reach the metrics; the VLA keys are omitted so the step means skip this microbatch.
+        return total_loss, {"total_loss": float(total_loss.detach().item()), "vla_valid_rows": 0}
 
     sel = keep if (has_any_valid and not keep_all) else None
     metrics = compute_decomposed_vla_metrics(
@@ -844,6 +850,7 @@ def run_paired_vla_microstep(
         lambda_contact=lambda_contact,
     )
     metrics["total_loss"] = float(total_loss.detach().item())
+    metrics["vla_valid_rows"] = int(keep.sum().item())
     return total_loss, metrics
 
 
@@ -941,6 +948,11 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         seed=args.seed,
     )
     s2 = policy_model.s2
+    # Stage-4 counters start fresh (as train_stage3.py does); the parent bundle's are kept as provenance.
+    parent_optimizer_steps = int(getattr(s2, "optimizer_steps", 0) or 0)
+    parent_trained_subsystems = {k: bool(v) for k, v in dict(getattr(s2, "trained_subsystems", {}) or {}).items()}
+    s2.optimizer_steps = 0
+    s2.trained_subsystems = {"lm": False, "geometry": False, "slots": False, "vla": False}
 
     if is_main:
         print(
@@ -1181,6 +1193,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
             "view_order": ["wrist", "agent"],
             "unmirror_x": True,
             "pose_free_inference": True,
+            "parent_optimizer_steps": parent_optimizer_steps,
+            "parent_trained_subsystems": parent_trained_subsystems,
+            "cumulative_optimizer_steps": parent_optimizer_steps + int(s2.optimizer_steps),
         },
     )
 
@@ -1192,6 +1207,9 @@ def run_training(args: argparse.Namespace) -> Dict[str, Any]:
         "steps": args.steps,
         "optimizer_steps": int(s2.optimizer_steps),
         "trained_subsystems": dict(s2.trained_subsystems),
+        "parent_optimizer_steps": parent_optimizer_steps,
+        "parent_trained_subsystems": parent_trained_subsystems,
+        "cumulative_optimizer_steps": parent_optimizer_steps + int(s2.optimizer_steps),
         "geo_to_base_mode": str(policy_model.last_align_diag.get("geo_to_base_mode", "disabled")),
         "resolved_subset_path": getattr(ds, "resolved_subset_path", None),
         "resolved_tokenizer_dir": resolved_tok_dir,

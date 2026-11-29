@@ -138,6 +138,14 @@ class NoExternalCallsGuard:
     _TOOLCHAIN_BINARIES = frozenset(
         {"ptxas", "cuobjdump", "nvdisasm", "gcc", "g++", "cc", "clang", "ld", "ldconfig"}
     )
+    # Conda/cross triplets (`x86_64-conda-linux-gnu-cc`, `...-gcc`, `...-ld`) and versioned names (`gcc-11`, `clang-17`).
+    _TOOLCHAIN_PATTERN = re.compile(
+        r"^(?:[A-Za-z0-9_.]+-)*(?:gcc|g\+\+|cc|c\+\+|clang|clang\+\+|ld|ld\.bfd|ld\.gold|ld\.lld)(?:-\d+(?:\.\d+)*)?$"
+    )
+
+    @classmethod
+    def _is_toolchain_basename(cls, base: str) -> bool:
+        return base in cls._TOOLCHAIN_BINARIES or bool(cls._TOOLCHAIN_PATTERN.match(base))
 
     @staticmethod
     def _argv0_basename(args: Any) -> str:
@@ -163,7 +171,7 @@ class NoExternalCallsGuard:
             return False
         base = os.path.basename(first)
         norm = first.replace("\\", "/")
-        if base not in cls._TOOLCHAIN_BINARIES and "triton/backends/" not in norm:
+        if not cls._is_toolchain_basename(base) and "triton/backends/" not in norm:
             return False
         return any("/triton/" in f.filename or "\\triton\\" in f.filename for f in traceback.extract_stack())
 
@@ -269,15 +277,15 @@ def parse_mcq_letter(text: str, options: Optional[Sequence[str]] = None, num_opt
         found = {x.upper() for x in marker if x.upper() in valid}
         return found.pop() if len(found) == 1 else None
     s = seg.strip().strip("*`'\" \t\n")
-    m = re.match(r"^\(?([A-Za-z])\)?(?=[\.\):,]|\s|$)", s)
+    m = re.match(r"^\(?([A-Za-z])\)?(?=[\.\):,;]|\s|$)", s)
     if m and m.group(1).upper() in valid:
         letter = m.group(1)
         rest = s[m.end():]
-        if re.match(r"^\s*[\.\):,]?\s*(?:or|and|/|,|&)\s*\(?[A-Za-z]\)?(?![A-Za-z])", rest, re.IGNORECASE):
+        if re.match(r"^\s*[\.\):,]?\s*(?:or|and|/|,|;|&)\s*\(?[A-Za-z]\)?(?![A-Za-z])", rest, re.IGNORECASE):
             return None  # "A or B", "A, B", "A/B"
         if letter.islower() and s.rstrip(".") != letter:
             letter = ""  # lowercase article ("a chair") is not a letter answer
-        elif re.match(r"^\s+[a-z]", rest) and not re.match(r"^[\.\):]", rest):
+        elif re.match(r"^\s+[a-z]", rest) and not re.match(r"^[\.\):;]", rest):
             letter = ""  # "A chair ..." is prose, not a letter answer
         if letter:
             return letter.upper()
@@ -324,7 +332,7 @@ def parse_label(text: str, label_set: Optional[Sequence[str]] = None) -> Optiona
     if not text or not str(text).strip():
         return None
     seg = _answer_segment(text)
-    mk = re.split(r"answer\s*(?:is)?\s*[:\-]", seg, flags=re.IGNORECASE)
+    mk = re.split(r"answer\s*(?:is)?\s*[:\-]?", seg, flags=re.IGNORECASE)
     if len(mk) > 1:
         seg = mk[-1]
     ns = _norm_text(seg)
@@ -668,6 +676,8 @@ class GenerationResult:
     prefill_ms: Optional[float] = None
     decode_ms: Optional[float] = None
     tool_calls: int = 0
+    n_new_tokens: Optional[int] = None  # generated token count (None when the model does not expose it)
+    truncated: Optional[bool] = None  # True when n_new_tokens reached max_new_tokens
 
 
 def _resolve_callable(spec: str) -> Callable[..., Any]:
@@ -759,12 +769,19 @@ class ZeroToolAdapter:
             raise ZeroToolViolation(f"Runtime guard violations: {guard.violations}")
         self.toolchain_binaries.extend(guard.toolchain_binaries)
         texts = out.get("texts") if isinstance(out, dict) else None
+        gen_ids = out.get("generated_ids") if isinstance(out, dict) else None
+        if gen_ids is not None and hasattr(gen_ids, "dim") and gen_ids.dim() > 1:
+            gen_ids = gen_ids[0]
+        n_new: Optional[int] = None
+        if gen_ids is not None:
+            try:
+                n_new = int(len(gen_ids))
+            except TypeError:
+                n_new = None
         if texts:
             text = str(texts[0])
-        elif isinstance(out, dict) and out.get("generated_ids") is not None and self.tokenizer is not None:
-            ids = out["generated_ids"]
-            ids = ids[0] if hasattr(ids, "dim") and ids.dim() > 1 else ids
-            text = self.tokenizer.decode(ids, skip_special_tokens=True)
+        elif gen_ids is not None and self.tokenizer is not None:
+            text = self.tokenizer.decode(gen_ids, skip_special_tokens=True)
         else:
             raise RuntimeError("generate_zero_tool returned neither texts nor decodable generated_ids")
         tool_calls = int(out.get("tool_calls", 0)) if isinstance(out, dict) else 0
@@ -774,7 +791,9 @@ class ZeroToolAdapter:
         pre = out.get("prefill_ms") if isinstance(out, dict) else None
         dec = out.get("decode_ms") if isinstance(out, dict) else None
         lat = float(pre) + float(dec) if (pre is not None and dec is not None) else wall_ms
-        return GenerationResult(text=text, latency_ms=lat, prefill_ms=pre, decode_ms=dec, tool_calls=0)
+        trunc = (n_new >= int(self.max_new_tokens)) if n_new is not None else None
+        return GenerationResult(text=text, latency_ms=lat, prefill_ms=pre, decode_ms=dec, tool_calls=0,
+                                n_new_tokens=n_new, truncated=trunc)
 
 
 def _cuda_sync_fn(device: Any) -> Callable[[], None]:
@@ -855,6 +874,52 @@ def describe_hf_baseline(hf_dir: str | Path, model_id: Optional[str] = None) -> 
     }
 
 
+# Benchmark-independent output-format instruction appended to the B0 user turn (`--no-hf-format-instruction` drops it).
+# The SFT bundle learned `<answer>...</answer>` from training; a vanilla chat VLM needs to be told the format.
+HF_FORMAT_INSTRUCTION = (
+    "Respond ONLY with your final answer inside <answer>...</answer> tags (e.g., <answer>A</answer> for "
+    "multiple-choice, <answer>1.5</answer> for numeric, or <answer>label</answer> for a short label). Do not explain."
+)
+HF_DEFAULT_MAX_NEW_TOKENS = 128
+BUNDLE_DEFAULT_MAX_NEW_TOKENS = 32
+
+
+def _size_field(size: Any, key: str) -> Optional[int]:
+    if size is None:
+        return None
+    v = size.get(key) if isinstance(size, Mapping) else getattr(size, key, None)
+    if v is None and not isinstance(size, Mapping):
+        try:
+            v = size[key]
+        except Exception:
+            v = None
+    return int(v) if v is not None else None
+
+
+def hf_image_processor_kwargs(image_processor: Any, image_hw: Tuple[int, int]) -> Dict[str, Any]:
+    """Per-call image-processor kwargs that keep pre-resized `image_hw` views at their size.
+
+    Qwen-VL processors `smart_resize` every image to `>= min_pixels` (`size.shortest_edge`, 65,536 px = 256x256 for
+    Qwen3.5), so views below that are silently upscaled. When `H*W` is below the processor's floor, lower the floor
+    to the factor-rounded `H*W` (and keep the ceiling), so the processor keeps the views at `image_hw`. Returns `{}`
+    otherwise (the processor defaults are used as is).
+    """
+    if image_processor is None:
+        return {}
+    size = getattr(image_processor, "size", None)
+    lo = _size_field(size, "shortest_edge") or getattr(image_processor, "min_pixels", None)
+    hi = _size_field(size, "longest_edge") or getattr(image_processor, "max_pixels", None)
+    if lo is None:
+        return {}
+    factor = int(getattr(image_processor, "patch_size", 14) or 14) * int(getattr(image_processor, "merge_size", 2) or 2)
+    h, w = int(image_hw[0]), int(image_hw[1])
+    hb, wb = max(factor, round(h / factor) * factor), max(factor, round(w / factor) * factor)
+    if hb * wb >= int(lo):
+        return {}
+    new_hi = max(int(hi), hb * wb) if hi is not None else hb * wb
+    return {"size": {"shortest_edge": int(hb * wb), "longest_edge": int(new_hi)}}
+
+
 class HFBaselineAdapter:
     """Zero-tool adapter for a vanilla HF VLM (`AutoModelForImageTextToText` + `AutoProcessor`).
 
@@ -868,9 +933,10 @@ class HFBaselineAdapter:
     model_source = "hf_baseline"
 
     def __init__(self, model: Any, processor: Any, hf_info: Mapping[str, Any], device: Any = "cpu",
-                 media_root: Optional[str] = None, max_new_tokens: int = 32, runtime_guard: bool = True,
-                 builder_kwargs: Optional[Mapping[str, Any]] = None, image_hw: Tuple[int, int] = (320, 320),
-                 think_mode: str = "nothink") -> None:
+                 media_root: Optional[str] = None, max_new_tokens: int = HF_DEFAULT_MAX_NEW_TOKENS,
+                 runtime_guard: bool = True, builder_kwargs: Optional[Mapping[str, Any]] = None,
+                 image_hw: Tuple[int, int] = (320, 320), think_mode: str = "nothink",
+                 format_instruction: bool = True) -> None:
         if think_mode not in HF_THINK_MODES:
             raise ValueError(f"think_mode must be one of {HF_THINK_MODES}, got {think_mode!r}")
         self.model = model
@@ -883,6 +949,8 @@ class HFBaselineAdapter:
         self.builder_kwargs = dict(builder_kwargs or {})
         self.image_hw = (int(image_hw[0]), int(image_hw[1]))
         self.think_mode = think_mode
+        self.format_instruction = bool(format_instruction)
+        self.image_kwargs = hf_image_processor_kwargs(getattr(processor, "image_processor", None), self.image_hw)
         self.last_media_meta: Optional[Dict[str, Any]] = None
         self.last_rendered_text: Optional[str] = None
         self.toolchain_binaries: List[str] = []
@@ -895,16 +963,23 @@ class HFBaselineAdapter:
     def generation_settings(self) -> Dict[str, Any]:
         return {"do_sample": False, "num_beams": 1, "max_new_tokens": self.max_new_tokens, "image_hw": list(self.image_hw),
                 "think_mode": self.think_mode, "images_per_item": int(self.builder_kwargs.get("num_views", 16)),
-                "processor_impl": processor_impl_name(self.processor)}
+                "processor_impl": processor_impl_name(self.processor),
+                "hf_format_instruction": self.format_instruction,
+                **({"hf_format_instruction_text": HF_FORMAT_INSTRUCTION} if self.format_instruction else {}),
+                "image_processor_kwargs": dict(self.image_kwargs)}
 
     def render_chat(self, prompt: str, n_images: int) -> str:
         """One user turn (`n_images` images, then the prompt text) + generation prompt.
 
         `nothink`: the template's `enable_thinking=False` stub (`<think>\n\n</think>\n\n`, Qwen's documented
         non-thinking mode). `strip`: the bundle's training prefix (trailing think stub removed, as in
-        `stage3_data.render_zero_tool_user_prefix`).
+        `stage3_data.render_zero_tool_user_prefix`). With `format_instruction`, `HF_FORMAT_INSTRUCTION` follows the
+        prompt on a new line in the same user turn.
         """
-        content = [{"type": "image"} for _ in range(n_images)] + [{"type": "text", "text": str(prompt).strip()}]
+        body = str(prompt).strip()
+        if self.format_instruction:
+            body = body + "\n" + HF_FORMAT_INSTRUCTION
+        content = [{"type": "image"} for _ in range(n_images)] + [{"type": "text", "text": body}]
         msgs = [{"role": "user", "content": content}]
         kw: Dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
         if self.think_mode == "nothink":
@@ -924,9 +999,10 @@ class HFBaselineAdapter:
         text = self.render_chat(views["prompt"], len(images))
         assert_zero_tool_text(text, where=f"rendered prompt {model_input.get('qid')}")
         try:
-            enc = dict(self.processor(text=[text], images=images, return_tensors="pt", return_mm_token_type_ids=True))
+            enc = dict(self.processor(text=[text], images=images, return_tensors="pt", return_mm_token_type_ids=True,
+                                      **self.image_kwargs))
         except TypeError:
-            enc = dict(self.processor(text=[text], images=images, return_tensors="pt"))
+            enc = dict(self.processor(text=[text], images=images, return_tensors="pt", **self.image_kwargs))
         if "mm_token_type_ids" not in enc:  # M-RoPE needs it (5.3 silently drops to 1-D positions without it)
             import torch
 
@@ -970,10 +1046,12 @@ class HFBaselineAdapter:
         self.toolchain_binaries.extend(guard.toolchain_binaries)
         seq = out.sequences if hasattr(out, "sequences") else out
         new_ids = seq[0, n_in:]
+        n_new = int(new_ids.shape[-1])
         tok = getattr(self.processor, "tokenizer", self.processor)
         text = str(tok.decode(new_ids, skip_special_tokens=True))
         assert_zero_tool_text(text)
-        return GenerationResult(text=text, latency_ms=wall_ms, prefill_ms=None, decode_ms=None, tool_calls=0)
+        return GenerationResult(text=text, latency_ms=wall_ms, prefill_ms=None, decode_ms=None, tool_calls=0,
+                                n_new_tokens=n_new, truncated=n_new >= self.max_new_tokens)
 
 
 def _parse_image_hw(spec: Optional[str]) -> Tuple[int, int]:
@@ -1008,10 +1086,13 @@ class ImageOnlyVLProcessor:
     def apply_chat_template(self, messages: Any, **kw: Any) -> Any:
         return self.tokenizer.apply_chat_template(messages, **kw)
 
-    def __call__(self, text: Sequence[str], images: Sequence[Any], return_tensors: str = "pt", **_: Any) -> Dict[str, Any]:
+    _IMAGE_KWARGS = ("size", "do_resize", "min_pixels", "max_pixels")
+
+    def __call__(self, text: Sequence[str], images: Sequence[Any], return_tensors: str = "pt", **kw: Any) -> Dict[str, Any]:
         import torch
 
-        ip = self.image_processor(images=list(images), return_tensors="pt")
+        ikw = {k: kw[k] for k in self._IMAGE_KWARGS if k in kw}
+        ip = self.image_processor(images=list(images), return_tensors="pt", **ikw)
         grid = ip["image_grid_thw"]
         merge = int(getattr(self.image_processor, "merge_size", 2)) ** 2
         texts: List[str] = []
@@ -1098,9 +1179,18 @@ def load_hf_baseline_adapter(args: argparse.Namespace, hf_info: Mapping[str, Any
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32, "fp16": torch.float16}[args.dtype]
     model, processor = load_hf_baseline(args.hf_baseline_dir, dtype, device, args.hf_processor)
     return HFBaselineAdapter(model, processor, hf_info, device=device, media_root=args.media_root,
-                             max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                             max_new_tokens=_resolve_max_new_tokens(args, hf=True), runtime_guard=not args.no_runtime_guard,
                              builder_kwargs=builder_kwargs_from_args(args), image_hw=_parse_image_hw(args.hf_image_size),
-                             think_mode=args.hf_think_mode)
+                             think_mode=args.hf_think_mode,
+                             format_instruction=bool(getattr(args, "hf_format_instruction", True)))
+
+
+def _resolve_max_new_tokens(args: argparse.Namespace, hf: bool) -> int:
+    """`--max-new-tokens` when given; else 128 for the HF baseline (prose-prone chat VLM), 32 for sealed bundles."""
+    v = getattr(args, "max_new_tokens", None)
+    if v is None:
+        return HF_DEFAULT_MAX_NEW_TOKENS if hf else BUNDLE_DEFAULT_MAX_NEW_TOKENS
+    return int(v)
 
 
 def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> ZeroToolAdapter:
@@ -1110,7 +1200,7 @@ def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> Ze
     if getattr(args, "mock_model", None):
         model = _call_filtered(_resolve_callable(args.mock_model), bundle_dir=args.bundle_dir)
         return ZeroToolAdapter(model, input_builder=builder, media_root=getattr(args, "media_root", None),
-                               max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                               max_new_tokens=_resolve_max_new_tokens(args, hf=False), runtime_guard=not args.no_runtime_guard,
                                builder_kwargs=bkw)
     import torch
 
@@ -1134,7 +1224,7 @@ def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> Ze
     if builder is None:
         builder = _resolve_callable(DEFAULT_INPUT_BUILDER)
     return ZeroToolAdapter(model, tokenizer=tok, input_builder=builder, device=device, media_root=args.media_root,
-                           max_new_tokens=args.max_new_tokens, runtime_guard=not args.no_runtime_guard,
+                           max_new_tokens=_resolve_max_new_tokens(args, hf=False), runtime_guard=not args.no_runtime_guard,
                            builder_kwargs=bkw)
 
 
@@ -1212,6 +1302,8 @@ def evaluate_items(adapter: ZeroToolAdapter, items: Sequence[EvalItem], slot_int
                 "latency_ms": round(res.latency_ms, 4),
                 "prefill_ms": res.prefill_ms,
                 "tool_calls": 0,
+                "n_new_tokens": res.n_new_tokens,
+                "truncated": res.truncated,
                 **({"media_kind": mm.get("kind"), "applied_transforms": mm.get("applied_transforms"),
                     "baked_transforms": mm.get("baked_transforms")} if mm else {}),
                 **{k: v for k, v in it.extra.items() if k != "lineage_clean"},
@@ -1244,6 +1336,24 @@ def aggregate(rows: Sequence[Mapping[str, Any]], macro_benchmarks: Optional[Iter
             "per_category": cat_tab,
         }
     return out
+
+
+def output_health(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Parse failures and generation-cap hits, overall and per benchmark (cutoffs and parse misses stay visible).
+
+    `parse_none_count`: rows whose parser returned `None` (scored 0.0). `truncated_count`: rows whose generated
+    token count reached `max_new_tokens`. `truncation_unknown_count`: rows whose model did not report a token count.
+    """
+    def _one(rs: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+        return {"n": len(rs),
+                "parse_none_count": sum(1 for r in rs if r.get("parsed") is None),
+                "truncated_count": sum(1 for r in rs if r.get("truncated") is True),
+                "truncation_unknown_count": sum(1 for r in rs if r.get("truncated") is None)}
+
+    by_bm: Dict[str, List[Mapping[str, Any]]] = {}
+    for r in rows:
+        by_bm.setdefault(str(r.get("benchmark")), []).append(r)
+    return {**_one(rows), "per_benchmark": {bm: _one(rs) for bm, rs in sorted(by_bm.items())}}
 
 
 def select_shard(items: Sequence[EvalItem], shard_idx: int, num_shards: int) -> List[EvalItem]:
@@ -1387,9 +1497,13 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     }
     write_jsonl(out_dir / f"preds_{tag}.jsonl", header, rows)
     lats = [r["latency_ms"] for r in rows]
+    health = output_health(rows)
     receipt = {
         **header,
         "kind": "eval_7bench_qa_shard",
+        "parse_none_count": health["parse_none_count"],
+        "truncated_count": health["truncated_count"],
+        "output_health": health,
         "bundle": bundle,
         "eval_state": eval_state,
         "zero_tool": {"tool_calls": 0, "runtime_guard": not args.no_runtime_guard, "tool_markers_found": 0,
@@ -1411,7 +1525,8 @@ def cmd_run(args: argparse.Namespace) -> Dict[str, Any]:
     }
     write_json(out_dir / f"receipt_{tag}.json", receipt)
     print(json.dumps({"shard": tag, "n": len(rows), "model_source": adapter.model_source,
-                      "model_identity_sha256": identity}), flush=True)
+                      "model_identity_sha256": identity, "parse_none_count": health["parse_none_count"],
+                      "truncated_count": health["truncated_count"]}), flush=True)
     return receipt
 
 
@@ -1491,6 +1606,7 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         raise ZeroToolViolation("Tool use found in merged predictions")
     lats = [float(r["latency_ms"]) for r in rows]
     tables = aggregate(rows)
+    health = output_health(rows)
     tc_count = sum(int(r.get("zero_tool", {}).get("toolchain_calls_count", 0)) for r in recs)
     tc_bins = sorted({b for r in recs for b in r.get("zero_tool", {}).get("toolchain_binaries", [])})
     tc_logged = all("toolchain_calls_count" in r.get("zero_tool", {}) for r in recs)
@@ -1501,6 +1617,9 @@ def cmd_merge(args: argparse.Namespace) -> Dict[str, Any]:
         "num_shards": n,
         "full_item_set_sha256": full_sha,
         "n_items": len(rows),
+        "parse_none_count": health["parse_none_count"],
+        "truncated_count": health["truncated_count"],
+        "output_health": health,
         "bundle": recs[0]["bundle"],
         "dataset_meta": recs[0]["dataset_meta"],
         "model_source": source,
@@ -1531,6 +1650,9 @@ def render_tables_md(merged: Mapping[str, Any]) -> str:
              "| Benchmark | n | Official % | Micro % | Macro % |", "|---|---:|---:|---:|---:|"]
     for bm, t in merged["tables"].items():
         lines.append(f"| {bm} | {t['n']} | {t['official_pct']:.2f} | {t['micro_pct']:.2f} | {t['macro_over_categories_pct']:.2f} |")
+    if "parse_none_count" in merged:
+        lines += ["", f"Unparsed answers: {merged['parse_none_count']}; generations that hit max_new_tokens: "
+                      f"{merged['truncated_count']} (of {merged['n_items']})."]
     for bm, t in merged["tables"].items():
         lines += ["", f"## {bm}", "", "| Category | n | Score % |", "|---|---:|---:|"]
         for c, v in t["per_category"].items():
@@ -1563,6 +1685,9 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--hf-image-size", default=None, help="HF baseline view size S or H,W (default 320 = bundle 20x20 grid)")
     ap.add_argument("--hf-think-mode", choices=HF_THINK_MODES, default="nothink",
                     help="nothink: enable_thinking=False template stub; strip: the bundle's training prefix")
+    ap.add_argument("--hf-format-instruction", dest="hf_format_instruction", action=argparse.BooleanOptionalAction,
+                    default=True, help="Append the benchmark-independent <answer>-format instruction to the HF baseline "
+                                       "user turn (default on; --no-hf-format-instruction drops it)")
     ap.add_argument("--hf-processor", choices=("auto", "image_only"), default="auto",
                     help="auto: AutoProcessor, image_only fallback when its video backend (torchvision) is missing")
     ap.add_argument("--expected-bundle-sha256", default=None)
@@ -1579,7 +1704,9 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--no-media-preflight", action="store_true")
     ap.add_argument("--device", default=None)
     ap.add_argument("--dtype", choices=("bf16", "fp32", "fp16"), default="bf16")
-    ap.add_argument("--max-new-tokens", type=int, default=32)
+    ap.add_argument("--max-new-tokens", type=int, default=None,
+                    help=f"Generation cap (default {HF_DEFAULT_MAX_NEW_TOKENS} with --hf-baseline-dir, "
+                         f"{BUNDLE_DEFAULT_MAX_NEW_TOKENS} for sealed bundles)")
     ap.add_argument("--no-runtime-guard", action="store_true")
     ap.add_argument("--log-every", type=int, default=0)
 

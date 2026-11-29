@@ -29,7 +29,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -863,6 +863,68 @@ def run_offline_pose_free_smoke(
     return receipt
 
 
+def _cell_suite(key: str, summary: Mapping[str, Any]) -> str:
+    if summary.get("suite"):
+        return str(summary["suite"])
+    head, _, tail = str(key).partition(":")
+    return tail if head == "plus_camera" else head
+
+
+def paired_cam_drops(cells: Mapping[str, Mapping[str, Any]]) -> Tuple[Optional[float], Dict[str, float]]:
+    """Ordinary minus `plus_camera:` success rate (pp), per suite; the headline value is the first paired suite.
+
+    Pairs each `plus_camera:<suite>` cell with the ordinary cell of the same suite. With no same-suite pair, the
+    headline falls back to the first ordinary and first `plus_camera:` cells (the single-pair launcher default).
+    """
+    ords = {_cell_suite(k, v): v for k, v in cells.items() if not str(k).startswith("plus_camera:")}
+    by_suite: Dict[str, float] = {}
+    for k, v in cells.items():
+        if not str(k).startswith("plus_camera:"):
+            continue
+        su = _cell_suite(k, v)
+        o = ords.get(su)
+        if o is not None and o.get("rate_pct") is not None and v.get("rate_pct") is not None:
+            by_suite[su] = round(float(o["rate_pct"]) - float(v["rate_pct"]), 2)
+    if by_suite:
+        return next(iter(by_suite.values())), by_suite
+    ord_rate = next((v.get("rate_pct") for k, v in cells.items() if not str(k).startswith("plus_camera:")), None)
+    cam_rate = next((v.get("rate_pct") for k, v in cells.items() if str(k).startswith("plus_camera:")), None)
+    drop = round(float(ord_rate) - float(cam_rate), 2) if (ord_rate is not None and cam_rate is not None) else None
+    return drop, by_suite
+
+
+def merge_eval_summary(out_dir: Path, new_receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge this invocation's cells into an existing `eval_summary.json` in the same `--out-dir`.
+
+    The launcher runs one process per LIBERO installation (`libero_spatial:50`, then `plus_camera:libero_spatial`)
+    with the same `--out-dir`; each call keeps every earlier cell, overwrites only the cells it re-ran, and recomputes
+    `paired_cam_drop_pp` over the combined cells. A summary from a different bundle fails closed. A non-cell summary
+    (offline smoke) is kept as `eval_summary.pre_cells.json`, then replaced.
+    """
+    path = Path(out_dir) / "eval_summary.json"
+    merged = dict(new_receipt)
+    cells: Dict[str, Any] = {}
+    latency_by_cell: Dict[str, Any] = {}
+    if path.is_file():
+        prev = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(prev.get("cells"), dict):
+            if str(prev.get("bundle_dir")) != str(new_receipt.get("bundle_dir")):
+                raise RuntimeError(f"{path} belongs to bundle {prev.get('bundle_dir')!r}, not {new_receipt.get('bundle_dir')!r}; "
+                                   "use a fresh --out-dir per bundle")
+            cells.update(prev["cells"])
+            latency_by_cell.update(prev.get("latency_by_cell") or {})
+        else:
+            (Path(out_dir) / "eval_summary.pre_cells.json").write_text(json.dumps(prev, indent=2) + "\n", encoding="utf-8")
+    new_cells = dict(new_receipt.get("cells") or {})
+    cells.update(new_cells)
+    for k in new_cells:
+        latency_by_cell[k] = new_receipt.get("latency")
+    drop, by_suite = paired_cam_drops(cells)
+    merged.update(cells=cells, paired_cam_drop_pp=drop, paired_cam_drop_pp_by_suite=by_suite,
+                  latency_by_cell=latency_by_cell)
+    return merged
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Spatial-V2 Pose-Free LIBERO-Spatial & LIBERO-Plus +Cam Evaluator")
     ap.add_argument("--bundle-dir", type=str, required=True)
@@ -928,10 +990,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             expected_libero_root=args.expected_libero_root or None,
         )
 
-    # Compute paired +Cam drop when both ordinary & plus_camera cells ran
-    ord_rate = next((v["rate_pct"] for k, v in cell_summaries.items() if not k.startswith("plus_camera:")), None)
-    cam_rate = next((v["rate_pct"] for k, v in cell_summaries.items() if k.startswith("plus_camera:")), None)
-    cam_drop_pp = round(ord_rate - cam_rate, 2) if (ord_rate is not None and cam_rate is not None) else None
+    # Paired +Cam drop over this call's cells; merge_eval_summary recomputes it over every cell in --out-dir.
+    cam_drop_pp, _ = paired_cam_drops(cell_summaries)
 
     baselines: Dict[str, str | Path] = {}
     if args.compare_b0:
@@ -951,6 +1011,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "latency": policy.latency_summary(),
         "holm_comparison": holm_cmp,
     }
+    final_receipt = merge_eval_summary(out_dir, final_receipt)
     (out_dir / "eval_summary.json").write_text(json.dumps(final_receipt, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(final_receipt, indent=2), flush=True)
 

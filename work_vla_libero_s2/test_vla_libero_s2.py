@@ -27,6 +27,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import math
 import os
 import socket
 import sys
@@ -1355,3 +1356,125 @@ def test_two_rank_gloo_fsdp2_grad_ckpt_paired_microstep_backward(tmp_path: Path)
                 # Two forwards before one backward fail exactly as JOB 177309 did; the stacked forward does not
                 err = res["two_forward_error"]
                 assert err is not None and "mixed torch.Tensor and DTensor" in err, res
+
+
+# ---------------------------------------------------------------------------
+# Carbon audit #2 (P1-1, P1-2, P1-4): multi-cell eval summary, invalid-VLA gating, Stage-4 step counters
+# ---------------------------------------------------------------------------
+
+
+def test_eval_summary_multi_cell_merge_and_paired_cam_drop(tmp_path: Path, monkeypatch):
+    """Two launcher calls (`libero_spatial:50`, then `plus_camera:libero_spatial`) share one `--out-dir`."""
+
+    class _StubPolicy:
+        geo_to_base_mode = "learned_se3"
+        fp32_receipt = {"ok": True}
+
+        def __init__(self, **kw):
+            self.kw = kw
+
+        def latency_summary(self):
+            return {"p50_ms": 1.0}
+
+    rates = {"libero_spatial:50": 80.0, "plus_camera:libero_spatial": 62.5}
+
+    def _stub_cell(policy, cell_spec, out_dir, **kw):
+        head, _, tail = cell_spec.partition(":")
+        suite = tail if head == "plus_camera" else head
+        return {"cell": cell_spec, "suite": suite, "rate_pct": rates[cell_spec], "episodes": 8}
+
+    monkeypatch.setattr(eval_mod, "SpatialV2LiberoPolicy", _StubPolicy)
+    monkeypatch.setattr(eval_mod, "run_libero_cell", _stub_cell)
+    out = tmp_path / "eval"
+    common = ["--bundle-dir", str(tmp_path / "bundle"), "--out-dir", str(out), "--device", "cpu"]
+    eval_mod.main(common + ["--cells", "libero_spatial:50"])
+    s1 = json.loads((out / "eval_summary.json").read_text())
+    assert set(s1["cells"]) == {"libero_spatial:50"} and s1["paired_cam_drop_pp"] is None
+    eval_mod.main(common + ["--cells", "plus_camera:libero_spatial"])
+    s2 = json.loads((out / "eval_summary.json").read_text())
+    assert set(s2["cells"]) == {"libero_spatial:50", "plus_camera:libero_spatial"}
+    assert s2["cells"]["libero_spatial:50"]["rate_pct"] == 80.0
+    assert s2["paired_cam_drop_pp"] == 17.5 and s2["paired_cam_drop_pp_by_suite"] == {"libero_spatial": 17.5}
+    assert set(s2["latency_by_cell"]) == {"libero_spatial:50", "plus_camera:libero_spatial"}
+    # Re-running one cell overwrites only that cell; a summary from another bundle fails closed.
+    rates["plus_camera:libero_spatial"] = 70.0
+    eval_mod.main(common + ["--cells", "plus_camera:libero_spatial"])
+    s3 = json.loads((out / "eval_summary.json").read_text())
+    assert len(s3["cells"]) == 2 and s3["paired_cam_drop_pp"] == 10.0
+    with pytest.raises(RuntimeError, match="fresh --out-dir"):
+        eval_mod.main(["--bundle-dir", str(tmp_path / "other"), "--out-dir", str(out), "--device", "cpu",
+                       "--cells", "libero_spatial:50"])
+    # Single-call two-cell path still pairs within the call.
+    out2 = tmp_path / "eval2"
+    eval_mod.main(["--bundle-dir", str(tmp_path / "bundle"), "--out-dir", str(out2), "--device", "cpu",
+                   "--cells", "libero_spatial:50,plus_camera:libero_spatial"])
+    assert json.loads((out2 / "eval_summary.json").read_text())["paired_cam_drop_pp"] == 10.0
+
+
+def test_all_invalid_vla_batch_gates_pair_extra_to_zero_gradient(tmp_path: Path):
+    """`vla_valid` all False: `0.5 * l_pair_extra` is gated by 0.0 and invalid targets never reach the metrics."""
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_bundle_invalid", seed=17)
+    policy_model = _attach_tiny_policy(qa_bundle)
+    policy_model.eval()
+    ds = data_mod.SyntheticLiberoContactDataset(
+        num_samples=4, qwen_hw=(128, 128), da3_hw=(112, 112), seq_len=16,
+        vocab_size=int(policy_model.s2.lm.config.text_config.vocab_size), seed=17,
+    )
+    batch = data_mod.collate_libero_contact_batch([ds[0], ds[1]])
+
+    def _run(b, lp, lc):
+        policy_model.zero_grad(set_to_none=True)
+        loss, m = train_mod.run_paired_vla_microstep(
+            train_engine=policy_model, gpu_batch=b, use_paired_views=True, lambda_pair=lp, lambda_contact=lc,
+            amp_device_type="cpu", amp_dtype=torch.float32, use_amp=False,
+        )
+        loss.backward()
+        return loss, m, _grads(policy_model)
+
+    # Sanity: on a valid batch the explicit pair term moves the gradients.
+    _, m_v, g_v_hi = _run(batch, 5.0, 5.0)
+    _, _, g_v_lo = _run(batch, 0.0, 0.0)
+    assert m_v["l_pair_cons"] > 0.0 and m_v["vla_valid_rows"] == 2
+    assert max(float((g_v_hi[n] - g_v_lo[n]).abs().max().item()) for n in g_v_hi if n in g_v_lo) > 0.0
+
+    bad = dict(batch)
+    bad["vla_valid"] = torch.zeros_like(batch["vla_valid"], dtype=torch.bool)
+    loss_hi, m_hi, g_hi = _run(bad, 5.0, 5.0)
+    loss_lo, m_lo, g_lo = _run(bad, 0.0, 0.0)
+    assert m_hi == {"total_loss": float(loss_hi.detach().item()), "vla_valid_rows": 0}
+    assert all(math.isfinite(float(v)) for v in m_hi.values())
+    assert abs(float(loss_hi.item()) - float(loss_lo.item())) <= 1e-7 * max(1.0, abs(float(loss_lo.item())))
+    assert set(g_hi) == set(g_lo)
+    worst = max((float((g_hi[n] - g_lo[n]).abs().max().item()) for n in g_hi), default=0.0)
+    assert worst == 0.0, f"pair-consistency gradient leaked on an all-invalid batch: {worst}"
+    # The train loop's metric means skip the microbatch (no VLA keys -> NaN default -> not counted).
+    assert all(k not in m_hi for k in ("l_action", "l_contact", "l_pair_cons", "pair_act_l1", "tgt_err_cm"))
+
+
+def test_stage4_optimizer_steps_reset_and_parent_provenance(tmp_path: Path):
+    train_mod.seed_everything(17)
+    ucfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True, fast_deltanet_backend="solve_triangular",
+                                                attention_mode="bidirectional", canonical_contact_conditioning=False)
+    qa_model = SpatialV2.from_unified_config(ucfg, gradient_checkpointing=False, param_dtype=torch.float32)
+    qa_model.optimizer_steps = 10
+    qa_model.trained_subsystems = {"lm": True, "geometry": True, "slots": True, "vla": False}
+    parent = tmp_path / "parent10"
+    qa_model.save_unified_bundle(parent)
+    args = train_mod.parse_args([
+        "--bundle-dir", str(parent), "--synthetic-data", "--out-dir", str(tmp_path / "run"),
+        "--export-bundle-dir", str(tmp_path / "vla_bundle"), "--sharding", "none", "--steps", "2",
+        "--warmup-steps", "1", "--batch-size", "1", "--grad-accum", "1", "--qwen-size", "128", "--da3-size", "112",
+        "--seq-len", "16", "--no-grad-ckpt", "--seed", "17", "--freeze-qwen-vision",
+    ])
+    summary = train_mod.run_training(args)
+    assert summary["optimizer_steps"] == 2, summary["optimizer_steps"]
+    assert summary["parent_optimizer_steps"] == 10 and summary["cumulative_optimizer_steps"] == 12
+    assert summary["parent_trained_subsystems"] == {"lm": True, "geometry": True, "slots": True, "vla": False}
+    assert summary["trained_subsystems"]["vla"] is True and summary["trained_subsystems"]["geo_to_base"] is True
+    rs = json.loads((tmp_path / "run" / "run_summary.json").read_text())
+    assert rs["optimizer_steps"] == 2 and rs["cumulative_optimizer_steps"] == 12
+    reloaded, _ = train_mod.load_libero_policy_bundle(tmp_path / "vla_bundle", device="cpu", param_dtype=torch.float32,
+                                                      offline=True, require_geo_to_base=True)
+    assert reloaded.s2.optimizer_steps == 2
+    meta_txt = "".join(p.read_text() for p in (tmp_path / "vla_bundle").glob("*.json"))
+    assert '"cumulative_optimizer_steps": 12' in meta_txt and '"parent_optimizer_steps": 10' in meta_txt

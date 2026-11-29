@@ -26,7 +26,9 @@
 #   HF-baseline mode: HF_BASELINE_DIR set and GCS_BUNDLE_URI empty. Optional HF_MODEL_ID,
 #     EXPECTED_HF_BASELINE_ID (identity SHA-256 or Org/Name[@rev]), HF_BASELINE_COPY (default 1: cp -rL to
 #     /tmp; 0: load in place read-only), HF_THINK_MODE (nothink|strip), HF_PROCESSOR (auto|image_only),
-#     HF_IMAGE_SIZE (default 320 = the bundle's 20x20 Qwen grid).
+#     HF_IMAGE_SIZE (default 320 = the bundle's 20x20 Qwen grid), HF_FORMAT_INSTRUCTION (default 1: append the
+#     benchmark-independent <answer>-format instruction; 0: --no-hf-format-instruction).
+#   MAX_NEW_TOKENS defaults to 128 in HF-baseline mode and 32 in bundle mode (both overridable).
 # Optional env: BENCHMARKS (default vsi5130,revsi999,vsti450,dsi), NUM_SHARDS (default 4),
 #               GCS_CODE_TAR (default stage2_data_v1/spatial_v2_code_s3_v11.tar.zst),
 #               GCS_MANIFESTS_URI (stage3_eval_v1/manifests), GCS_MEDIA_URI (stage3_eval_v1/media),
@@ -58,7 +60,11 @@ PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
 NUM_SHARDS="${NUM_SHARDS:-4}"
 BENCHMARKS="${BENCHMARKS:-vsi5130,revsi999,vsti450,dsi}"
 DTYPE="${DTYPE:-bf16}"
-MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"
+if [ -n "${HF_BASELINE_DIR:-}" ]; then
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-128}"  # vanilla chat VLM: room for an answer after any preamble
+else
+  MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-32}"   # SFT bundle emits <answer>..</answer> in <10 tokens
+fi
 NUM_VIEWS="${NUM_VIEWS:-16}"
 INPUT_BUILDER="${INPUT_BUILDER:-spatial_v2.stage3_data:build_zero_tool_eval_inputs}"
 MIN_FREE_TMP_GIB="${MIN_FREE_TMP_GIB:-300}"
@@ -81,6 +87,7 @@ HF_BASELINE_COPY="${HF_BASELINE_COPY:-1}"
 HF_THINK_MODE="${HF_THINK_MODE:-nothink}"
 HF_PROCESSOR="${HF_PROCESSOR:-auto}"
 HF_IMAGE_SIZE="${HF_IMAGE_SIZE:-320}"
+HF_FORMAT_INSTRUCTION="${HF_FORMAT_INSTRUCTION:-1}"
 GCS_LINEAGE_EXCLUSIONS_URI="${GCS_LINEAGE_EXCLUSIONS_URI:-}"
 GCS_OUT_URI="${GCS_OUT_URI:-${GCS_ROOT}/eval7/${RUN_ID}}"
 
@@ -178,6 +185,7 @@ if [ -n "${HF_BASELINE_DIR}" ]; then
   [ -f "${HF_BASELINE_DIR}/config.json" ] || fatal "HF_BASELINE_DIR has no config.json: ${HF_BASELINE_DIR}"
   [[ "${HF_BASELINE_COPY}" =~ ^[01]$ ]] || fatal "HF_BASELINE_COPY must be 0 or 1"
   case "${HF_THINK_MODE}" in nothink|strip) ;; *) fatal "HF_THINK_MODE must be nothink or strip" ;; esac
+  case "${HF_FORMAT_INSTRUCTION}" in 0|1) ;; *) fatal "HF_FORMAT_INSTRUCTION must be 0 or 1" ;; esac
   case "${HF_PROCESSOR}" in auto|image_only) ;; *) fatal "HF_PROCESSOR must be auto or image_only" ;; esac
 else
   [ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
@@ -337,12 +345,13 @@ else
   find "${HF_DIR}/" -maxdepth 1 -name '*.safetensors' | grep -q . || fatal "HF baseline has no *.safetensors in ${HF_DIR}"
   MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}" --hf-think-mode "${HF_THINK_MODE}" --hf-processor "${HF_PROCESSOR}"
               --hf-image-size "${HF_IMAGE_SIZE}")
+  if [ "${HF_FORMAT_INSTRUCTION}" = "1" ]; then MODEL_ARGS+=(--hf-format-instruction); else MODEL_ARGS+=(--no-hf-format-instruction); fi
   if [ -n "${HF_MODEL_ID}" ]; then MODEL_ARGS+=(--hf-model-id "${HF_MODEL_ID}"); fi
   if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
   MERGE_MODEL_ARGS=(--hf-baseline-dir "${HF_DIR}")
   if [ -n "${EXPECTED_HF_BASELINE_ID}" ]; then MERGE_MODEL_ARGS+=(--expected-hf-baseline-id "${EXPECTED_HF_BASELINE_ID}"); fi
   MODEL_LABEL="hf_baseline ${HF_MODEL_ID:-${HF_DIR}}"
-  log "HF baseline mode: ${MODEL_LABEL} (think=${HF_THINK_MODE}, processor=${HF_PROCESSOR}, image=${HF_IMAGE_SIZE})"
+  log "HF baseline mode: ${MODEL_LABEL} (think=${HF_THINK_MODE}, processor=${HF_PROCESSOR}, image=${HF_IMAGE_SIZE}, format_instruction=${HF_FORMAT_INSTRUCTION}, max_new_tokens=${MAX_NEW_TOKENS})"
 fi
 
 # 1d. Normalized benchmark JSONL (sha-verified) + media archives for the requested benchmarks only

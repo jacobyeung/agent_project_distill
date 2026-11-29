@@ -241,6 +241,19 @@ if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ ! -d "${LIBERO_DATA_DIR}" ] && [ -z "
   SUBSET_JSON="${SUBSET_JSON:-${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json}"
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Using Orchard read-only LIBERO ${LIBERO_DATA_DIR} with subset ${SUBSET_JSON}"
 fi
+# GCS_LIBERO_TAR mode with no SUBSET_JSON: resolve the subset JSON from the staged tar, then the Orchard kit, so the
+# subset + AV1 decode preflights run and the trainer never falls back to a Trinity-only default subsets dir.
+if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${GCS_LIBERO_TAR:-}" ] && [ -z "${SUBSET_JSON:-}" ]; then
+  if [[ "${SUBSET}" == *.json ]] && [ -f "${SUBSET}" ]; then
+    SUBSET_JSON="${SUBSET}"
+  else
+    for _sj in "${LIBERO_DATA_DIR}/subsets/${SUBSET}.json" "${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json"; do
+      if [ -f "${_sj}" ]; then SUBSET_JSON="${_sj}"; break; fi
+    done
+  fi
+  [ -n "${SUBSET_JSON:-}" ] || fatal "GCS_LIBERO_TAR set but no subset JSON for SUBSET=${SUBSET} (checked ${LIBERO_DATA_DIR}/subsets/${SUBSET}.json and ${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json); set SUBSET_JSON"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] GCS_LIBERO_TAR mode: subset ${SUBSET_JSON}"
+fi
 if [ -z "${LIBERO_MASTER_ROOT:-}" ] && [ -d "${ORCHARD_LIBERO_ROOT}/src/LIBERO-master" ]; then
   LIBERO_MASTER_ROOT="${ORCHARD_LIBERO_ROOT}/src/LIBERO-master"
 fi

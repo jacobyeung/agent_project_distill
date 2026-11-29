@@ -1211,3 +1211,178 @@ def test_hf_baseline_tiny_qwen35_real_processor_cmd_run_merge(tmp_path, monkeypa
     img_tok = proc.tokenizer.convert_tokens_to_ids("<|image_pad|>")
     assert int((enc["input_ids"] == img_tok).sum()) == 8 * 100 == int(enc["mm_token_type_ids"].sum())
     assert built["prompt"] in built["text"] and built["text"].endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+# ---------------------------------------------------------------------------------------------------
+# Carbon audit #2: fair B0 prompt/parsers, egoexo4d_2ab camera@time grounding, Triton $CC, small HF views
+# ---------------------------------------------------------------------------------------------------
+
+
+def test_parse_label_answer_is_without_colon_and_mcq_semicolon():
+    labs = ["whiteboard", "mug"]
+    assert E.parse_label("The answer is whiteboard", labs) == "whiteboard"
+    assert E.parse_label("The answer is: mug.", labs) == "mug"
+    assert E.parse_label("Answer - whiteboard", labs) == "whiteboard"
+    assert E.parse_label("The whiteboard is larger than the mug", labs) is None  # still ambiguous
+    assert E.score_prediction("label", "The answer is whiteboard", "whiteboard", label_set=labs)[0] == 1.0
+    # egoexo4d_2ab 2B-3 asks for "<letter>; <metres>"
+    assert E.parse_mcq_letter("A; 1.5", options=OPTS) == "A"
+    assert E.parse_mcq_letter("<answer>B; 2.3</answer>", options=OPTS) == "B"
+    assert E.parse_mcq_letter("C;1.5", options=OPTS) == "C"
+    assert E.parse_mcq_letter("A; B", options=OPTS) is None
+    assert E.score_prediction("mcq", "A; 1.5", "A", OPTS)[0] == 1.0
+
+
+def test_hf_format_instruction_default_on_opt_out_and_token_caps(tmp_path):
+    b = _hf_bench(tmp_path)
+    info = E.describe_hf_baseline(_stub_hf_dir(tmp_path / "hub"))
+    it = E.load_items(tmp_path / "bench" / "dsi.jsonl")[0]
+    ad = E.HFBaselineAdapter(_StubHFModel(), _StubProcessor(b["answers"]), info, media_root=str(b["media"]),
+                             builder_kwargs={"num_views": 4})
+    assert ad.max_new_tokens == E.HF_DEFAULT_MAX_NEW_TOKENS == 128
+    res = ad.generate(it.model_input)
+    body = ad.last_rendered_text
+    assert it.model_input["question"] in body and E.HF_FORMAT_INSTRUCTION in body
+    assert body.index(it.model_input["question"]) < body.index(E.HF_FORMAT_INSTRUCTION)
+    assert "<answer>" in E.HF_FORMAT_INSTRUCTION and "dsi" not in E.HF_FORMAT_INSTRUCTION.lower()
+    assert res.n_new_tokens == 1 and res.truncated is False
+    g = ad.generation_settings()
+    assert g["hf_format_instruction"] is True and g["hf_format_instruction_text"] == E.HF_FORMAT_INSTRUCTION
+    off = E.HFBaselineAdapter(_StubHFModel(), _StubProcessor(b["answers"]), info, media_root=str(b["media"]),
+                              builder_kwargs={"num_views": 4}, format_instruction=False)
+    off.generate(it.model_input)
+    assert E.HF_FORMAT_INSTRUCTION not in off.last_rendered_text and off.generation_settings()["hf_format_instruction"] is False
+    base = ["run", "--hf-baseline-dir", str(tmp_path), "--benchmarks", "dsi", "--data-root", str(tmp_path / "bench"),
+            "--out-dir", str(tmp_path / "o")]
+    ns = E.build_parser().parse_args(base)
+    assert ns.hf_format_instruction is True and E._resolve_max_new_tokens(ns, hf=True) == 128
+    assert E._resolve_max_new_tokens(ns, hf=False) == 32
+    ns2 = E.build_parser().parse_args(base + ["--no-hf-format-instruction", "--max-new-tokens", "48"])
+    assert ns2.hf_format_instruction is False and E._resolve_max_new_tokens(ns2, hf=True) == 48
+
+
+def test_hf_receipts_record_parse_none_and_truncated_counts(tmp_path, monkeypatch):
+    b = _hf_bench(tmp_path)
+    q_bad = b["rows"][1]["question"]
+    b["answers"][q_bad] = "I cannot tell from these views."  # parser -> None
+    hf_dir = _stub_hf_dir(tmp_path / "hub")
+    monkeypatch.setattr(E, "load_hf_baseline", lambda d, dtype, device, impl="auto": (_StubHFModel(), _StubProcessor(b["answers"])))
+    data = tmp_path / "bench"
+    assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "cap1", 0, 1, ["--max-new-tokens", "1"]) == 0
+    rec = json.loads((tmp_path / "cap1" / "receipt_shard00of01.json").read_text())
+    assert rec["parse_none_count"] == 1 and rec["truncated_count"] == 6  # 1 generated token == cap 1
+    assert rec["output_health"]["per_benchmark"]["dsi"] == {"n": 6, "parse_none_count": 1, "truncated_count": 6,
+                                                            "truncation_unknown_count": 0}
+    assert E.main(["merge", "--out-dir", str(tmp_path / "cap1"), "--num-shards", "1"]) == 0
+    m = json.loads((tmp_path / "cap1" / "merged_receipt.json").read_text())
+    assert m["parse_none_count"] == 1 and m["truncated_count"] == 6
+    assert "Unparsed answers: 1" in (tmp_path / "cap1" / "merged_tables.md").read_text()
+    for s in (0, 1):  # default HF cap 128 -> nothing truncated, counts sum over shards in merge
+        assert _hf_run(tmp_path, hf_dir, data, b["media"], tmp_path / "dflt", s, 2) == 0
+    assert E.main(["merge", "--out-dir", str(tmp_path / "dflt"), "--num-shards", "2"]) == 0
+    m2 = json.loads((tmp_path / "dflt" / "merged_receipt.json").read_text())
+    assert m2["parse_none_count"] == 1 and m2["truncated_count"] == 0 and m2["hf_generation"]["max_new_tokens"] == 128
+    assert m2["hf_generation"]["hf_format_instruction"] is True
+    _, rows = E.read_pred_jsonl(tmp_path / "dflt" / "merged_preds.jsonl")
+    assert all(r["n_new_tokens"] == 1 and r["truncated"] is False for r in rows)
+    # Sealed-bundle receipts carry the same keys (mock text-only model: token count unknown).
+    bundle = make_bundle(tmp_path / "sealed", answers={"none": {}})
+    assert E.main(["run", "--bundle-dir", str(bundle), "--mock-model", MOCK_SPEC, "--benchmarks", "dsi", "--data-root",
+                   str(data), "--out-dir", str(tmp_path / "mock"), "--allow-count-mismatch"]) == 0
+    r0 = json.loads((tmp_path / "mock" / "receipt_shard00of01.json").read_text())
+    assert "parse_none_count" in r0 and r0["truncated_count"] == 0
+    assert r0["output_health"]["truncation_unknown_count"] + r0["truncated_count"] <= r0["n_shard_items"]
+
+
+def _ego_media(root: Path, row: Dict[str, Any]) -> None:
+    from PIL import Image
+
+    for c, i, _ in row["media"]["frames"]:
+        fp = root / row["media"]["frames_dir"] / c / f"f{i:06d}.jpg"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.full((12, 20, 3), i % 251, dtype=np.uint8)).save(fp)
+
+
+def test_egoexo4d_2ab_camera_time_header_and_per_camera_endpoints(tmp_path):
+    from spatial_v2.stage3_data import _fmt_mmss, build_zero_tool_eval_inputs, select_zero_tool_eval_views
+
+    assert _fmt_mmss(58.2) == "00:58.2" and _fmt_mmss(116.2) == "01:56.2" and _fmt_mmss(5.0) == "00:05.0"
+    row = _egoexo_row()
+    root = tmp_path / "media"
+    _ego_media(root, row)
+    mi = _model_input(row, tmp_path)
+    frames = row["media"]["frames"]  # 5 cams x 6 times = 30 <= 32 anchors, so anchor index == frame index
+    v = select_zero_tool_eval_views(mi, str(root), num_views=16)
+    picked = [(frames[i][0], frames[i][2]) for i in v["sel"]]
+    for cam in ("aria03", "cam01", "cam02", "cam03", "cam04"):
+        assert (cam, 58.2) in picked and (cam, 116.2) in picked, (cam, picked)
+    labels = ", ".join(f"{j + 1}: {c}@{_fmt_mmss(t)}" for j, (c, t) in enumerate(picked))
+    assert v["prompt"].startswith(f"Views (1-indexed): [{labels}]\n") and "Frame indices" not in v["prompt"]
+    assert v["prompt"].startswith("Views (1-indexed): [1: aria03@00:58.2, ") and "cam04@01:56.2" in v["prompt"]
+    assert v["view_cameras"] == [c for c, _ in picked] and mi["question"] in v["prompt"]
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=_tok(), media_root=str(root), num_views=16, grid_hw=(4, 4), return_meta=True)
+    assert kw["frame_indices"][0].tolist() == v["sel"] and kw["eval_media_meta"]["view_cameras"] == v["view_cameras"]
+    # Dense multi-camera list (> 32 anchors): every camera's first + last time survives anchor and view subsampling.
+    take = "synthetic_dense_take"
+    dense = [[c, 30 * t, 50.0 + t] for c in ("aria01", "cam01", "cam02") for t in range(20)]
+    row2 = {**_egoexo_row(take), "qid": "egoexo4d_2ab:t2a_dense"}
+    row2["media"] = {**row2["media"], "frames": dense, "cameras": ["aria01", "cam01", "cam02"]}
+    _ego_media(root, row2)
+    v2 = select_zero_tool_eval_views(_model_input(row2, tmp_path), str(root), num_views=8)
+    assert v2["n_anchor"] == 32 and len(v2["sel"]) == 8
+    for cam in ("aria01", "cam01", "cam02"):
+        assert f"{cam}@00:50.0" in v2["prompt"] and f"{cam}@01:09.0" in v2["prompt"], v2["prompt"].splitlines()[0]
+    # Single-camera benchmarks keep the training frame-index header byte for byte.
+    _frames_media(tmp_path / "dsi_media", ["00000000000000ab"], n=40)
+    mi_dsi = {"qid": "dsi:std__row_y", "benchmark": "dsi", "question": "How does the camera move?",
+              "scene_id": "00000000000000ab", "media": {"dataset": "dsibench"}}
+    from spatial_v2.stage2_data import format_frame_index_prompt
+
+    v3 = select_zero_tool_eval_views(mi_dsi, str(tmp_path / "dsi_media"), num_views=16)
+    assert v3["prompt"] == format_frame_index_prompt("How does the camera move?", v3["sel"]) and v3["view_cameras"] is None
+
+
+def test_guard_allows_conda_triplet_and_versioned_cc_only_from_triton(tmp_path):
+    for name in ("x86_64-conda-linux-gnu-cc", "x86_64-conda-linux-gnu-gcc", "x86_64-conda-linux-gnu-g++",
+                 "x86_64-conda-linux-gnu-ld", "gcc-11", "g++-12", "clang-17", "x86_64-linux-gnu-gcc-11", "gcc", "cc"):
+        assert E.NoExternalCallsGuard._is_toolchain_basename(name), name
+    for name in ("bash", "sh", "python", "curl", "x86_64-conda-linux-gnu-bash", "gold", "ccache-wrapper", "gcc-evil.sh"):
+        assert not E.NoExternalCallsGuard._is_toolchain_basename(name), name
+    exe = tmp_path / "bin" / "x86_64-conda-linux-gnu-cc"
+    exe.parent.mkdir()
+    exe.write_text("#!/bin/sh\necho cc-ok\n")
+    exe.chmod(0o755)
+    ver = tmp_path / "bin" / "gcc-11"
+    ver.write_text("#!/bin/sh\necho gcc11-ok\n")
+    ver.chmod(0o755)
+    with E.NoExternalCallsGuard() as guard:
+        _call_from_fake_triton([str(exe), "--version"])
+        _call_from_fake_triton([str(ver), "--version"])
+    assert guard.violations == [] and guard.toolchain_binaries == ["x86_64-conda-linux-gnu-cc", "gcc-11"]
+    with E.NoExternalCallsGuard() as guard2:  # same binaries outside a /triton/ frame are still blocked
+        with pytest.raises(E.ZeroToolViolation):
+            subprocess.Popen([str(exe), "--version"])
+    assert guard2.toolchain_calls == [] and len(guard2.violations) == 1
+
+
+def test_hf_small_image_size_is_not_upscaled_by_qwen_processor(tmp_path):
+    from PIL import Image
+
+    src = next((p for p in _QWEN35_PROC if (p / "tokenizer.json").is_file() and (p / "preprocessor_config.json").is_file()), None)
+    if src is None:
+        pytest.skip("Qwen3.5 processor files not on this node (set SPATIAL_V2_QWEN35_PROCESSOR_DIR)")
+    from transformers import AutoTokenizer
+
+    ip = E._load_image_processor(str(src))
+    assert E.hf_image_processor_kwargs(ip, (320, 320)) == {}  # default bundle grid: processor defaults untouched
+    kw = E.hf_image_processor_kwargs(ip, (128, 128))
+    assert kw == {"size": {"shortest_edge": 128 * 128, "longest_edge": 16777216}}
+    proc = E.ImageOnlyVLProcessor(AutoTokenizer.from_pretrained(str(src), local_files_only=True), ip)
+    imgs = [Image.new("RGB", (128, 128), (i * 40, 10, 200)) for i in range(2)]
+    text = ["<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>hi"]
+    assert proc(text=text, images=imgs)["image_grid_thw"].tolist() == [[1, 16, 16]] * 2  # silent 256x256 upscale
+    enc = proc(text=text, images=imgs, **kw)
+    assert enc["image_grid_thw"].tolist() == [[1, 8, 8]] * 2
+    assert int((enc["input_ids"] == proc.image_token_id).sum()) == 2 * 16
+    ad = E.HFBaselineAdapter(_StubHFModel(), proc, {"hf_model_id": "x"}, image_hw=(128, 128))
+    assert ad.image_kwargs == kw and ad.generation_settings()["image_processor_kwargs"] == kw
