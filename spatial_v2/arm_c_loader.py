@@ -132,6 +132,7 @@ class ArmCLoadManifest:
     delta_loaded_keys: List[str] = field(default_factory=list)
     delta_deferred_head_keys: List[str] = field(default_factory=list)
     delta_key_map: Dict[str, str] = field(default_factory=dict)
+    aux_key_coverage: Dict[str, Dict[str, int]] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -161,13 +162,17 @@ class ArmCTrunkOutput:
 
 
 def resolve_da3_weights_path(da3_path: str | Path) -> Path:
-    """Resolve either a DA3 directory containing `model.safetensors` or a direct `.safetensors` path."""
+    """Resolve a DA3 directory (`model.safetensors` or `da3/model.safetensors`) or direct `.safetensors` path."""
     p = Path(da3_path)
     if p.is_dir():
-        cand = p / "model.safetensors"
-        if not cand.is_file():
-            raise FileNotFoundError(f"Expected DA3 weights at {cand}, but file does not exist.")
-        return cand
+        for rel in ("model.safetensors", "da3/model.safetensors"):
+            cand = p / rel
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(
+            f"Expected DA3 weights at {p / 'model.safetensors'} or {p / 'da3' / 'model.safetensors'}, "
+            "but neither file exists."
+        )
     if not p.is_file():
         raise FileNotFoundError(f"DA3 weights file not found: {p}")
     return p
@@ -516,6 +521,7 @@ class ArmCPretrainedTrunk(nn.Module):
         delta_ckpt: str | Path,
         aux_modules: Optional[Dict[str, nn.Module]] = None,
         strict_trunk_keys: bool = True,
+        strict_aux_keys: bool = False,
         compute_file_hashes: bool = True,
     ) -> ArmCLoadManifest:
         """Explicitly map and load `train_arm_c.py`'s `trainable_state_dict` onto Arm C submodules.
@@ -618,6 +624,26 @@ class ArmCPretrainedTrunk(nn.Module):
                     f"missing={len(missing_required)} ({missing_required[:10]})."
                 )
 
+        aux_coverage: Dict[str, Dict[str, int]] = {}
+        for pfx, a_sd in aux_sds.items():
+            missing_aux = sorted(set(a_sd.keys()) - set(updated_aux[pfx].keys()))
+            aux_coverage[pfx] = {
+                "loaded": len(updated_aux[pfx]),
+                "expected": len(a_sd),
+                "missing": len(missing_aux),
+            }
+            if strict_aux_keys and missing_aux:
+                raise RuntimeError(
+                    f"Arm C delta {ckpt_path} incomplete for native aux module {pfx!r}: "
+                    f"loaded={len(updated_aux[pfx])}/{len(a_sd)} keys; "
+                    f"missing={len(missing_aux)} ({missing_aux[:10]})."
+                )
+        if strict_aux_keys and deferred_head_keys:
+            raise RuntimeError(
+                f"Arm C delta {ckpt_path} has unexpected deferred head keys under strict_aux_keys=True: "
+                f"{deferred_head_keys[:10]}"
+            )
+
         # Apply updates strictly
         if updated_trunk:
             merged_trunk = dict(trunk_sd)
@@ -638,6 +664,7 @@ class ArmCPretrainedTrunk(nn.Module):
         self.load_manifest.delta_loaded_keys = sorted(loaded_keys)
         self.load_manifest.delta_deferred_head_keys = sorted(deferred_head_keys)
         self.load_manifest.delta_key_map = key_map
+        self.load_manifest.aux_key_coverage = aux_coverage
         return self.load_manifest
 
     @staticmethod

@@ -110,7 +110,6 @@ if [ ! -d "${LIBERO_DATA_DIR}" ] && [ -n "${GCS_LIBERO_TAR:-}" ]; then
 fi
 
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
-TORCHRUN_BIN="${TORCHRUN_BIN:-$(command -v torchrun)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_ROOT="${CODE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 export PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}:${PYTHONPATH:-}"
@@ -146,6 +145,12 @@ else
     exit 1
   fi
   TRAIN_ARGS+=(--bundle-dir "${SEALED_BUNDLE_DIR}" --data-root "${LIBERO_DATA_DIR}" --subset "${SUBSET}")
+  if [ -n "${SUBSET_JSON:-}" ]; then
+    TRAIN_ARGS+=(--subset-json "${SUBSET_JSON}")
+  fi
+  if [ -n "${TOKENIZER_PATH:-}" ]; then
+    TRAIN_ARGS+=(--tokenizer-path "${TOKENIZER_PATH}")
+  fi
 fi
 
 if [ "${FREEZE_QWEN_VISION:-0}" = "1" ]; then
@@ -153,7 +158,7 @@ if [ "${FREEZE_QWEN_VISION:-0}" = "1" ]; then
 fi
 
 # 6. Launch 4x H100 FSDP2 Stage-4 VLA fine-tuning + consolidated single-checkpoint bundle export
-"${TORCHRUN_BIN}" \
+"${PYTHON_BIN}" -m torch.distributed.run \
   --standalone \
   --nproc_per_node="${NGPUS:-4}" \
   "${SCRIPT_DIR}/train_spatial_v2_libero.py" \
@@ -170,24 +175,48 @@ fi
 
 # 8. Optional closed-loop pose-free evaluation on LIBERO-Spatial (500 eps) + zero-demo LIBERO-Plus +Cam (376 eps)
 if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
-  EVAL_ARGS=(
+  COMMON_EVAL_ARGS=(
     --bundle-dir "${EXPORT_BUNDLE_DIR}"
     --out-dir "${EVAL_DIR}"
     --fast-deltanet-backend "${FAST_DELTANET_BACKEND}"
     --seed "${SEED}"
   )
   if [ -n "${ACTION_EXIT_LAYER}" ] && [ "${ACTION_EXIT_LAYER}" != "none" ]; then
-    EVAL_ARGS+=(--action-exit-layer "${ACTION_EXIT_LAYER}")
+    COMMON_EVAL_ARGS+=(--action-exit-layer "${ACTION_EXIT_LAYER}")
   fi
-  if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
-    EVAL_ARGS+=(--offline-smoke --smoke-steps 8)
-  else
-    EVAL_ARGS+=(--cells "${EVAL_CELLS}")
-    if [ -n "${COMPARE_B0_DIR:-}" ]; then EVAL_ARGS+=(--compare-b0 "${COMPARE_B0_DIR}"); fi
-    if [ -n "${COMPARE_B1_DIR:-}" ]; then EVAL_ARGS+=(--compare-b1 "${COMPARE_B1_DIR}"); fi
+  if [ -n "${TOKENIZER_PATH:-}" ]; then
+    COMMON_EVAL_ARGS+=(--tokenizer-path "${TOKENIZER_PATH}")
   fi
+  if [ -n "${COMPARE_B0_DIR:-}" ]; then COMMON_EVAL_ARGS+=(--compare-b0 "${COMPARE_B0_DIR}"); fi
+  if [ -n "${COMPARE_B1_DIR:-}" ]; then COMMON_EVAL_ARGS+=(--compare-b1 "${COMPARE_B1_DIR}"); fi
 
-  CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${EVAL_ARGS[@]}"
+  if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
+    CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+      "${COMMON_EVAL_ARGS[@]}" --offline-smoke --smoke-steps 8
+  elif [ -n "${LIBERO_MASTER_ROOT:-}" ] || [ -n "${LIBERO_PLUS_ROOT:-}" ]; then
+    # Separate processes per benchmark installation so ordinary LIBERO-master & LIBERO-plus-main never collide!
+    IFS=',' read -r -a CELL_LIST <<< "${EVAL_CELLS}"
+    for cell in "${CELL_LIST[@]}"; do
+      cell="${cell// /}"
+      [ -z "${cell}" ] && continue
+      if [[ "${cell}" == plus_camera:* ]]; then
+        CELL_ROOT="${LIBERO_PLUS_ROOT:-}"
+      else
+        CELL_ROOT="${LIBERO_MASTER_ROOT:-}"
+      fi
+      CELL_ARGS=("${COMMON_EVAL_ARGS[@]}" --cells "${cell}")
+      if [ -n "${CELL_ROOT}" ]; then
+        CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}")
+        CUDA_VISIBLE_DEVICES=0 PYTHONPATH="${CELL_ROOT}:${PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
+          "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+      else
+        CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+      fi
+    done
+  else
+    CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+      "${COMMON_EVAL_ARGS[@]}" --cells "${EVAL_CELLS}"
+  fi
 
   if command -v gcloud >/dev/null 2>&1; then
     gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/eval" || true

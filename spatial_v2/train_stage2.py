@@ -38,7 +38,7 @@ from safetensors.torch import save_file as save_safetensors_file
 
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config
 
-from .arm_c_loader import DEFAULT_DA3_DIR
+from .arm_c_loader import DEFAULT_DA3_DIR, resolve_da3_weights_path
 from .config import (
     ArmCV1Config,
     FastDeltaNetConfig,
@@ -511,7 +511,7 @@ def cold_load_consolidated_bundle(
                 model_cfg.get("whole_vis_mask_prob", gs_cfg_d.get("whole_vis_mask_prob", 0.0))
             ),
             qmg_loss_weight=float(model_cfg.get("qmg_loss_weight", 0.5)),
-            zhi_loss_weight=float(model_cfg.get("zhi_loss_weight", 0.3)),
+            zhi_loss_weight=float(model_cfg.get("zhi_loss_weight", 0.0)),
         )
 
         # P0.3: Promote protected params to fp32 BEFORE load_state_dict so fp32 checkpoint values NEVER truncate!
@@ -751,7 +751,20 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--action-exit-layer", type=int, default=None)
     # Spatial-V2 v1.1 full-stack Stage-2 flags (ALL default off/legacy when --preset none!)
     ap.add_argument("--preset", type=str, choices=("none", "spatial_v2_v1"), default="none")
-    ap.add_argument("--qmg-ckpt", type=str, default=None, help="Warm-start QwenMicroGrounder + vision LoRA ckpt dir or best_ckpt.pt")
+    ap.add_argument("--qmg-ckpt", type=str, default=None, help="Warm-start QwenMicroGrounder ckpt dir or best_ckpt.pt")
+    ap.add_argument(
+        "--qmg-grounder-only",
+        dest="qmg_grounder_only",
+        action="store_true",
+        default=None,
+        help="Load only micro_grounder weights from --qmg-ckpt and keep vision_lora B=0 (defaults True when --freeze-qwen-vision is set).",
+    )
+    ap.add_argument(
+        "--no-qmg-grounder-only",
+        dest="qmg_grounder_only",
+        action="store_false",
+        help="Also load vision_lora weights from --qmg-ckpt even when --freeze-qwen-vision is set.",
+    )
     ap.add_argument("--stage1b-mask-dir", type=str, default=None, help="Stage-1B dense mask target dir (`stage1b_mask_targets/`)")
     ap.add_argument("--hab-multifov-dir", type=str, default=None, help="Habitat MP3D Multi-FOV training clips dir")
     ap.add_argument("--dyn4d-dir", type=str, default=None, help="Dynamic 4D Point4D/tracks teacher dir")
@@ -764,7 +777,12 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--slot-gate-init", type=float, default=0.0)
     ap.add_argument("--canonical-contact", action="store_true")
     ap.add_argument("--qmg-loss-weight", type=float, default=0.5)
-    ap.add_argument("--zhi-loss-weight", type=float, default=0.3)
+    ap.add_argument(
+        "--zhi-loss-weight",
+        type=float,
+        default=None,
+        help="Direct high-res z_hi depth loss weight (0.0 for legacy/flags-off; 0.30 in --preset spatial_v2_v1).",
+    )
     return ap.parse_args()
 
 
@@ -786,7 +804,135 @@ def apply_stage2_cli_preset(args: argparse.Namespace) -> argparse.Namespace:
             args.whole_vis_mask_prob = 0.25
         if args.vla_head_mode == "qwen_oft":
             args.canonical_contact = True
+        if getattr(args, "zhi_loss_weight", None) is None:
+            args.zhi_loss_weight = 0.30
+    else:
+        if getattr(args, "zhi_loss_weight", None) is None:
+            args.zhi_loss_weight = 0.0
+    args.zhi_loss_weight = float(args.zhi_loss_weight)
     return args
+
+
+def inspect_base_vision_state(
+    model: SpatialV2Stage2Model,
+    *,
+    is_dist: bool = False,
+    sharding: str = "none",
+) -> Dict[str, object]:
+    """Inspect base Qwen ViT+merger freeze count, vision_lora B max abs, and deterministic base SHA-256.
+
+    Under FSDP2, calls `.full_tensor()` on DTensor parameters in sorted key order across all ranks so
+    the collective stays synchronized and returns the exact full unsharded base-vision fingerprint.
+    """
+    visual = model.lm.model.visual
+    h = hashlib.sha256()
+    base_total = 0
+    base_trainable = 0
+    base_tensor_count = 0
+    lora_trainable = 0
+    lora_b_count = 0
+    lora_b_max_abs = 0.0
+
+    for name, param in sorted(visual.named_parameters(), key=lambda kv: kv[0]):
+        t_raw = param.detach()
+        if hasattr(t_raw, "full_tensor"):
+            t_full = t_raw.full_tensor().cpu().contiguous()
+        else:
+            t_full = t_raw.cpu().contiguous()
+
+        if "lora_b" in name:
+            lora_b_count += 1
+            if param.requires_grad:
+                lora_trainable += int(t_full.numel())
+            if t_full.numel() > 0:
+                lora_b_max_abs = max(lora_b_max_abs, float(t_full.float().abs().max().item()))
+            continue
+        if "lora_a" in name:
+            if param.requires_grad:
+                lora_trainable += int(t_full.numel())
+            continue
+
+        base_tensor_count += 1
+        base_total += int(t_full.numel())
+        if param.requires_grad:
+            base_trainable += int(t_full.numel())
+        h.update(name.encode("utf-8"))
+        h.update(str(tuple(t_full.shape)).encode("utf-8"))
+        h.update(str(t_full.dtype).encode("utf-8"))
+        h.update(t_full.view(torch.uint8).numpy().tobytes())
+
+    return {
+        "base_vision_tensor_count": base_tensor_count,
+        "base_vision_total_params": base_total,
+        "base_vision_trainable_params": base_trainable,
+        "vision_lora_trainable_params": lora_trainable,
+        "vision_lora_b_count": lora_b_count,
+        "vision_lora_b_max_abs": lora_b_max_abs,
+        "base_vision_sha256": h.hexdigest(),
+    }
+
+
+def save_reload_parity_reference(
+    model: SpatialV2Stage2Model,
+    out_dir: Path,
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    grid_h: int,
+    grid_w: int,
+    is_main: bool,
+) -> Optional[Path]:
+    """Run one deterministic eval forward pass (all ranks synchronized) and save pre-export reference outputs."""
+    was_training = model.training
+    model.eval()
+    try:
+        gen = torch.Generator(device="cpu").manual_seed(123456)
+        vocab_sz = int(model.lm.config.text_config.vocab_size)
+        rgb_q = torch.randn((1, 2, 3, grid_h * 16, grid_w * 16), generator=gen, dtype=torch.float32) * 0.25
+        rgb_d = torch.randn((1, 2, 3, grid_h * 14, grid_w * 14), generator=gen, dtype=torch.float32) * 0.25
+        input_ids = torch.randint(4, min(vocab_sz, 1024), (1, 16), generator=gen, dtype=torch.long)
+        attn_mask = torch.ones((1, 16), dtype=torch.long)
+        prompt_mask = torch.ones((1, 16), dtype=torch.bool)
+        view_mask = torch.ones((1, 2), dtype=torch.bool)
+        timestamps = torch.tensor([[0.0, 1.0]], dtype=torch.float32)
+
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            out = model(
+                rgb_qwen=rgb_q.to(device=device, dtype=amp_dtype if use_amp else torch.float32),
+                rgb_da3=rgb_d.to(device=device, dtype=amp_dtype if use_amp else torch.float32),
+                input_ids=input_ids.to(device=device),
+                attention_mask=attn_mask.to(device=device),
+                prompt_attention_mask=prompt_mask.to(device=device),
+                timestamps=timestamps.to(device=device),
+                view_mask=view_mask.to(device=device),
+                return_logits=True,
+            )
+        assert not isinstance(out, tuple) and out.logits is not None
+        ref_path = out_dir / "reload_parity_ref.pt"
+        if is_main:
+            payload = {
+                "grid_h": int(grid_h),
+                "grid_w": int(grid_w),
+                "use_amp": bool(use_amp),
+                "amp_dtype": str(amp_dtype),
+                "rgb_qwen": rgb_q,
+                "rgb_da3": rgb_d,
+                "input_ids": input_ids,
+                "attention_mask": attn_mask,
+                "prompt_attention_mask": prompt_mask,
+                "timestamps": timestamps,
+                "view_mask": view_mask,
+                # Save last 4 text token logits (compact & deterministic) + full geometry depth/rot
+                "logits_tail": out.logits[:, -4:, :256].detach().float().cpu(),
+                "z_final": out.geometry.z_final.detach().float().cpu() if out.geometry is not None else None,
+                "rot_final": out.geometry.pose_out.rot.detach().float().cpu() if out.geometry is not None else None,
+            }
+            torch.save(payload, str(ref_path))
+        return ref_path if is_main else None
+    finally:
+        if was_training:
+            model.train()
 
 
 def main() -> None:
@@ -818,11 +964,13 @@ def main() -> None:
     t_init0 = time.monotonic()
     use_synth_lm = args.tiny or str(args.init_ckpt).lower() in ("", "none", "synthetic")
     use_real_da3 = not args.tiny
+    da3_ckpt_resolved: Optional[str] = str(resolve_da3_weights_path(args.da3_ckpt)) if use_real_da3 else None
+    eff_qmg_grounder_only = bool(args.freeze_qwen_vision) if args.qmg_grounder_only is None else bool(args.qmg_grounder_only)
     model = SpatialV2Stage2Model(
         frontend=args.frontend,
         init_ckpt=None if use_synth_lm else args.init_ckpt,
         qwen_visual_ckpt=None if use_synth_lm else args.qwen_visual_ckpt,
-        da3_ckpt=args.da3_ckpt if use_real_da3 else None,
+        da3_ckpt=da3_ckpt_resolved,
         stage1a_ckpt=args.stage1a_ckpt,
         arm_c_ckpt=args.arm_c_ckpt,
         teacher_dim=64 if args.tiny else args.teacher_dim,
@@ -892,8 +1040,25 @@ def main() -> None:
         qmg_loss_weight=float(args.qmg_loss_weight),
         zhi_loss_weight=float(args.zhi_loss_weight),
         qmg_ckpt=args.qmg_ckpt,
+        qmg_grounder_only=eff_qmg_grounder_only,
     ).to(device=device, dtype=model_param_dtype)
     model.verify_fp32_deltanet(expected_count=72)
+
+    # Step-0 vision freeze, vision_lora B=0, and base ViT+merger SHA-256 verification (before FSDP2 sharding!)
+    vision_step0_check = inspect_base_vision_state(model, is_dist=False, sharding="none")
+    if args.freeze_qwen_vision:
+        if int(vision_step0_check["base_vision_trainable_params"]) != 0:
+            raise RuntimeError(
+                f"Step-0 vision freeze check failed: expected base_vision_trainable_params == 0, "
+                f"got {vision_step0_check['base_vision_trainable_params']}!"
+            )
+        if eff_qmg_grounder_only and float(vision_step0_check["vision_lora_b_max_abs"]) != 0.0:
+            raise RuntimeError(
+                f"Step-0 vision LoRA B=0 check failed under --freeze-qwen-vision + grounder-only QMG: "
+                f"expected max |B| == 0.0, got {vision_step0_check['vision_lora_b_max_abs']}!"
+            )
+    if is_main:
+        print(f"[Stage-2 Step-0 Vision Check] {json.dumps(vision_step0_check)}", flush=True)
 
     param_counts = model.parameter_counts()
     init_time_s = time.monotonic() - t_init0
@@ -955,6 +1120,18 @@ def main() -> None:
     e05_join_stats: Dict[str, object] = {}
     stream_summary: Dict[str, object] = {"mode": "synthetic_zero_disk"}
     stage1b_mask_stats: Dict[str, object] = {"enabled": False}
+    startup_join_receipt: Dict[str, object] = {
+        "mode": "synthetic_zero_disk",
+        "k1_captures": 0,
+        "e05_matched_rows": 0,
+        "e05_matched_scenes": 0,
+        "qmg_mask_k1_matched_captures": 0,
+        "qmg_mask_k1_matched_cap_frames": 0,
+        "qmg_mask_k1_matched_rows": 0,
+        "hab_clips": 0,
+        "dyn4d_clips": 0,
+        "dyn4d_clips_with_tracks": 0,
+    }
     if not args.synthetic_data:
         if model.use_vla_aux:
             raise ValueError(
@@ -1059,6 +1236,27 @@ def main() -> None:
             train_ds = k1_ds
             stream_summary = {"total_epoch_samples": len(k1_ds), "emit_qmg_schema": k1_ds.emit_qmg_schema, "k1_len": len(k1_ds)}
 
+        if stage1b_mask_eff is not None and (not args.tiny) and int(stage1b_mask_stats.get("k1_matched_cap_frames", 0)) == 0:
+            raise RuntimeError(
+                f"Stage-1B mask dir {stage1b_mask_eff!r} matched 0 K1 capture-frames "
+                f"(stage1b_mask_stats={stage1b_mask_stats}); refusing silent empty QMG supervision!"
+            )
+
+        startup_join_receipt = {
+            "mode": "real_multistream",
+            "k1_captures": len(k1_ds),
+            "e05_matched_rows": int(e05_join_stats.get("matched", 0)),
+            "e05_matched_scenes": int(e05_join_stats.get("matched_scenes", 0)),
+            "qmg_mask_k1_matched_captures": int(stage1b_mask_stats.get("k1_matched_captures", 0)),
+            "qmg_mask_k1_matched_cap_frames": int(stage1b_mask_stats.get("k1_matched_cap_frames", 0)),
+            "qmg_mask_k1_matched_rows": int(stage1b_mask_stats.get("k1_matched_rows", 0)),
+            "hab_clips": len(hab_ds) if hab_ds is not None else 0,
+            "dyn4d_clips": len(dyn4d_ds) if dyn4d_ds is not None else 0,
+            "dyn4d_clips_with_tracks": int(dyn4d_ds.summary.get("clips_with_tracks", 0)) if dyn4d_ds is not None else 0,
+        }
+        if is_main:
+            print(f"[Stage-2 Join Receipt] {json.dumps(startup_join_receipt)}", flush=True)
+
         split_summary = getattr(k1_ds, "split_summary", {"train_captures": len(k1_ds)})
         train_sampler = (
             DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed)  # type: ignore[arg-type]
@@ -1079,7 +1277,7 @@ def main() -> None:
             generator=dl_gen,
         )
         teacher = DA3GiantTeacher(
-            ckpt_path=None if args.tiny else args.da3_ckpt,
+            ckpt_path=None if args.tiny else da3_ckpt_resolved,
             tiny=args.tiny,
             tiny_dim=64 if args.tiny else args.teacher_dim,
         ).to(device=device, dtype=amp_dtype).eval()
@@ -1117,8 +1315,17 @@ def main() -> None:
             "whole_vis_mask_prob": float(model.whole_vis_mask_prob),
             "qmg_loss_weight": float(model.qmg_loss_weight),
             "zhi_loss_weight": float(model.zhi_loss_weight),
-            "qmg_load_info": getattr(model, "qmg_load_info", None),
+            "freeze_qwen_vision": bool(args.freeze_qwen_vision),
+            "qmg_grounder_only": bool(eff_qmg_grounder_only),
+            "qmg_load_manifest": getattr(model, "qmg_load_manifest", None),
+            "arm_c_load_manifest": (
+                model.frontend.load_manifest.to_dict()
+                if getattr(model.frontend, "load_manifest", None) is not None
+                else None
+            ),
+            "vision_step0_check": vision_step0_check,
             "stage1b_mask_stats": stage1b_mask_stats,
+            "startup_join_receipt": startup_join_receipt,
             "stream_summary": stream_summary,
         }
         print(f"[Stage-2 Startup] {json.dumps(header)}", flush=True)
@@ -1324,8 +1531,37 @@ def main() -> None:
             rank=rank,
         )
 
+    # End-of-training frozen base Qwen ViT+merger SHA-256 bit-identical re-verification (all ranks synchronized)
+    vision_end_check = inspect_base_vision_state(model, is_dist=is_dist, sharding=args.sharding)
+    base_vision_sha256_match = (
+        vision_end_check["base_vision_sha256"] == vision_step0_check["base_vision_sha256"]
+    )
+    if args.freeze_qwen_vision and not base_vision_sha256_match:
+        raise RuntimeError(
+            "FATAL: Frozen base Qwen ViT+merger SHA-256 drifted during training! "
+            f"step0={vision_step0_check['base_vision_sha256']} != end={vision_end_check['base_vision_sha256']}"
+        )
+    if is_main:
+        print(
+            f"[Stage-2 End Vision Check] match={base_vision_sha256_match} "
+            f"sha256={vision_end_check['base_vision_sha256']} "
+            f"lora_b_max_abs={vision_end_check['vision_lora_b_max_abs']:.6e}",
+            flush=True,
+        )
+
     export_info: Optional[Dict[str, object]] = None
+    reload_parity_ref_path: Optional[Path] = None
     if args.export_bundle_dir:
+        reload_parity_ref_path = save_reload_parity_reference(
+            model=model,
+            out_dir=out_dir,
+            device=device,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+            grid_h=args.grid_h,
+            grid_w=args.grid_w,
+            is_main=is_main,
+        )
         tok_dir = resolved_tokenizer_path
         export_info = export_consolidated_bundle(
             bundle_dir=args.export_bundle_dir,
@@ -1384,6 +1620,17 @@ def main() -> None:
             "orchard_4xh100_fsdp2_projection": h100_projection,
             "checkpoint": str(ckpt_path) if not args.skip_final_save else None,
             "consolidated_bundle": export_info,
+            "reload_parity_ref": str(reload_parity_ref_path) if reload_parity_ref_path is not None else None,
+            "vision_step0_check": vision_step0_check,
+            "vision_end_check": vision_end_check,
+            "base_vision_sha256_match": base_vision_sha256_match,
+            "qmg_load_manifest": getattr(model, "qmg_load_manifest", None),
+            "arm_c_load_manifest": (
+                model.frontend.load_manifest.to_dict()
+                if getattr(model.frontend, "load_manifest", None) is not None
+                else None
+            ),
+            "startup_join_receipt": startup_join_receipt,
         }
         (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(

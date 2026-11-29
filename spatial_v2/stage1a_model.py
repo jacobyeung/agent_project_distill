@@ -367,9 +367,12 @@ class DA3GiantTeacher(nn.Module):
             cat_token=True,
         )
         if ckpt_path is not None:
+            from .arm_c_loader import resolve_da3_weights_path
+
+            resolved_ckpt = resolve_da3_weights_path(ckpt_path)
             prefix = "model.da3.backbone.pretrained."
             sd: Dict[str, torch.Tensor] = {}
-            with safe_open(str(ckpt_path), framework="pt", device="cpu") as f:
+            with safe_open(str(resolved_ckpt), framework="pt", device="cpu") as f:
                 for k in f.keys():
                     if k.startswith(prefix):
                         sd[k[len(prefix) :]] = f.get_tensor(k)

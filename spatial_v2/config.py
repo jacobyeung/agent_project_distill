@@ -468,6 +468,7 @@ class SpatialV2UnifiedConfig:
     grid_hw: Tuple[int, int] = (20, 20)
     hidden_size: int = 4096
     tiny: bool = False
+    zhi_loss_weight: float = 0.0
 
     native_depth: NativeDepthConfig = field(default_factory=NativeDepthConfig)
     geo_slots: GeoControlSlotsConfig = field(default_factory=GeoControlSlotsConfig)
@@ -553,11 +554,13 @@ class SpatialV2UnifiedConfig:
         relational_tau_max: float = 64.0,
         slot_gate_init: float = 0.25,
         whole_vis_mask_prob: float = 0.25,
+        zhi_loss_weight: float = 0.30,
     ) -> "SpatialV2UnifiedConfig":
         """Canonical Spatial-V2 v1.1 recipe enabling all promoted Blue-Sky winners cleanly."""
         use_canon = (vla_head_mode == "qwen_oft") if canonical_contact_conditioning is None else bool(canonical_contact_conditioning)
         if tiny:
             base = cls.tiny_g0(vla_head_mode=vla_head_mode)
+            base.zhi_loss_weight = float(zhi_loss_weight)
             base.vla_head.canonical_contact_conditioning = use_canon
             base.geo_slots.implementation = "structured_se3"
             base.geo_slots.enable_relational_slots = bool(enable_relational_slots)
@@ -600,6 +603,7 @@ class SpatialV2UnifiedConfig:
             use_4d_flow=True,
             use_gauge_twins=False,
             vla_head_mode=vla_head_mode,
+            zhi_loss_weight=float(zhi_loss_weight),
             vla_head=VLAActionHeadConfig(
                 vla_head_mode=vla_head_mode,
                 canonical_contact_conditioning=use_canon,

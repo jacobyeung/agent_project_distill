@@ -477,8 +477,10 @@ def tokenize_instruction(
     seq_len: int,
     vocab_size: int,
     tokenizer: Optional[Any] = None,
+    *,
+    allow_surrogate: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Encode instruction into `(input_ids [L], attention_mask [L])` using HF tokenizer or deterministic hash."""
+    """Encode instruction into `(input_ids [L], attention_mask [L])` using HF tokenizer (or explicit test surrogate)."""
     prompt = f"Robot manipulation task: {instruction.strip()}"
     if tokenizer is not None:
         enc = tokenizer(
@@ -493,6 +495,13 @@ def tokenize_instruction(
         if not bool(mask.any().item()):
             mask[0] = True
         return ids, mask
+
+    if not allow_surrogate:
+        raise ValueError(
+            "Fail-closed tokenizer guard: tokenizer is None and allow_surrogate=False. "
+            "Refusing to substitute surrogate hash token IDs! Supply a real offline HF tokenizer, "
+            "or pass allow_surrogate=True strictly for tiny/unit tests."
+        )
 
     # Deterministic surrogate tokenizer strictly for tiny CPU/GPU smoke tests
     words = prompt.lower().split()
@@ -527,22 +536,60 @@ class LoadedEpisode:
     unmirror_x: bool = True
 
 
-def _load_subset_episode_ids(subset_spec: Optional[str | Path]) -> Tuple[Optional[set[int]], Optional[int]]:
-    """Parse `subset_spec` (`d1_s0`, `d2_s0`, `d5_s0`, `d1`, `d2`, `d5`, or path to JSON)."""
+def _load_subset_episode_ids(
+    subset_spec: Optional[str | Path],
+    *,
+    allow_synthetic_subset: bool = False,
+) -> Tuple[Optional[set[int]], Optional[int], Optional[Path]]:
+    """Parse `subset_spec` (`d1_s0`, `d2_s0`, `d5_s0`, or JSON path) with fail-closed exact ID semantics.
+
+    In real runs (`allow_synthetic_subset=False`), missing subset JSONs ALWAYS fail closed
+    and NEVER silently degrade to taking the "first K" demos.
+    """
     if subset_spec is None or str(subset_spec).strip() == "":
-        return None, None
+        return None, None, None
     s = str(subset_spec).strip()
     p = Path(s)
-    if not p.is_file() and (DEFAULT_LOCAL_SUBSETS_DIR / f"{s}.json").is_file():
-        p = DEFAULT_LOCAL_SUBSETS_DIR / f"{s}.json"
+    checked = [str(p)]
+    if not p.is_file():
+        cand = DEFAULT_LOCAL_SUBSETS_DIR / f"{s}.json"
+        checked.append(str(cand))
+        if cand.is_file():
+            p = cand
     if p.is_file():
         obj = json.loads(p.read_text(encoding="utf-8"))
-        eps = {int(x) for x in obj.get("episodes", [])}
+        raw_eps = obj.get("episodes")
+        if not isinstance(raw_eps, list) or len(raw_eps) == 0:
+            raise ValueError(
+                f"Fail-closed subset JSON error: {p} must define a non-empty integer list under 'episodes'."
+            )
+        eps = {int(x) for x in raw_eps}
         dpt = int(obj["demos_per_task"]) if "demos_per_task" in obj else None
-        return (eps if eps else None), dpt
-    if s.startswith("d") and s[1:].split("_")[0].isdigit():
-        return None, int(s[1:].split("_")[0])
-    raise FileNotFoundError(f"Unknown LIBERO subset spec {subset_spec!r} (expected d1/d2/d5 or JSON path).")
+        return eps, dpt, p
+
+    if allow_synthetic_subset and s.startswith("d") and s[1:].split("_")[0].isdigit():
+        k = int(s[1:].split("_")[0])
+        if k > 0:
+            return None, k, None
+
+    raise FileNotFoundError(
+        f"Fail-closed subset error: subset JSON for {subset_spec!r} not found (checked {checked}). "
+        "Refusing to silently degrade to 'first-K' demos! Provide an existing subset JSON path, "
+        "or pass allow_synthetic_subset=True strictly for tiny unit tests."
+    )
+
+
+def _extract_npz_episode_num(eid: str, stem: str) -> Optional[int]:
+    if "/ep" in eid:
+        tail = eid.split("/ep")[-1]
+        if tail.isdigit():
+            return int(tail)
+    for token in (eid, stem):
+        if token.startswith("episode_") and token[len("episode_") :].isdigit():
+            return int(token[len("episode_") :])
+        if token.startswith("ep") and token[2:].isdigit():
+            return int(token[2:])
+    return None
 
 
 def _load_from_where_frames_npz(
@@ -550,25 +597,30 @@ def _load_from_where_frames_npz(
     subset_ids: Optional[set[int]],
     demos_per_task: Optional[int],
     max_episodes: int = 0,
+    *,
+    allow_synthetic_subset: bool = False,
 ) -> List[LoadedEpisode]:
     npz_paths = sorted(data_dir.glob("*.npz"))
     if not npz_paths:
         raise FileNotFoundError(f"No .npz episode files found in {data_dir}")
+    if subset_ids is None and demos_per_task is not None and not allow_synthetic_subset:
+        raise ValueError(
+            "Fail-closed subset error: refusing to slice first-K NPZ episodes without exact subset JSON "
+            "(pass allow_synthetic_subset=True strictly for tiny unit tests)."
+        )
     per_task_count: Dict[str, int] = {}
+    matched_ids: set[int] = set()
     episodes: List[LoadedEpisode] = []
     for p in npz_paths:
         with np.load(p, allow_pickle=False) as d:
             eid = str(np.asarray(d["episode"]).item()) if "episode" in d.files else p.stem
             ins = str(np.asarray(d["instruction"]).item())
-            ep_num = None
-            if "/ep" in eid:
-                try:
-                    ep_num = int(eid.split("/ep")[-1])
-                except ValueError:
-                    ep_num = None
-            if subset_ids is not None and ep_num is not None and ep_num not in subset_ids:
-                continue
-            if demos_per_task is not None and per_task_count.get(ins, 0) >= demos_per_task:
+            ep_num = _extract_npz_episode_num(eid, p.stem)
+            if subset_ids is not None:
+                if ep_num is None or ep_num not in subset_ids:
+                    continue
+                matched_ids.add(ep_num)
+            elif demos_per_task is not None and per_task_count.get(ins, 0) >= demos_per_task:
                 continue
             agent = np.asarray(d["agent"], dtype=np.uint8)
             wrist = np.asarray(d["wrist"], dtype=np.uint8)
@@ -590,29 +642,52 @@ def _load_from_where_frames_npz(
         per_task_count[ins] = per_task_count.get(ins, 0) + 1
         if max_episodes > 0 and len(episodes) >= max_episodes:
             break
+    if subset_ids is not None and max_episodes == 0 and not allow_synthetic_subset:
+        missing = sorted(subset_ids - matched_ids)
+        if missing:
+            raise RuntimeError(
+                f"Fail-closed subset error: requested {len(subset_ids)} exact demo IDs from {data_dir}, "
+                f"but {len(missing)} were missing (first 10: {missing[:10]})."
+            )
     return episodes
 
 
 def _load_from_libero_hdf5(
     data_dir: Path,
+    subset_ids: Optional[set[int]],
     demos_per_task: Optional[int],
     max_episodes: int = 0,
+    *,
+    allow_synthetic_subset: bool = False,
 ) -> List[LoadedEpisode]:
     import h5py  # Lazy import so CPU environments without h5py still run NPZ/synthetic cleanly
 
     h5_paths = sorted(data_dir.glob("*.hdf5")) if data_dir.is_dir() else [data_dir]
     if not h5_paths:
         raise FileNotFoundError(f"No LIBERO .hdf5 demo files found in {data_dir}")
+    if subset_ids is None and demos_per_task is not None and not allow_synthetic_subset:
+        raise ValueError(
+            "Fail-closed subset error: refusing to slice first-K LIBERO HDF5 demos without exact subset JSON "
+            "(pass allow_synthetic_subset=True strictly for tiny unit tests)."
+        )
     episodes: List[LoadedEpisode] = []
+    matched_ids: set[int] = set()
+    global_ep_idx = 0
     for h5p in h5_paths:
         stem = h5p.name
         lang = stem[: -len("_demo.hdf5")].replace("_", " ") if stem.endswith("_demo.hdf5") else h5p.stem.replace("_", " ")
         with h5py.File(str(h5p), "r") as f:
             demos = sorted(f["data"].keys(), key=lambda k: int(k.split("_")[1]) if "_" in k else 0)
-            if demos_per_task is not None:
+            if subset_ids is None and demos_per_task is not None:
                 demos = demos[:demos_per_task]
             for dk in demos:
                 grp = f["data"][dk]
+                ep_idx = int(grp.attrs["episode_index"]) if "episode_index" in grp.attrs else global_ep_idx
+                global_ep_idx += 1
+                if subset_ids is not None:
+                    if ep_idx not in subset_ids:
+                        continue
+                    matched_ids.add(ep_idx)
                 obs = grp["obs"]
                 # Support standard robosuite/LIBERO HDF5 key variants
                 a_key = "agentview_rgb" if "agentview_rgb" in obs else "agentview_image"
@@ -637,7 +712,7 @@ def _load_from_libero_hdf5(
                 contacts = extract_offline_contact_targets(proprio)
                 episodes.append(
                     LoadedEpisode(
-                        episode_id=f"{h5p.stem}/{dk}",
+                        episode_id=f"{h5p.stem}/{dk}/ep{ep_idx:06d}",
                         instruction=lang,
                         agent_rgb=agent,
                         wrist_rgb=wrist,
@@ -649,6 +724,13 @@ def _load_from_libero_hdf5(
                 )
                 if max_episodes > 0 and len(episodes) >= max_episodes:
                     return episodes
+    if subset_ids is not None and max_episodes == 0 and not allow_synthetic_subset:
+        missing = sorted(subset_ids - matched_ids)
+        if missing:
+            raise RuntimeError(
+                f"Fail-closed subset error: requested {len(subset_ids)} exact demo IDs from HDF5 {data_dir}, "
+                f"but {len(missing)} were missing (first 10: {missing[:10]})."
+            )
     return episodes
 
 
@@ -675,9 +757,17 @@ def _load_from_lerobot_dir(
     subset_ids: Optional[set[int]],
     demos_per_task: Optional[int],
     max_episodes: int = 0,
+    *,
+    allow_synthetic_subset: bool = False,
 ) -> List[LoadedEpisode]:
     """Load `IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot` parquet + mp4 demos (exact Orchard layout)."""
     import pyarrow.parquet as pq  # Lazy import
+
+    if subset_ids is None and demos_per_task is not None and not allow_synthetic_subset:
+        raise ValueError(
+            "Fail-closed subset error: refusing to slice first-K LeRobot episodes without exact subset JSON "
+            "(pass allow_synthetic_subset=True strictly for tiny unit tests)."
+        )
 
     tasks_map: Dict[int, str] = {}
     tasks_jsonl = data_dir / "meta" / "tasks.jsonl"
@@ -692,15 +782,18 @@ def _load_from_lerobot_dir(
         raise FileNotFoundError(f"No LeRobot parquet files found under {data_dir}/data/chunk-*/")
 
     per_task_count: Dict[str, int] = {}
+    matched_ids: set[int] = set()
     episodes: List[LoadedEpisode] = []
     for pqp in parquets:
         ep_idx = int(pqp.stem.split("_")[-1])
-        if subset_ids is not None and ep_idx not in subset_ids:
-            continue
+        if subset_ids is not None:
+            if ep_idx not in subset_ids:
+                continue
+            matched_ids.add(ep_idx)
         tbl = pq.read_table(str(pqp)).to_pydict()
         tid = int(tbl["task_index"][0])
         ins = tasks_map.get(tid, LIBERO_SPATIAL_INSTRUCTIONS[tid % len(LIBERO_SPATIAL_INSTRUCTIONS)])
-        if demos_per_task is not None and per_task_count.get(ins, 0) >= demos_per_task:
+        if subset_ids is None and demos_per_task is not None and per_task_count.get(ins, 0) >= demos_per_task:
             continue
 
         chunk_dir = pqp.parent.name
@@ -732,6 +825,13 @@ def _load_from_lerobot_dir(
         per_task_count[ins] = per_task_count.get(ins, 0) + 1
         if max_episodes > 0 and len(episodes) >= max_episodes:
             break
+    if subset_ids is not None and max_episodes == 0 and not allow_synthetic_subset:
+        missing = sorted(subset_ids - matched_ids)
+        if missing:
+            raise RuntimeError(
+                f"Fail-closed subset error: requested {len(subset_ids)} exact demo IDs from LeRobot {data_dir}, "
+                f"but {len(missing)} were missing (first 10: {missing[:10]})."
+            )
     return episodes
 
 
@@ -747,6 +847,7 @@ class LiberoContactDataset(Dataset):
         self,
         data_root: str | Path,
         subset: Optional[str | Path] = "d5_s0",
+        subset_json: Optional[str | Path] = None,
         qwen_hw: Tuple[int, int] = (320, 320),
         da3_hw: Tuple[int, int] = (280, 280),
         seq_len: int = 48,
@@ -758,6 +859,8 @@ class LiberoContactDataset(Dataset):
         paired_cam_aug: bool = True,
         seed: int = 17,
         max_episodes: int = 0,
+        allow_synthetic_subset: bool = False,
+        allow_surrogate_tokenizer: bool = False,
     ) -> None:
         super().__init__()
         self.data_root = Path(data_root)
@@ -769,24 +872,60 @@ class LiberoContactDataset(Dataset):
         self.tokenizer = tokenizer
         self.paired_cam_aug = bool(paired_cam_aug)
         self.seed = int(seed)
+        self.allow_synthetic_subset = bool(allow_synthetic_subset)
+        self.allow_surrogate_tokenizer = bool(allow_surrogate_tokenizer)
         self._epoch = 0
 
-        subset_ids, demos_per_task = _load_subset_episode_ids(subset)
+        if self.tokenizer is None and not self.allow_surrogate_tokenizer:
+            raise ValueError(
+                "Fail-closed tokenizer error: LiberoContactDataset requires a real offline HF tokenizer "
+                "(refusing to substitute surrogate token IDs unless allow_surrogate_tokenizer=True for tiny/unit tests)."
+            )
+
+        eff_subset = subset_json if (subset_json is not None and str(subset_json).strip() != "") else subset
+        eff_allow_synth = False if (subset_json is not None and str(subset_json).strip() != "") else self.allow_synthetic_subset
+        subset_ids, demos_per_task, resolved_subset_path = _load_subset_episode_ids(
+            eff_subset,
+            allow_synthetic_subset=eff_allow_synth,
+        )
+        self.subset_spec = str(eff_subset) if eff_subset is not None else ""
+        self.resolved_subset_path = str(resolved_subset_path) if resolved_subset_path is not None else None
+
         if self.data_root.is_file() and self.data_root.suffix == ".hdf5":
             self.data_format = "libero_hdf5"
-            self.episodes = _load_from_libero_hdf5(self.data_root, demos_per_task=demos_per_task, max_episodes=max_episodes)
+            self.episodes = _load_from_libero_hdf5(
+                self.data_root,
+                subset_ids=subset_ids,
+                demos_per_task=demos_per_task,
+                max_episodes=max_episodes,
+                allow_synthetic_subset=eff_allow_synth,
+            )
         elif (self.data_root / "data").is_dir() and list(self.data_root.glob("data/chunk-*/episode_*.parquet")):
             self.data_format = "lerobot_parquet"
             self.episodes = _load_from_lerobot_dir(
-                self.data_root, subset_ids=subset_ids, demos_per_task=demos_per_task, max_episodes=max_episodes
+                self.data_root,
+                subset_ids=subset_ids,
+                demos_per_task=demos_per_task,
+                max_episodes=max_episodes,
+                allow_synthetic_subset=eff_allow_synth,
             )
         elif list(self.data_root.glob("*.hdf5")):
             self.data_format = "libero_hdf5"
-            self.episodes = _load_from_libero_hdf5(self.data_root, demos_per_task=demos_per_task, max_episodes=max_episodes)
+            self.episodes = _load_from_libero_hdf5(
+                self.data_root,
+                subset_ids=subset_ids,
+                demos_per_task=demos_per_task,
+                max_episodes=max_episodes,
+                allow_synthetic_subset=eff_allow_synth,
+            )
         elif list(self.data_root.glob("*.npz")):
             self.data_format = "where_frames_npz"
             self.episodes = _load_from_where_frames_npz(
-                self.data_root, subset_ids=subset_ids, demos_per_task=demos_per_task, max_episodes=max_episodes
+                self.data_root,
+                subset_ids=subset_ids,
+                demos_per_task=demos_per_task,
+                max_episodes=max_episodes,
+                allow_synthetic_subset=eff_allow_synth,
             )
         else:
             raise FileNotFoundError(
@@ -794,7 +933,8 @@ class LiberoContactDataset(Dataset):
             )
 
         if not self.episodes:
-            raise RuntimeError(f"Loaded 0 episodes from {self.data_root} with subset={subset!r}")
+            raise RuntimeError(f"Loaded 0 episodes from {self.data_root} with subset={eff_subset!r}")
+        self.matched_episode_ids = [ep.episode_id for ep in self.episodes]
 
         # Build action normalization statistics (training split only!)
         if action_norm is not None:
@@ -804,7 +944,7 @@ class LiberoContactDataset(Dataset):
             if has_raw:
                 all_acts = np.concatenate([ep.actions for ep in self.episodes if ep.actions is not None], axis=0)
                 g_conv = "lerobot_01" if self.data_format == "lerobot_parquet" else "pm1"
-                self.action_norm = ActionNormStats.fit(all_acts, data_mix=f"libero_spatial_{subset or 'all'}", gripper_convention=g_conv)
+                self.action_norm = ActionNormStats.fit(all_acts, data_mix=f"libero_spatial_{eff_subset or 'all'}", gripper_convention=g_conv)
             else:
                 self.action_norm = ActionNormStats.identity(gripper_convention="pm1")
 
@@ -831,7 +971,11 @@ class LiberoContactDataset(Dataset):
         for ep in self.episodes:
             if ep.instruction not in self._tok_cache:
                 self._tok_cache[ep.instruction] = tokenize_instruction(
-                    ep.instruction, seq_len=self.seq_len, vocab_size=self.vocab_size, tokenizer=self.tokenizer
+                    ep.instruction,
+                    seq_len=self.seq_len,
+                    vocab_size=self.vocab_size,
+                    tokenizer=self.tokenizer,
+                    allow_surrogate=self.allow_surrogate_tokenizer,
                 )
 
     def set_epoch(self, epoch: int) -> None:
@@ -938,7 +1082,12 @@ class SyntheticLiberoContactDataset(Dataset):
         rgb_qwen_aug, rgb_da3_aug = normalize_unit_views_to_qwen_da3(pair_aug, self.qwen_hw, self.da3_hw)
 
         ins = LIBERO_SPATIAL_INSTRUCTIONS[idx % len(LIBERO_SPATIAL_INSTRUCTIONS)]
-        input_ids, attn_mask = tokenize_instruction(ins, seq_len=self.seq_len, vocab_size=self.vocab_size)
+        input_ids, attn_mask = tokenize_instruction(
+            ins,
+            seq_len=self.seq_len,
+            vocab_size=self.vocab_size,
+            allow_surrogate=True,
+        )
 
         # Physically consistent synthetic gripper trajectory & contact targets
         p_grip = np.array([rng.uniform(-0.22, 0.05), rng.uniform(-0.15, 0.25), rng.uniform(0.92, 1.18)], dtype=np.float32)

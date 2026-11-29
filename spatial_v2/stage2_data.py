@@ -1369,7 +1369,7 @@ def _empty_qmg_targets(
     """Uniform FSDP2-safe zero-masked QMG target dict (all views inactive: `qmg_valid=False`)."""
     p_id = max(0, int(pad_id))
     q_mask = torch.zeros((num_views, int(qmg_query_len)), dtype=torch.bool)
-    q_mask[:, 0] = True  # Keep >=1 non-masked slot so inactive SDPA rows never produce NaN
+    q_mask[:, 0] = True  # Numerical softmax sentinel ONLY; stage2_model zeroes inactive (qmg_valid=False) features to 0.0!
     return {
         "qmg_valid": torch.zeros((num_views,), dtype=torch.bool),
         "qmg_is_present": torch.zeros((num_views,), dtype=torch.float32),
@@ -1400,7 +1400,7 @@ def _normalize_rgb_array(
         t = torch.from_numpy(arr.astype(np.float32))
     t = t.permute(0, 3, 1, 2).contiguous()  # [N, 3, H, W]
     if t.shape[-2] != height or t.shape[-1] != width:
-        t = F.interpolate(t, size=(height, width), mode="bilinear", align_corners=False)
+        t = F.interpolate(t, size=(height, width), mode="bilinear", align_corners=False, antialias=True)
     m = torch.tensor(mean, dtype=torch.float32).view(1, 3, 1, 1)
     s = torch.tensor(std, dtype=torch.float32).view(1, 3, 1, 1)
     return (t - m) / s
@@ -1606,6 +1606,19 @@ class Stage2SpatialDataset(Dataset):
                 caps.add(cap_id)
                 total_rows += 1
 
+        rec_by_cap = {r.canonical: r for r in self.records}
+        k1_matched_caps = sorted(c for c in caps if c in rec_by_cap)
+        k1_matched_cap_frames = sum(
+            1
+            for (c, fi) in by_cf.keys()
+            if (c in rec_by_cap and 0 <= fi < len(rec_by_cap[c].anchor_frame_paths))
+        )
+        k1_matched_rows = sum(
+            len(entries)
+            for (c, fi), entries in by_cf.items()
+            if (c in rec_by_cap and 0 <= fi < len(rec_by_cap[c].anchor_frame_paths))
+        )
+
         self.stage1b_masks_by_cap_frame = by_cf
         self.stage1b_mask_stats = {
             "enabled": True,
@@ -1614,6 +1627,9 @@ class Stage2SpatialDataset(Dataset):
             "total_rows": total_rows,
             "matched_cap_frames": len(by_cf),
             "unique_captures": len(caps),
+            "k1_matched_captures": len(k1_matched_caps),
+            "k1_matched_cap_frames": k1_matched_cap_frames,
+            "k1_matched_rows": k1_matched_rows,
         }
 
     def _prevalidate_e05_joins(self) -> None:
@@ -2268,12 +2284,14 @@ def apply_gauge_twin(
                     size=(h_in, w_in),
                     mode="nearest" if nearest else "bilinear",
                     align_corners=None if nearest else False,
+                    antialias=False if nearest else True,
                 ).squeeze(1).to(img.dtype)
             return torch.nn.functional.interpolate(
                 cropped.float(),
                 size=(h_in, w_in),
                 mode="nearest" if nearest else "bilinear",
                 align_corners=None if nearest else False,
+                antialias=False if nearest else True,
             ).to(img.dtype)
 
         out["rgb_qwen"] = _unified_crop_resize(rgb_q, nearest=False)
@@ -2861,9 +2879,9 @@ class Dyn4DStage2Dataset(Dataset):
                 "or `allow_surrogate_tokenizer=True` in tiny CPU tests."
             )
 
-        # Optional manifest metadata keyed by clip_id / stem
+        # Optional manifest metadata keyed by clip_id / stem (supports shard MANIFEST.jsonl too)
         meta_by_id: Dict[str, Dict[str, Any]] = {}
-        for mname in ("manifest.jsonl", "clips_manifest.jsonl"):
+        for mname in ("manifest.jsonl", "MANIFEST.jsonl", "clips_manifest.jsonl"):
             mp = self.root_dir / mname
             if mp.is_file():
                 with mp.open("r", encoding="utf-8") as f:
@@ -3015,18 +3033,35 @@ class Dyn4DStage2Dataset(Dataset):
         sel_t = torch.from_numpy(sel_np)
         pad_vm = torch.from_numpy(pad_vm_np)
 
-        # Load RGB for the selected window
+        # Load RGB for the selected window (fail-closed if RGB frame count < teacher frame count!)
         if entry["frame_dir"] is not None:
             fdir = Path(str(entry["frame_dir"]))
             img_files = sorted(
                 str(f) for f in fdir.iterdir() if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg")
             )
-            sel_paths = [img_files[min(int(i), len(img_files) - 1)] for i in sel_np.tolist()]
+            if len(img_files) < n_total:
+                raise ValueError(
+                    f"Dyn4D clip {clip_id!r} has fewer RGB frames ({len(img_files)}) than teacher frames "
+                    f"({n_total}) in {fdir}; refusing silent last-frame repetition."
+                )
+            max_idx = int(sel_np.max()) if sel_np.size > 0 else -1
+            if max_idx >= len(img_files):
+                raise ValueError(
+                    f"Dyn4D clip {clip_id!r} requested frame index {max_idx} >= available RGB frames "
+                    f"({len(img_files)}) in {fdir}."
+                )
+            sel_paths = [img_files[int(i)] for i in sel_np.tolist()]
             rgb_qwen = _load_rgb_tensor(sel_paths, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD)
             rgb_da3 = _load_rgb_tensor(sel_paths, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD)
         else:
             with np.load(entry["p3d_path"], allow_pickle=False) as z_rgb:
-                rgb_sel = z_rgb["rgb"][sel_np]
+                rgb_arr = z_rgb["rgb"]
+                if int(rgb_arr.shape[0]) < n_total:
+                    raise ValueError(
+                        f"Dyn4D clip {clip_id!r} has fewer inline RGB frames ({int(rgb_arr.shape[0])}) "
+                        f"than teacher frames ({n_total}) in {entry['p3d_path']}; refusing silent frame repetition."
+                    )
+                rgb_sel = rgb_arr[sel_np]
             rgb_qwen = _normalize_rgb_array(rgb_sel, self.grid_h * 16, self.grid_w * 16, QWEN_MEAN, QWEN_STD)
             rgb_da3 = _normalize_rgb_array(rgb_sel, self.grid_h * 14, self.grid_w * 14, IMAGENET_MEAN, IMAGENET_STD)
 

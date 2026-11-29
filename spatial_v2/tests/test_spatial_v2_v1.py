@@ -514,6 +514,7 @@ def test_v1_multires_geometry_bridge_and_action_exit_layer() -> None:
         o_uni = model.forward_unified(
             rgb_raw,
             input_ids,
+            prompt_attention_mask=prompt_mask,
             K=K_raw,
             proprio=proprio,
             da3_size_hw=(112, 112),
@@ -1751,5 +1752,351 @@ def test_v11_full_bundle_export_and_offline_cold_reload_exact_parity() -> None:
             assert (ro.micro_grounder_out.presence_logit - ref.micro_grounder_out.presence_logit).abs().max().item() == 0.0
             assert (ro.action_distribution.actions_mean - ref.action_distribution.actions_mean).abs().max().item() == 0.0
             assert (ro.action_distribution.r_target - ref.action_distribution.r_target).abs().max().item() == 0.0
+
+
+# ===========================================================================
+# Astra-6.2 Audit P0 & P1 Remediation Regression Tests
+# ===========================================================================
+
+
+def test_p0_1_forward_unified_fail_closed_and_zero_gold_leakage() -> None:
+    """P0 #1: forward_unified fails closed without prompt_attention_mask/labels/allow_full_prompt_slots and leaks 0.0 gold."""
+    model = _make_v1_tiny_model(seed=3101, vla_head_mode="none")
+    _open_v1_gates(model, slot_gate=0.35, fusion_gate=0.25)
+    model.eval()
+
+    rgb_raw = torch.rand(1, 2, 3, 128, 128)
+    ids_a = torch.tensor([[11, 22, 33, 44, 55, 66, 77, 88, 101, 102, 103, 104]], dtype=torch.long)
+    ids_b = ids_a.clone()
+    ids_b[:, 7:] = torch.tensor([[501, 502, 503, 504, 505]], dtype=torch.long)  # Mutate assistant/gold suffix
+    prompt_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]], dtype=torch.long)
+    labels_a = ids_a.clone()
+    labels_a[:, :7] = -100
+    labels_b = ids_b.clone()
+    labels_b[:, :7] = -100
+
+    # 1. Fail closed when neither prompt_attention_mask, labels, nor allow_full_prompt_slots=True is supplied
+    with pytest.raises(ValueError, match="allow_full_prompt_slots"):
+        model.forward_unified(rgb=rgb_raw, input_ids=ids_a, return_logits=True)
+
+    # 2. Mutating gold tokens with prompt_attention_mask OR labels yields exact 0.0 diff across L0/QMG/slots/rel-slots
+    with torch.no_grad():
+        o_pm_a = model.forward_unified(
+            rgb=rgb_raw, input_ids=ids_a, prompt_attention_mask=prompt_mask, return_logits=True
+        )
+        o_pm_b = model.forward_unified(
+            rgb=rgb_raw, input_ids=ids_b, prompt_attention_mask=prompt_mask, return_logits=True
+        )
+        o_lbl_a = model.forward_unified(rgb=rgb_raw, input_ids=ids_a, labels=labels_a, return_logits=True)
+        o_lbl_b = model.forward_unified(rgb=rgb_raw, input_ids=ids_b, labels=labels_b, return_logits=True)
+
+    for oa, ob in ((o_pm_a, o_pm_b), (o_lbl_a, o_lbl_b), (o_pm_a, o_lbl_a)):
+        assert oa.vis_fused is not None and ob.vis_fused is not None
+        assert oa.slots is not None and ob.slots is not None
+        assert oa.slots.rel_tokens is not None and ob.slots.rel_tokens is not None
+        assert oa.micro_grounder_out is not None and ob.micro_grounder_out is not None
+        assert (oa.vis_fused - ob.vis_fused).abs().max().item() == 0.0
+        assert (oa.slots.slot_tokens - ob.slots.slot_tokens).abs().max().item() == 0.0
+        assert (oa.slots.rel_tokens - ob.slots.rel_tokens).abs().max().item() == 0.0
+        assert (oa.micro_grounder_out.presence_logit - ob.micro_grounder_out.presence_logit).abs().max().item() == 0.0
+        assert (oa.micro_grounder_out.topk_boxes_cxcywh - ob.micro_grounder_out.topk_boxes_cxcywh).abs().max().item() == 0.0
+        assert (oa.micro_grounder_out.topk_mask_logits_28 - ob.micro_grounder_out.topk_mask_logits_28).abs().max().item() == 0.0
+
+
+def test_p0_2_inactive_qmg_sup_out_zero_feature_pad_invariance() -> None:
+    """P0 #2: Inactive qmg_valid=False zero-features QMG query embeddings (exact 0.0 diff under pad_token_id mutation)."""
+    model = _make_v1_tiny_model(seed=3102, vla_head_mode="none")
+    _open_v1_gates(model, slot_gate=0.25, fusion_gate=0.15)
+    # Disable dropout so forward comparisons are deterministic
+    for mod in model.modules():
+        if isinstance(mod, nn.Dropout):
+            mod.p = 0.0
+    model.train()
+
+    batch_a, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=321
+    )
+    batch_a["qmg_valid"] = torch.tensor([[False, False]], dtype=torch.bool)
+    batch_a["qmg_is_present"] = torch.tensor([[0.0, 0.0]], dtype=torch.float32)
+    batch_a["qmg_is_micro"] = torch.tensor([[False, False]], dtype=torch.bool)
+    batch_a["qmg_box_cxcywh"] = torch.zeros((1, 2, 4), dtype=torch.float32)
+    batch_a["qmg_mask_28"] = torch.zeros((1, 2, 28, 28), dtype=torch.float32)
+    batch_a["qmg_mask_56"] = torch.zeros((1, 2, 56, 56), dtype=torch.float32)
+    batch_a["qmg_query_ids"] = torch.zeros((1, 2, 8), dtype=torch.long)  # pad_token_id = 0
+    batch_a["qmg_query_mask"] = torch.zeros((1, 2, 8), dtype=torch.bool)
+    batch_a["qmg_query_mask"][..., 0] = True  # pos-0 SDPA sentinel
+
+    batch_b = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in batch_a.items()}
+    batch_b["qmg_query_ids"] = torch.full((1, 2, 8), 777, dtype=torch.long)  # Mutated pad_token_id = 777
+
+    # Capture qmg_sup_out directly by inspecting micro_grounder calls during forward
+    captured: list = []
+    orig_qmg = model.micro_grounder.forward  # type: ignore[union-attr]
+
+    def _spy_qmg(*args, **kwargs):
+        out = orig_qmg(*args, **kwargs)
+        captured.append(out)
+        return out
+
+    model.micro_grounder.forward = _spy_qmg  # type: ignore[union-attr]
+    try:
+        torch.manual_seed(999)
+        oa, loss_a, ld_a = model(
+            batch_a["rgb_qwen"],
+            batch_a["rgb_da3"],
+            batch_a["input_ids"],
+            attention_mask=batch_a["attention_mask"],
+            prompt_attention_mask=batch_a["prompt_attention_mask"],
+            labels=batch_a["labels"],
+            view_mask=batch_a["view_mask"],
+            batch=batch_a,
+            return_logits=False,
+        )
+        sup_a = captured[-1]
+
+        torch.manual_seed(999)
+        ob, loss_b, ld_b = model(
+            batch_b["rgb_qwen"],
+            batch_b["rgb_da3"],
+            batch_b["input_ids"],
+            attention_mask=batch_b["attention_mask"],
+            prompt_attention_mask=batch_b["prompt_attention_mask"],
+            labels=batch_b["labels"],
+            view_mask=batch_b["view_mask"],
+            batch=batch_b,
+            return_logits=False,
+        )
+        sup_b = captured[-1]
+    finally:
+        model.micro_grounder.forward = orig_qmg  # type: ignore[union-attr]
+
+    assert float(ld_a["l_qmg"].item()) == 0.0 and float(ld_b["l_qmg"].item()) == 0.0
+    assert (sup_a.presence_logit - sup_b.presence_logit).abs().max().item() == 0.0
+    assert (sup_a.topk_boxes_cxcywh - sup_b.topk_boxes_cxcywh).abs().max().item() == 0.0
+    assert (sup_a.topk_mask_logits_28 - sup_b.topk_mask_logits_28).abs().max().item() == 0.0
+    assert (oa.slots.slot_tokens - ob.slots.slot_tokens).abs().max().item() == 0.0
+    assert float((loss_a - loss_b).abs().item()) == 0.0
+    loss_a.backward()
+    assert all(torch.isfinite(p.grad).all().item() for p in model.parameters() if p.grad is not None)
+
+
+def test_p0_4_da3_teacher_resolves_directory_weights_path(tmp_path: Path) -> None:
+    """P0 #4: resolve_da3_weights_path & DA3GiantTeacher resolve directory paths containing model.safetensors cleanly."""
+    from spatial_v2.arm_c_loader import resolve_da3_weights_path
+    from spatial_v2.stage1a_model import DA3GiantTeacher
+
+    d_flat = tmp_path / "da3_flat"
+    d_flat.mkdir()
+    f_flat = d_flat / "model.safetensors"
+    f_flat.write_bytes(b"stub")
+    assert resolve_da3_weights_path(d_flat) == f_flat
+    assert resolve_da3_weights_path(f_flat) == f_flat
+
+    d_nested = tmp_path / "da3_nested"
+    (d_nested / "da3").mkdir(parents=True)
+    f_nested = d_nested / "da3" / "model.safetensors"
+    f_nested.write_bytes(b"stub")
+    assert resolve_da3_weights_path(d_nested) == f_nested
+
+    # Verify DA3GiantTeacher resolves a directory path (fails with safetensors parse error on stub, NEVER IsADirectoryError!)
+    with pytest.raises(Exception) as exc_info:
+        DA3GiantTeacher(ckpt_path=d_flat)
+    assert not isinstance(exc_info.value, IsADirectoryError)
+
+
+def test_p1_grounder_only_qmg_strict_v5_heads_and_frozen_vision_sha256(tmp_path: Path) -> None:
+    """P1: Grounder-only QMG warm-start leaves vision LoRA B=0, base vision stays bit-identical SHA-256, v5 heads fail closed."""
+    from spatial_v2.train_stage2 import inspect_base_vision_state
+
+    torch.manual_seed(3104)
+    cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True)
+    model = SpatialV2Stage2Model.from_unified_config(
+        cfg,
+        freeze_qwen_vision=True,
+        qmg_grounder_only=True,
+        gradient_checkpointing=False,
+    )
+    assert model.freeze_qwen_vision is True
+    assert model.qmg_grounder_only is True
+
+    # Build synthetic ab_640 checkpoint with non-zero vision LoRA tensors
+    qmg_sd = {
+        k: (v.detach().cpu().clone() + 0.02 if v.is_floating_point() else v.detach().cpu().clone())
+        for k, v in model.micro_grounder.state_dict().items()  # type: ignore[union-attr]
+    }
+    last2_sd: Dict[str, torch.Tensor] = {}
+    merger_sd: Dict[str, torch.Tensor] = {}
+    for k, p in model.lm.model.visual.named_parameters():
+        if "lora_a" in k or "lora_b" in k:
+            val = torch.full_like(p.detach().cpu(), 0.25)
+            if k.startswith("blocks."):
+                rest = k[len("blocks.") :]
+                blk_id, tail = rest.split(".", 1)
+                tail_no_w = tail[:-len(".weight")] if tail.endswith(".weight") else tail
+                last2_sd[f"block{blk_id}.{tail_no_w}"] = val
+            elif k.startswith("merger."):
+                tail = k[len("merger.") :]
+                tail_no_w = tail[:-len(".weight")] if tail.endswith(".weight") else tail
+                merger_sd[tail_no_w] = val
+    ckpt_path = tmp_path / "qmg_ab640.pt"
+    torch.save({"model": qmg_sd, "last2": last2_sd, "merger": merger_sd}, ckpt_path)
+
+    info = model.load_qmg_checkpoint(ckpt_path)  # defaults to load_vision_lora=False under freeze_qwen_vision=True
+    assert info["grounder_only"] is True
+    assert info["load_vision_lora"] is False
+    assert int(info["qmg_keys_loaded"]) == len(qmg_sd)
+    assert int(info["vision_lora_keys_loaded"]) == 0
+    assert int(info["vision_lora_keys_in_ckpt"]) == len(last2_sd) + len(merger_sd) > 0
+
+    st0 = inspect_base_vision_state(model, is_dist=False, sharding="none")
+    assert st0["base_vision_trainable_params"] == 0
+    assert st0["vision_lora_b_max_abs"] == 0.0
+    assert st0["vision_lora_trainable_params"] > 0
+
+    # Run 1 optimizer step and verify base vision SHA-256 is bit-identical while vision LoRA updates
+    opt = torch.optim.AdamW(model.build_param_groups(lm_lr=1e-4, frontend_lr=1e-4, head_lr=1e-3))
+    batch, _ = build_synthetic_stage2_batch(
+        batch_size=1, num_views=2, grid_h=8, grid_w=8, seq_len=14, vocab_size=1024, seed=324
+    )
+    model.train()
+    _, loss, _ = model(
+        batch["rgb_qwen"],
+        batch["rgb_da3"],
+        batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+        prompt_attention_mask=batch["prompt_attention_mask"],
+        labels=batch["labels"],
+        view_mask=batch["view_mask"],
+        batch=batch,
+        return_logits=False,
+    )
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    opt.step()
+    st1 = inspect_base_vision_state(model, is_dist=False, sharding="none")
+    assert st1["base_vision_sha256"] == st0["base_vision_sha256"]
+
+    # Strict v5 native depth_head / pose_head key coverage via real ArmCPretrainedTrunk.load_arm_c_delta & ArmCNativeFrontend
+    from spatial_v2.arm_c_loader import ArmCLoadManifest, ArmCPretrainedTrunk
+
+    shell_trunk = ArmCPretrainedTrunk.__new__(ArmCPretrainedTrunk)
+    nn.Module.__init__(shell_trunk)
+    shell_trunk.trunk_mode = "last4"
+    shell_trunk.split_block_idx = 1
+    shell_trunk.load_manifest = ArmCLoadManifest(
+        is_real_arm_c=True,
+        trunk_mode="last4",
+        rope_max_coord=100,
+        include_metric_teacher=False,
+    )
+    da3_mod = nn.Module()
+    bb_mod = nn.Module()
+    pre_mod = nn.Module()
+    pre_mod.blocks = nn.ModuleList([nn.Linear(4, 4), nn.Linear(4, 4)])
+    pre_mod.norm = nn.LayerNorm(4)
+    bb_mod.pretrained = pre_mod
+    da3_mod.backbone = bb_mod
+    da3_mod.cam_dec = nn.Linear(4, 4)
+    da3_mod.head = nn.Linear(4, 4)
+    shell_trunk.da3 = da3_mod
+
+    orig_trunk = model.frontend.trunk
+    model.frontend.trunk = shell_trunk
+    try:
+        v5_full_sd: Dict[str, torch.Tensor] = {}
+        for k in shell_trunk.expected_required_delta_trunk_keys():
+            v5_full_sd[k] = shell_trunk.state_dict()[k].detach().cpu().clone()
+        for k, v in model.frontend.depth_head.state_dict().items():
+            v5_full_sd[f"depth_head.{k}"] = v.detach().cpu().clone()
+        for k, v in model.frontend.pose_head.state_dict().items():
+            v5_full_sd[f"pose_head.{k}"] = v.detach().cpu().clone()
+
+        v5_ok = tmp_path / "v5_ok.pt"
+        torch.save({"trainable_state_dict": v5_full_sd}, v5_ok)
+        mf_ok = model.frontend.load_arm_c_checkpoint(v5_ok)
+        assert mf_ok.aux_key_coverage["depth_head"]["missing"] == 0
+        assert mf_ok.aux_key_coverage["pose_head"]["missing"] == 0
+        assert len(mf_ok.delta_deferred_head_keys) == 0
+
+        v5_trunc_sd = dict(v5_full_sd)
+        first_depth_k = next(k for k in v5_trunc_sd if k.startswith("depth_head."))
+        v5_trunc_sd.pop(first_depth_k)
+        v5_bad = tmp_path / "v5_trunc.pt"
+        torch.save({"trainable_state_dict": v5_trunc_sd}, v5_bad)
+        with pytest.raises(RuntimeError, match="incomplete for native aux"):
+            model.frontend.load_arm_c_checkpoint(v5_bad)
+
+        v5_extra_sd = dict(v5_full_sd)
+        v5_extra_sd["depth_head.bogus_weight"] = torch.zeros(2)
+        v5_extra = tmp_path / "v5_extra.pt"
+        torch.save({"trainable_state_dict": v5_extra_sd}, v5_extra)
+        with pytest.raises(RuntimeError, match="deferred head keys|unrecognized keys"):
+            model.frontend.load_arm_c_checkpoint(v5_extra)
+    finally:
+        model.frontend.trunk = orig_trunk
+
+
+def test_p1_legacy_zhi_loss_weight_zero_vs_v1_preset_and_dyn4d_frame_guard(tmp_path: Path) -> None:
+    """P1: Legacy zhi_loss_weight=0.0 vs spatial_v2_v1=0.30 (with CLI override), and Dyn4D fails closed on truncated RGB."""
+    import argparse
+    from PIL import Image
+    from spatial_v2.stage2_data import Dyn4DStage2Dataset
+    from spatial_v2.train_stage2 import apply_stage2_cli_preset
+
+    assert SpatialV2UnifiedConfig().zhi_loss_weight == 0.0
+    assert SpatialV2UnifiedConfig.spatial_v2_v1(tiny=True).zhi_loss_weight == 0.30
+    m_leg = SpatialV2Stage2Model(frontend="arm_c_native", teacher_dim=64, tiny=True, gradient_checkpointing=False)
+    assert m_leg.zhi_loss_weight == 0.0
+    m_v1 = _make_v1_tiny_model(seed=3105, vla_head_mode="none")
+    assert m_v1.zhi_loss_weight == 0.30
+
+    ns_leg = argparse.Namespace(
+        preset="none", frontend="corresp_stem", enable_micro_grounder=False, enable_vision_lora=False,
+        slots_implementation="legacy", enable_se3_relational_slots=False, arm_c_attention_mode="legacy",
+        fast_deltanet_backend="reference", slot_gate_init=0.0, whole_vis_mask_prob=0.0,
+        vla_head_mode="none", canonical_contact=False, zhi_loss_weight=None,
+    )
+    apply_stage2_cli_preset(ns_leg)
+    assert ns_leg.zhi_loss_weight == 0.0
+
+    ns_v1_def = argparse.Namespace(**{**vars(ns_leg), "preset": "spatial_v2_v1", "zhi_loss_weight": None})
+    apply_stage2_cli_preset(ns_v1_def)
+    assert ns_v1_def.zhi_loss_weight == 0.30
+
+    ns_v1_ovr = argparse.Namespace(**{**vars(ns_leg), "preset": "spatial_v2_v1", "zhi_loss_weight": 0.15})
+    apply_stage2_cli_preset(ns_v1_ovr)
+    assert ns_v1_ovr.zhi_loss_weight == 0.15
+
+    # Dyn4D fail-closed RGB frame alignment guard (teacher has 6 frames, frames32 has only 4 PNGs -> ValueError!)
+    d_root = tmp_path / "dyn4d_trunc_rgb"
+    p4d = d_root / "point4d_32"
+    f32 = d_root / "frames32" / "clip_trunc_01"
+    p4d.mkdir(parents=True, exist_ok=True)
+    f32.mkdir(parents=True, exist_ok=True)
+    n_t = 6
+    c2w = np.broadcast_to(np.eye(4, dtype=np.float64), (n_t, 4, 4)).copy()
+    K_r = np.broadcast_to(
+        np.array([[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], dtype=np.float32),
+        (n_t, 3, 3),
+    ).copy()
+    np.savez(
+        p4d / "clip_trunc_01.npz",
+        depth_z=np.full((n_t, 32, 32), 2.0, dtype=np.float32),
+        intrinsics=K_r,
+        camera_poses=c2w,
+        conf=np.ones((n_t, 32, 32), dtype=np.float32),
+        mask=np.ones((n_t, 32, 32), dtype=bool),
+        pts3d_world=np.zeros((n_t, 32, 32, 3), dtype=np.float32),
+        timestamps_s=np.linspace(0.0, 0.5, n_t, dtype=np.float32),
+    )
+    for idx in range(4):  # Intentionally 4 < 6 teacher frames
+        Image.fromarray(np.full((32, 32, 3), 100, dtype=np.uint8)).save(f32 / f"frame_{idx:04d}.png")
+
+    ds_trunc = Dyn4DStage2Dataset(
+        root_dir=d_root, num_views=4, grid_h=8, grid_w=8, max_seq_len=32, vocab_size=1024, allow_surrogate_tokenizer=True
+    )
+    with pytest.raises(ValueError, match="fewer RGB frames"):
+        _ = ds_trunc[0]
+
 
 

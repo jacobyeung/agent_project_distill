@@ -905,6 +905,7 @@ def test_no_silent_fallback_and_registry_unified_contract() -> None:
             valid=torch.tensor([[True, True]]),
             proprio=proprio,
             streaming_causal=True,
+            allow_full_prompt_slots=True,
         )
     assert out.logits is not None
     assert out.geometry is not None
@@ -1948,6 +1949,7 @@ def test_p1_6_forward_unified_rgb_space_stream_ids_and_K_rescaling() -> None:
             view_ids=torch.tensor([[0, 1]]),
             rgb_space="unit_01",
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
         out_255 = model.forward_unified(
             rgb=rgb_255,
@@ -1956,6 +1958,7 @@ def test_p1_6_forward_unified_rgb_space_stream_ids_and_K_rescaling() -> None:
             view_ids=torch.tensor([[0, 1]]),
             rgb_space="uint8_255",
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
     assert out_01.logits is not None and out_255.logits is not None
     assert out_01.geometry is not None and out_255.geometry is not None
@@ -1983,6 +1986,7 @@ def test_p1_6_forward_unified_rgb_space_stream_ids_and_K_rescaling() -> None:
             view_ids=torch.tensor([[0, 1]]),
             rgb_space="unit",
             return_logits=True,
+            allow_full_prompt_slots=True,
         )
         out_two = model(
             rgb_qwen=rgb_q_train,
@@ -2995,8 +2999,12 @@ def test_g0_v3_remaining_p0_p1_edge_cases_and_isolated_reload() -> None:
         vm_u = torch.tensor([[True, False]])
         ids_u = torch.randint(4, 100, (1, 10))
         with torch.no_grad():
-            ou_a = ref_m.forward_unified(rgb=rgb_u_a, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True)
-            ou_b = ref_m.forward_unified(rgb=rgb_u_b, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True)
+            ou_a = ref_m.forward_unified(
+                rgb=rgb_u_a, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True, allow_full_prompt_slots=True
+            )
+            ou_b = ref_m.forward_unified(
+                rgb=rgb_u_b, input_ids=ids_u, valid=vm_u, rgb_space="auto", return_logits=True, allow_full_prompt_slots=True
+            )
         assert ou_a.geometry is not None and ou_b.geometry is not None
         assert ou_a.logits is not None and ou_b.logits is not None
         assert float((ou_a.geometry.z_final[:, :1] - ou_b.geometry.z_final[:, :1]).abs().max().item()) == 0.0
@@ -3058,10 +3066,14 @@ def test_g0_v3_remaining_p0_p1_edge_cases_and_isolated_reload() -> None:
         # 12. Orchard launcher syntax & fail-closed checks
         launcher = Path("/scratch/jjyeung/orch_home_distill/spatial_v2/orchard_stage2_launch.sh")
         txt = launcher.read_text(encoding="utf-8")
-        assert 'FRONTEND="${1:-${FRONTEND:-arm_c_native}}"' in txt
+        assert 'FRONTEND="${POS_FRONTEND:-${FRONTEND:-arm_c_native}}"' in txt
         assert "--arm-c-ckpt" in txt
         assert "--gt-root" in txt
         assert "--manifest" in txt and "--e05-jsonl" in txt and "--export-bundle-dir" in txt
+        assert "-m torch.distributed.run" in txt
+        assert "STEP544_TAR" not in txt
+        assert not any("gcloud" in ln and "|| true" in ln for ln in txt.splitlines())
+        assert "HF_HUB_OFFLINE=1" in txt and "EXPECTED_V5_SHA256" in txt and "EXPECTED_QMG_SHA256" in txt
         chk = subprocess.run(["bash", "-n", str(launcher)], capture_output=True, text=True, check=False)
         assert chk.returncode == 0, f"orchard_stage2_launch.sh syntax error: {chk.stderr}"
 

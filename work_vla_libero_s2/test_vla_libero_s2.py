@@ -3,18 +3,24 @@
 
 Verifies:
   1. QA-sealed (`vla_head_mode="none"`) `spatial_v2_v1_tiny` bundle -> cold load -> cleanly attach
-     `QwenOFTHead` + `CanonicalContactHead` -> 2-step paired-view training (`paired_dist_out`) ->
-     nonzero finite gradients into `CanonicalContactHead`, `StructuredSE3ControlSlots`, and `lm`
-     (AST-verified zero `.detach()` in training path) -> `export_consolidated_bundle` -> isolated
-     offline cold reload with exact `0.0` action & canonical-contact parity + FP32 invariants.
-  2. Real 2-rank Gloo FSDP2 (`apply_fsdp2_mixed_precision`) paired-view VLA step parity +
-     rank-synchronized `export_consolidated_bundle` + isolated cold-reload exact `0.0` parity!
-  3. Offline demo `proprio` contact-target extractor correctness (synthetic multi-phase + real local
-     `where_frames/*.npz` LIBERO-Spatial episode when available), `ActionNormStats` round-trip, and
-     projective `+Cam` augmentation contract.
-  4. Pose-free inference check (`K=None`, `world_to_base_T=None`, zero GT extrinsics) via
-     `SpatialV2LiberoPolicy` + `--action-exit-layer` early exit + `solve_triangular` DeltaNet backend
-     + offline smoke receipt + paired task-clustered Holm 95% CI comparator (`compare_arms.py` exact math).
+     `QwenOFTHead` + FP32 `CanonicalContactHead` + FP32/FP64 `LearnedGeoToBaseSE3Aligner` ->
+     fail-closed frame guard (no raw geometry-frame subtraction!) + `calibrated_T` vs `learned_se3` ->
+     2-step paired-view training (`paired_dist_out`) -> nonzero finite gradients into
+     `LearnedGeoToBaseSE3Aligner`, `CanonicalContactHead`, `StructuredSE3ControlSlots`, and `lm`
+     (AST-verified zero `.detach()` in training/aligner paths) -> `export_libero_policy_bundle` ->
+     isolated offline cold reload with exact `0.0` action, contact, and SE(3) parity + FP32 invariants.
+  2. Real 2-rank Gloo FSDP2 (`apply_libero_fsdp2_mixed_precision`) protecting `CanonicalContactHead`
+     (including `fusion_gate_mlp`) and `LearnedGeoToBaseSE3Aligner` in strict FP32 groups ->
+     paired-view VLA step + rank-synchronized export + isolated cold-reload exact `0.0` parity!
+  3. Fixed-schema distributed all-reduce (`reduce_fixed_schema_metrics`) on 2 Gloo ranks with rank-0
+     observing `NaN` and rank-1 finite (verifies zero hang and exact valid-count mean!).
+  4. Fail-closed missing `subset_json` / unmatched demo IDs and fail-closed missing offline tokenizer
+     assertions (plus explicit `allow_synthetic_subset=True` unit-test slicing & exact JSON matching).
+  5. Adjacent-frame EEF velocity parity (`eef_t - eef_{t-1}`, `dt=1`) across `replan_steps=8` vs
+     `libero_contact_dataset.extract_offline_contact_targets`, plus `LIBERO-master` (500 eps) vs
+     `LIBERO-plus-main` (376 eps) installation binding verification.
+  6. Offline demo `proprio` contact-target extractor, `ActionNormStats`, projective `+Cam` augment,
+     pose-free `SpatialV2LiberoPolicy` + `--action-exit-layer` + `solve_triangular` + paired Holm CI.
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ import json
 import os
 import socket
 import sys
+import textwrap
 from pathlib import Path
 
 import numpy as np
@@ -42,11 +49,11 @@ for _p in (str(ROOT), str(THIS_DIR)):
         sys.path.insert(0, _p)
 
 import eval_spatial_v2_libero as eval_mod
+import geo_to_base as g2b_mod
 import libero_contact_dataset as data_mod
 import train_spatial_v2_libero as train_mod
 from spatial_v2.config import SpatialV2UnifiedConfig
-from spatial_v2.stage2_model import SpatialV2, apply_fsdp2_mixed_precision
-from spatial_v2.train_stage2 import export_consolidated_bundle
+from spatial_v2.stage2_model import SpatialV2
 
 
 def _find_free_port() -> int:
@@ -74,58 +81,131 @@ def _build_qa_sealed_tiny_bundle(bundle_dir: Path, seed: int = 17) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Test 1: QA-Sealed Bundle -> Attach QwenOFT + CanonicalContact -> 2-Step Paired
-#         Training -> Live Gradients -> Export -> Exact 0.0 Cold-Reload Parity
+# Test 1: QA-Sealed Bundle -> Attach QwenOFT + CanonicalContact + LearnedGeoToBaseSE3Aligner
+#         -> Fail-Closed Frame Guard -> 2-Step Paired Training -> Live Gradients ->
+#         Export -> Exact 0.0 Cold-Reload Parity
 # ---------------------------------------------------------------------------
 
 
 def test_qa_sealed_bundle_attach_train_grad_flow_and_exact_cold_reload_parity(tmp_path: Path):
     qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_sealed_bundle", seed=17)
 
-    # 1. Cold-load QA-sealed bundle & cleanly attach QwenOFTHead + CanonicalContactHead
-    model, load_info = train_mod.load_spatial_v2_bundle_any(qa_bundle, device="cpu", param_dtype=torch.float32)
+    # 1. Cold-load QA-sealed bundle & cleanly attach QwenOFTHead + CanonicalContactHead + LearnedGeoToBaseSE3Aligner
+    policy_model, load_info = train_mod.load_libero_policy_bundle(
+        qa_bundle, device="cpu", param_dtype=torch.float32, require_geo_to_base=False
+    )
     assert load_info["bundle_format"] == "unified_bundle"
-    assert model.vla_head_mode == "none" and model.qwen_oft_head is None
+    assert policy_model.s2.vla_head_mode == "none" and policy_model.s2.qwen_oft_head is None
 
     train_mod.seed_everything(17)
     attach_info = train_mod.attach_libero_qwen_oft_head(
-        model,
+        policy_model,
         enable_canonical_contact=True,
         lambda_pair=0.35,
         lambda_contact=0.50,
         keep_canonical_head_fp32=True,
     )
     assert attach_info["attached_fresh_qwen_oft_head"] is True
+    assert attach_info["attached_fresh_geo_to_base_aligner"] is True
     assert attach_info["canonical_contact_enabled"] is True
-    assert model.vla_head_mode == "qwen_oft"
-    assert model.qwen_oft_head is not None and model.qwen_oft_head.canonical_contact is not None
-    train_mod.verify_all_vla_fp32_invariants(model, check_canonical_head_fp32=True)
+    assert attach_info["geo_to_base_mode"] == "learned_se3"
+    assert attach_info["geo_to_base_params"] > 0
+    assert policy_model.s2.vla_head_mode == "qwen_oft"
+    assert policy_model.s2.qwen_oft_head is not None and policy_model.s2.qwen_oft_head.canonical_contact is not None
+    assert policy_model.geo_to_base is not None
+    fp32_info = train_mod.verify_all_vla_fp32_invariants(
+        policy_model, check_canonical_head_fp32=True, check_geo_to_base_fp32=True
+    )
+    assert fp32_info["canonical_contact_fp32_params"] > 0
+    assert fp32_info["geo_to_base_fp32_params"] > 0
 
-    # 2. Verify zero `.detach()` AST calls in run_paired_vla_microstep
-    src_micro = inspect.getsource(train_mod.run_paired_vla_microstep)
-    tree = ast.parse(src_micro)
-    bad_detaches = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "detach":
-            # Only logging total_loss.detach().item() is allowed, never tensors entering backward
-            if not (isinstance(node.func.value, ast.Name) and node.func.value.id == "total_loss"):
-                bad_detaches.append(node.lineno)
-    assert not bad_detaches, f"Forbidden .detach() on live tensors in run_paired_vla_microstep: {bad_detaches}"
+    # 2. Verify zero `.detach()` AST calls in run_paired_vla_microstep & LearnedGeoToBaseSE3Aligner.forward
+    for fn_obj in (train_mod.run_paired_vla_microstep, g2b_mod.LearnedGeoToBaseSE3Aligner.forward):
+        src = textwrap.dedent(inspect.getsource(fn_obj))
+        tree = ast.parse(src)
+        bad_detaches = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "detach":
+                if not (isinstance(node.func.value, ast.Name) and node.func.value.id == "total_loss"):
+                    bad_detaches.append(node.lineno)
+        assert not bad_detaches, f"Forbidden .detach() on live tensors in {fn_obj.__qualname__}: {bad_detaches}"
 
-    # 3. Run 2 paired-view training steps & assert nonzero finite gradients into CanonicalContactHead,
-    #    StructuredSE3ControlSlots, and LM!
+    # 3. Verify fail-closed frame guards (direct s2 call without frame context OR missing aligner must raise!)
     ds = data_mod.SyntheticLiberoContactDataset(
         num_samples=8, qwen_hw=(128, 128), da3_hw=(112, 112), seq_len=16,
-        vocab_size=int(model.lm.config.text_config.vocab_size), seed=17,
+        vocab_size=int(policy_model.s2.lm.config.text_config.vocab_size), seed=17,
     )
-    opt = torch.optim.AdamW(model.build_param_groups(lm_lr=1e-3, frontend_lr=1e-3, head_lr=2e-3), betas=(0.9, 0.95))
-    model.train()
+    probe0 = data_mod.collate_libero_contact_batch([ds[0], ds[1]])
+    with pytest.raises(RuntimeError, match="Fail-closed frame mismatch guard"):
+        policy_model.s2(
+            rgb_qwen=probe0["rgb_qwen"],
+            rgb_da3=probe0["rgb_da3"],
+            input_ids=probe0["input_ids"],
+            attention_mask=probe0["attention_mask"],
+            prompt_attention_mask=probe0["prompt_attention_mask"],
+            timestamps=probe0["timestamps"],
+            view_mask=probe0["view_mask"],
+            proprio=probe0["proprio"],
+            gripper_vel=probe0["gripper_vel"],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+
+    saved_aligner = policy_model.geo_to_base
+    policy_model.geo_to_base = None
+    with pytest.raises(RuntimeError, match="Fail-closed frame mismatch guard"):
+        policy_model(
+            rgb_qwen=probe0["rgb_qwen"],
+            rgb_da3=probe0["rgb_da3"],
+            input_ids=probe0["input_ids"],
+            attention_mask=probe0["attention_mask"],
+            prompt_attention_mask=probe0["prompt_attention_mask"],
+            timestamps=probe0["timestamps"],
+            view_mask=probe0["view_mask"],
+            world_to_base_T=None,
+            base_transform_valid=None,
+            proprio=probe0["proprio"],
+            gripper_vel=probe0["gripper_vel"],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+    policy_model.geo_to_base = saved_aligner
+
+    # 4. Verify calibrated_T mode vs learned_se3 mode explicitly
+    eye_T = torch.eye(4, dtype=torch.float32).unsqueeze(0).expand(2, -1, -1).clone()
+    valid_T = torch.ones((2,), dtype=torch.bool)
+    with torch.no_grad():
+        policy_model(
+            rgb_qwen=probe0["rgb_qwen"],
+            rgb_da3=probe0["rgb_da3"],
+            input_ids=probe0["input_ids"],
+            attention_mask=probe0["attention_mask"],
+            prompt_attention_mask=probe0["prompt_attention_mask"],
+            timestamps=probe0["timestamps"],
+            view_mask=probe0["view_mask"],
+            world_to_base_T=eye_T,
+            base_transform_valid=valid_T,
+            proprio=probe0["proprio"],
+            gripper_vel=probe0["gripper_vel"],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+    assert policy_model.last_align_diag["geo_to_base_mode"] == "calibrated_T"
+    assert policy_model.last_align_diag["applied_learned_se3"] is False
+
+    # 5. Run 2 paired-view pose-free training steps & assert nonzero finite gradients into
+    #    LearnedGeoToBaseSE3Aligner, CanonicalContactHead, StructuredSE3ControlSlots, and LM!
+    opt = torch.optim.AdamW(
+        policy_model.build_param_groups(lm_lr=1e-3, frontend_lr=1e-3, head_lr=2e-3, weight_decay=0.01),
+        betas=(0.9, 0.95),
+    )
+    policy_model.train()
 
     for step in range(2):
         batch = data_mod.collate_libero_contact_batch([ds[step * 2], ds[step * 2 + 1]])
         opt.zero_grad(set_to_none=True)
         loss, metrics = train_mod.run_paired_vla_microstep(
-            train_engine=model,
+            train_engine=policy_model,
             gpu_batch=batch,
             use_paired_views=True,
             lambda_pair=0.35,
@@ -136,65 +216,83 @@ def test_qa_sealed_bundle_attach_train_grad_flow_and_exact_cold_reload_parity(tm
         )
         assert torch.isfinite(loss), f"Non-finite loss at step {step}: {loss}"
         assert metrics["l_action"] > 0.0 and metrics["l_contact"] > 0.0 and metrics["l_pair_cons"] >= 0.0
+        assert policy_model.last_align_diag["geo_to_base_mode"] == "learned_se3"
+        assert policy_model.last_align_diag["applied_learned_se3"] is True
+        assert policy_model.last_align_diag["ortho_err"] < 1e-6
+        assert policy_model.last_align_diag["det_min"] > 0.999999
         loss.backward()
 
-        # Check live nonzero finite gradients in all 3 target subsystems on step 0!
+        # Check live nonzero finite gradients in ALL 4 target subsystems on step 0!
         if step == 0:
+            aligner_grads = [
+                p.grad.abs().max().item()
+                for p in policy_model.geo_to_base.parameters()
+                if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all()
+            ]
             canon_grads = [
                 p.grad.abs().max().item()
-                for p in model.qwen_oft_head.canonical_contact.parameters()
+                for p in policy_model.s2.qwen_oft_head.canonical_contact.parameters()
                 if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all()
             ]
             slot_grads = [
                 p.grad.abs().max().item()
-                for p in model.frontend.geo_slots.parameters()
+                for p in policy_model.s2.frontend.geo_slots.parameters()
                 if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all()
             ]
             lm_grads = [
                 p.grad.abs().max().item()
-                for p in model.lm.model.language_model.parameters()
+                for p in policy_model.s2.lm.model.language_model.parameters()
                 if p.requires_grad and p.grad is not None and torch.isfinite(p.grad).all()
             ]
+            assert aligner_grads and max(aligner_grads) > 0.0, "LearnedGeoToBaseSE3Aligner received 0 gradient!"
             assert canon_grads and max(canon_grads) > 0.0, "CanonicalContactHead received 0 gradient!"
             assert slot_grads and max(slot_grads) > 0.0, "StructuredSE3ControlSlots received 0 gradient!"
             assert lm_grads and max(lm_grads) > 0.0, "Qwen3.5 LM received 0 gradient!"
 
-        pre = model.snapshot_subsystem_checksums()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        pre = policy_model.snapshot_subsystem_checksums()
+        torch.nn.utils.clip_grad_norm_(policy_model.parameters(), 1.0)
         opt.step()
-        model.optimizer_steps += 1
-        model.record_trained_subsystems_delta(pre, is_dist=False, device=torch.device("cpu"))
+        policy_model.s2.optimizer_steps += 1
+        policy_model.record_trained_subsystems_delta(pre, is_dist=False, device=torch.device("cpu"))
 
-    assert model.trained_subsystems["vla"] is True
-    assert model.trained_subsystems["slots"] is True
-    assert model.trained_subsystems["lm"] is True
-    assert model.optimizer_steps == 2
+    assert policy_model.s2.trained_subsystems["geo_to_base"] is True
+    assert policy_model.s2.trained_subsystems["vla"] is True
+    assert policy_model.s2.trained_subsystems["slots"] is True
+    assert policy_model.s2.trained_subsystems["lm"] is True
+    assert policy_model.s2.optimizer_steps == 2
 
-    # 4. Export consolidated deployment bundle -> cold reload offline -> exact 0.0 action parity!
+    # 6. Export consolidated deployment bundle -> cold reload offline -> exact 0.0 action/contact/SE(3) parity!
     export_dir = tmp_path / "vla_exported_bundle"
-    export_consolidated_bundle(
+    train_mod.export_libero_policy_bundle(
         bundle_dir=export_dir,
-        model=model,
+        policy_model=policy_model,
+        action_norm=ds.action_norm,
+        proprio_stats=ds.proprio_stats,
         metrics={"step": 2},
         is_dist=False,
         sharding="none",
         rank=0,
-        optimizer_steps=model.optimizer_steps,
-        trained_subsystems=dict(model.trained_subsystems),
     )
+    assert (export_dir / g2b_mod.GEO_TO_BASE_WEIGHTS_FILE).is_file()
+    assert (export_dir / g2b_mod.GEO_TO_BASE_CONFIG_FILE).is_file()
 
-    model.eval()
-    reloaded, _ = train_mod.load_spatial_v2_bundle_any(export_dir, device="cpu", param_dtype=torch.float32, offline=True)
+    policy_model.eval()
+    reloaded, rel_info = train_mod.load_libero_policy_bundle(
+        export_dir, device="cpu", param_dtype=torch.float32, offline=True, require_geo_to_base=True
+    )
     reloaded.eval()
-    assert reloaded.vla_head_mode == "qwen_oft"
-    assert reloaded.qwen_oft_head is not None and reloaded.qwen_oft_head.canonical_contact is not None
-    assert reloaded.optimizer_steps == 2
-    assert reloaded.trained_subsystems["vla"] is True
-    train_mod.verify_all_vla_fp32_invariants(reloaded, check_canonical_head_fp32=True)
+    assert rel_info["geo_to_base_mode"] == "learned_se3"
+    assert reloaded.s2.vla_head_mode == "qwen_oft"
+    assert reloaded.s2.qwen_oft_head is not None and reloaded.s2.qwen_oft_head.canonical_contact is not None
+    assert reloaded.geo_to_base is not None
+    assert reloaded.s2.optimizer_steps == 2
+    assert reloaded.s2.trained_subsystems["vla"] is True
+    assert reloaded.s2.trained_subsystems["geo_to_base"] is True
+    train_mod.verify_all_vla_fp32_invariants(reloaded, check_canonical_head_fp32=True, check_geo_to_base_fp32=True)
 
     probe = data_mod.collate_libero_contact_batch([ds[6], ds[7]])
     with torch.no_grad():
-        out_orig = model(
+        out_orig = policy_model(
             rgb_qwen=probe["rgb_qwen"],
             rgb_da3=probe["rgb_da3"],
             input_ids=probe["input_ids"],
@@ -202,12 +300,16 @@ def test_qa_sealed_bundle_attach_train_grad_flow_and_exact_cold_reload_parity(tm
             prompt_attention_mask=probe["prompt_attention_mask"],
             timestamps=probe["timestamps"],
             view_mask=probe["view_mask"],
+            world_to_base_T=None,
+            base_transform_valid=None,
             proprio=probe["proprio"],
             gripper_vel=probe["gripper_vel"],
             return_logits=False,
             return_action_distribution=True,
-            allow_full_prompt_slots=True,
         )
+        R_orig = policy_model.last_align_diag["R"].clone()
+        t_orig = policy_model.last_align_diag["t"].clone()
+
         out_rel = reloaded(
             rgb_qwen=probe["rgb_qwen"],
             rgb_da3=probe["rgb_da3"],
@@ -216,24 +318,31 @@ def test_qa_sealed_bundle_attach_train_grad_flow_and_exact_cold_reload_parity(tm
             prompt_attention_mask=probe["prompt_attention_mask"],
             timestamps=probe["timestamps"],
             view_mask=probe["view_mask"],
+            world_to_base_T=None,
+            base_transform_valid=None,
             proprio=probe["proprio"],
             gripper_vel=probe["gripper_vel"],
             return_logits=False,
             return_action_distribution=True,
-            allow_full_prompt_slots=True,
         )
+        R_rel = reloaded.last_align_diag["R"].clone()
+        t_rel = reloaded.last_align_diag["t"].clone()
 
     assert out_orig.action_distribution is not None and out_rel.action_distribution is not None
     act_diff = (out_orig.action_distribution.actions_mean - out_rel.action_distribution.actions_mean).abs().max().item()
     pt_diff = (out_orig.action_distribution.p_target_base - out_rel.action_distribution.p_target_base).abs().max().item()
     rt_diff = (out_orig.action_distribution.r_target - out_rel.action_distribution.r_target).abs().max().item()
+    R_diff = (R_orig - R_rel).abs().max().item()
+    t_diff = (t_orig - t_rel).abs().max().item()
     assert act_diff == 0.0, f"Expected exact 0.0 cold-reload action parity, got {act_diff}"
     assert pt_diff == 0.0, f"Expected exact 0.0 cold-reload p_target_base parity, got {pt_diff}"
     assert rt_diff == 0.0, f"Expected exact 0.0 cold-reload r_target parity, got {rt_diff}"
+    assert R_diff == 0.0, f"Expected exact 0.0 cold-reload aligner R parity, got {R_diff}"
+    assert t_diff == 0.0, f"Expected exact 0.0 cold-reload aligner t parity, got {t_diff}"
 
 
 # ---------------------------------------------------------------------------
-# Test 2: 2-Rank Gloo FSDP2 Step Parity & Consolidated Export
+# Test 2: 2-Rank Gloo FSDP2 Step Parity, FP32 Protection & Consolidated Export
 # ---------------------------------------------------------------------------
 
 
@@ -275,8 +384,16 @@ def _fsdp2_worker(rank: int, world_size: int, port: int, qa_bundle_str: str, out
             assert summary["status"] == "OK"
             assert summary["sharding"] == "fsdp2"
             assert summary["world_size"] == 2
+            assert summary["geo_to_base_mode"] == "learned_se3"
             assert summary["fsdp_counts"]["fp32_groups"] > 0
             assert summary["fsdp_counts"]["bf16_groups"] > 0
+            assert summary["fsdp_counts"]["vla_fp32_protected_groups"] == 3
+            prot_names = {r["module"] for r in summary["fsdp_counts"]["vla_fp32_protected_receipts"]}
+            assert prot_names == {"canonical_contact.fusion_gate_mlp", "canonical_contact", "geo_to_base"}
+            for rec in summary["fsdp_counts"]["vla_fp32_protected_receipts"]:
+                assert rec["param_dtype"] == "torch.float32"
+                assert rec["reduce_dtype"] == "torch.float32"
+            assert summary["trained_subsystems"]["geo_to_base"] is True
             assert summary["trained_subsystems"]["vla"] is True
             assert summary["trained_subsystems"]["slots"] is True
             assert summary["trained_subsystems"]["lm"] is True
@@ -300,25 +417,404 @@ def test_two_rank_gloo_fsdp2_paired_vla_step_parity(tmp_path: Path):
     export_dir = out_dir / "fsdp2_bundle"
     assert summary_path.is_file()
     assert (export_dir / "model_consolidated.safetensors").is_file()
+    assert (export_dir / g2b_mod.GEO_TO_BASE_WEIGHTS_FILE).is_file()
+    assert (export_dir / g2b_mod.GEO_TO_BASE_CONFIG_FILE).is_file()
     assert (export_dir / "action_norm.json").is_file()
 
     # Cold-load FSDP2-exported bundle on single process & verify finite pose-free actions + FP32 invariants
-    reloaded, _ = train_mod.load_spatial_v2_bundle_any(export_dir, device="cpu", param_dtype=torch.float32, offline=True)
-    train_mod.verify_all_vla_fp32_invariants(reloaded, check_canonical_head_fp32=True)
-    assert reloaded.optimizer_steps == 2
-    assert reloaded.trained_subsystems["vla"] is True
+    reloaded_a, info_a = train_mod.load_libero_policy_bundle(
+        export_dir, device="cpu", param_dtype=torch.float32, offline=True, require_geo_to_base=True
+    )
+    reloaded_b, _ = train_mod.load_libero_policy_bundle(
+        export_dir, device="cpu", param_dtype=torch.float32, offline=True, require_geo_to_base=True
+    )
+    assert info_a["geo_to_base_mode"] == "learned_se3"
+    train_mod.verify_all_vla_fp32_invariants(reloaded_a, check_canonical_head_fp32=True, check_geo_to_base_fp32=True)
+    assert reloaded_a.s2.optimizer_steps == 2
+    assert reloaded_a.s2.trained_subsystems["vla"] is True
+    assert reloaded_a.s2.trained_subsystems["geo_to_base"] is True
 
-    # Compare 1-rank non-sharded step-0 -> step-2 weights vs FSDP2 exported bundle (must differ from QA init & be finite!)
+    # Deterministic exact 0.0 cold-reload parity on pose-free forward
+    reloaded_a.eval()
+    reloaded_b.eval()
+    ds = data_mod.SyntheticLiberoContactDataset(
+        num_samples=4, qwen_hw=(128, 128), da3_hw=(112, 112), seq_len=16,
+        vocab_size=int(reloaded_a.s2.lm.config.text_config.vocab_size), seed=17,
+    )
+    probe = data_mod.collate_libero_contact_batch([ds[0], ds[1]])
+    with torch.no_grad():
+        out_a = reloaded_a(
+            rgb_qwen=probe["rgb_qwen"],
+            rgb_da3=probe["rgb_da3"],
+            input_ids=probe["input_ids"],
+            attention_mask=probe["attention_mask"],
+            prompt_attention_mask=probe["prompt_attention_mask"],
+            timestamps=probe["timestamps"],
+            view_mask=probe["view_mask"],
+            world_to_base_T=None,
+            base_transform_valid=None,
+            proprio=probe["proprio"],
+            gripper_vel=probe["gripper_vel"],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+        out_b = reloaded_b(
+            rgb_qwen=probe["rgb_qwen"],
+            rgb_da3=probe["rgb_da3"],
+            input_ids=probe["input_ids"],
+            attention_mask=probe["attention_mask"],
+            prompt_attention_mask=probe["prompt_attention_mask"],
+            timestamps=probe["timestamps"],
+            view_mask=probe["view_mask"],
+            world_to_base_T=None,
+            base_transform_valid=None,
+            proprio=probe["proprio"],
+            gripper_vel=probe["gripper_vel"],
+            return_logits=False,
+            return_action_distribution=True,
+        )
+    assert (out_a.action_distribution.actions_mean - out_b.action_distribution.actions_mean).abs().max().item() == 0.0
+    assert (out_a.action_distribution.r_target - out_b.action_distribution.r_target).abs().max().item() == 0.0
+    assert reloaded_a.last_align_diag["geo_to_base_mode"] == "learned_se3"
+
+    # Compare step-0 QA init vs FSDP2 exported weights (must update cleanly & stay finite!)
     qa_orig, _ = train_mod.load_spatial_v2_bundle_any(qa_bundle, device="cpu", param_dtype=torch.float32, offline=True)
     lm_delta = (
-        reloaded.lm.model.language_model.layers[0].mlp.gate_proj.weight.float()
+        reloaded_a.s2.lm.model.language_model.layers[0].mlp.gate_proj.weight.float()
         - qa_orig.lm.model.language_model.layers[0].mlp.gate_proj.weight.float()
     ).abs().max().item()
     assert lm_delta > 0.0 and np.isfinite(lm_delta), f"FSDP2 LM weights did not update cleanly: delta={lm_delta}"
 
 
 # ---------------------------------------------------------------------------
-# Test 3: Offline Demo Proprio Contact Extractor + Norm + Camera Augmentation
+# Test 3: Fixed-Schema All-Reduce (Rank-0 NaN, Rank-1 Finite -> Zero Hang & Exact Mean)
+# ---------------------------------------------------------------------------
+
+
+def _metric_allreduce_worker(rank: int, world_size: int, port: int, out_dir_str: str) -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["RANK"] = str(rank)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world_size)
+
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        # Rank 0 observes NaN on tgt_err_cm (count=0) and 2 valid microsteps on total_loss;
+        # Rank 1 observes finite tgt_err_cm=12.5 (count=1) and 1 valid microstep on total_loss;
+        # Both ranks observe NaN on l_contact (count=0).
+        if rank == 0:
+            sums = {"total_loss": 4.0, "l_action": 1.0, "l_contact": 0.0, "l_pair_cons": 0.5, "pair_act_l1": 0.2, "tgt_err_cm": 0.0}
+            cnts = {"total_loss": 2, "l_action": 1, "l_contact": 0, "l_pair_cons": 1, "pair_act_l1": 1, "tgt_err_cm": 0}
+        else:
+            sums = {"total_loss": 5.0, "l_action": 3.0, "l_contact": 0.0, "l_pair_cons": 1.5, "pair_act_l1": 0.4, "tgt_err_cm": 12.5}
+            cnts = {"total_loss": 1, "l_action": 1, "l_contact": 0, "l_pair_cons": 1, "pair_act_l1": 1, "tgt_err_cm": 1}
+
+        reduced = train_mod.reduce_fixed_schema_metrics(
+            sums,
+            cnts,
+            is_dist=True,
+            device=torch.device("cpu"),
+        )
+        (Path(out_dir_str) / f"rank{rank}.json").write_text(json.dumps(reduced), encoding="utf-8")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fixed_schema_all_reduce_nan_on_rank0_finite_on_rank1(tmp_path: Path):
+    port = _find_free_port()
+    mp.spawn(
+        _metric_allreduce_worker,
+        args=(2, port, str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+    for r in (0, 1):
+        res = json.loads((tmp_path / f"rank{r}.json").read_text(encoding="utf-8"))
+        assert res["tgt_err_cm"] == pytest.approx(12.5, abs=1e-9)  # Exact valid-count mean (12.5 / 1), NOT 6.25 or NaN!
+        assert res["total_loss"] == pytest.approx(3.0, abs=1e-9)   # (4.0 + 5.0) / (2 + 1) = 3.0
+        assert res["l_action"] == pytest.approx(2.0, abs=1e-9)     # (1.0 + 3.0) / (1 + 1) = 2.0
+        assert res["l_pair_cons"] == pytest.approx(1.0, abs=1e-9)
+        assert res["pair_act_l1"] == pytest.approx(0.3, abs=1e-9)
+        assert res["l_contact"] is None
+
+
+# ---------------------------------------------------------------------------
+# Test 4: Fail-Closed Subset JSON & Missing Offline Tokenizer Assertions
+# ---------------------------------------------------------------------------
+
+
+def _write_dummy_npz_episode(path: Path, ep_num: int, instruction: str) -> None:
+    T = 12
+    rng = np.random.default_rng(ep_num)
+    agent = rng.integers(0, 255, size=(T, 32, 32, 3), dtype=np.uint8)
+    wrist = rng.integers(0, 255, size=(T, 32, 32, 3), dtype=np.uint8)
+    proprio = np.zeros((T, 8), dtype=np.float32)
+    for t in range(T):
+        proprio[t, :3] = np.array([-0.1 + 0.01 * t, 0.05, 0.95], dtype=np.float32)
+        w = 0.03 if 4 <= t <= 8 else 0.078
+        proprio[t, 6] = 0.5 * w
+        proprio[t, 7] = -0.5 * w
+    actions = np.zeros((T, 7), dtype=np.float32)
+    actions[:, 6] = -1.0
+    np.savez(
+        path,
+        episode=np.array(f"libero_spatial/task00/ep{ep_num:06d}"),
+        instruction=np.array(instruction),
+        agent=agent,
+        wrist=wrist,
+        proprio=proprio,
+        actions=actions,
+    )
+
+
+def test_fail_closed_subset_json_and_missing_tokenizer_guards(tmp_path: Path):
+    npz_dir = tmp_path / "dummy_npz"
+    npz_dir.mkdir(parents=True)
+    for ep_id in (3, 7, 11):
+        _write_dummy_npz_episode(npz_dir / f"ep_{ep_id:03d}.npz", ep_id, data_mod.LIBERO_SPATIAL_INSTRUCTIONS[0])
+
+    # 1. Fail closed when subset_json / d5_s0 is missing (never silently degrade to "first five"!)
+    with pytest.raises(FileNotFoundError, match="Fail-closed subset error"):
+        data_mod.LiberoContactDataset(
+            data_root=npz_dir,
+            subset="nonexistent_d5_s0_subset",
+            allow_surrogate_tokenizer=True,
+        )
+    with pytest.raises(FileNotFoundError, match="Fail-closed subset error"):
+        data_mod.LiberoContactDataset(
+            data_root=npz_dir,
+            subset_json=tmp_path / "missing_d5_s0.json",
+            allow_surrogate_tokenizer=True,
+        )
+
+    # 2. Fail closed when subset_json specifies demo IDs that cannot all be matched!
+    bad_json = tmp_path / "unmatched_subset.json"
+    bad_json.write_text(json.dumps({"episodes": [3, 999], "demos_per_task": 2}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Fail-closed subset error"):
+        data_mod.LiberoContactDataset(
+            data_root=npz_dir,
+            subset_json=bad_json,
+            allow_surrogate_tokenizer=True,
+        )
+
+    # 3. Exact subset_json matching loads ONLY the exact requested demo IDs
+    good_json = tmp_path / "exact_subset.json"
+    good_json.write_text(json.dumps({"episodes": [7, 11], "demos_per_task": 2}), encoding="utf-8")
+    ds_exact = data_mod.LiberoContactDataset(
+        data_root=npz_dir,
+        subset_json=good_json,
+        qwen_hw=(64, 64),
+        da3_hw=(56, 56),
+        seq_len=16,
+        vocab_size=256,
+        allow_surrogate_tokenizer=True,
+    )
+    assert len(ds_exact.episodes) == 2
+    assert ds_exact.matched_episode_ids == [
+        "libero_spatial/task00/ep000007",
+        "libero_spatial/task00/ep000011",
+    ]
+    assert ds_exact.resolved_subset_path == str(good_json)
+
+    # 4. Synthetic/unit-test slicing is allowed ONLY behind explicit allow_synthetic_subset=True
+    ds_synth = data_mod.LiberoContactDataset(
+        data_root=npz_dir,
+        subset="d2",
+        qwen_hw=(64, 64),
+        da3_hw=(56, 56),
+        seq_len=16,
+        vocab_size=256,
+        allow_synthetic_subset=True,
+        allow_surrogate_tokenizer=True,
+    )
+    assert len(ds_synth.episodes) == 2
+
+    # 5. Fail closed when tokenizer is missing in real (non-tiny) mode!
+    with pytest.raises(FileNotFoundError, match="Fail-closed tokenizer error"):
+        train_mod.load_required_tokenizer([tmp_path / "no_such_tok_dir", ""], is_tiny=False)
+
+    with pytest.raises(ValueError, match="Fail-closed tokenizer guard"):
+        data_mod.tokenize_instruction("pick up the black bowl", seq_len=16, vocab_size=256, tokenizer=None)
+
+    with pytest.raises(ValueError, match="Fail-closed tokenizer error"):
+        data_mod.LiberoContactDataset(
+            data_root=npz_dir,
+            subset_json=good_json,
+            tokenizer=None,
+            allow_surrogate_tokenizer=False,
+        )
+
+    # 6. Fail closed when eval loads a canonical-contact bundle lacking geo_to_base_aligner.safetensors
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_no_aligner", seed=17)
+    s2_only, _ = train_mod.load_spatial_v2_bundle_any(qa_bundle, device="cpu", param_dtype=torch.float32)
+    train_mod.attach_libero_qwen_oft_head(s2_only, enable_canonical_contact=True)
+    unaligned_dir = tmp_path / "unaligned_vla_bundle"
+    train_mod.export_consolidated_bundle(
+        bundle_dir=unaligned_dir,
+        model=s2_only,
+        is_dist=False,
+        sharding="none",
+        rank=0,
+    )
+    with pytest.raises(FileNotFoundError, match="Fail-closed pose-free alignment error"):
+        eval_mod.SpatialV2LiberoPolicy(bundle_dir=unaligned_dir, device="cpu", dtype=torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# Test 5: Adjacent-Frame EEF Velocity Parity (`dt=1`) & LIBERO Binding Checks
+# ---------------------------------------------------------------------------
+
+
+def test_adjacent_frame_eef_velocity_parity_and_libero_installation_binding(tmp_path: Path):
+    # 1. Nonlinear accelerating EEF trajectory over 25 steps -> 8-step jump != 1-step adjacent delta!
+    T = 25
+    pr = np.zeros((T, 8), dtype=np.float32)
+    for t in range(T):
+        # Quadratic + sinusoidal motion so eef[t] - eef[t-1] differs sharply from eef[t] - eef[t-8]
+        pr[t, 0] = -0.20 + 0.002 * t + 0.0005 * (t * t)
+        pr[t, 1] = 0.05 + 0.03 * np.sin(0.25 * t)
+        pr[t, 2] = 1.00 - 0.003 * t
+        w = 0.032 if 8 <= t <= 18 else 0.076
+        pr[t, 6] = 0.5 * w
+        pr[t, 7] = -0.5 * w
+
+    ref_contacts = data_mod.extract_offline_contact_targets(pr, pos_scale_m=data_mod.DEFAULT_POS_SCALE_M)
+
+    # Verify standalone AdjacentFrameVelocityTracker matches training identically at EVERY step
+    tracker = eval_mod.AdjacentFrameVelocityTracker(pos_scale_m=data_mod.DEFAULT_POS_SCALE_M)
+    for t in range(T):
+        v_t = tracker.step(pr[t])
+        assert np.allclose(v_t, ref_contacts.gripper_vel[t], atol=1e-6), f"Velocity mismatch at step {t}"
+
+    # Verify SpatialV2LiberoPolicy.step_env_action passes exact dt=1 velocity at multi-step replans (replan_steps=8)!
+    qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_vel", seed=17)
+    train_args = train_mod.parse_args(
+        [
+            "--bundle-dir", str(qa_bundle),
+            "--synthetic-data",
+            "--out-dir", str(tmp_path / "run_vel"),
+            "--export-bundle-dir", str(tmp_path / "vla_vel_bundle"),
+            "--sharding", "none",
+            "--steps", "1",
+            "--batch-size", "1",
+            "--qwen-size", "128",
+            "--da3-size", "112",
+            "--seq-len", "16",
+            "--no-grad-ckpt",
+            "--seed", "17",
+        ]
+    )
+    train_mod.run_training(train_args)
+
+    pol = eval_mod.SpatialV2LiberoPolicy(
+        bundle_dir=tmp_path / "vla_vel_bundle",
+        device="cpu",
+        dtype=torch.float32,
+        replan_steps=8,
+    )
+    pol.reset(data_mod.LIBERO_SPATIAL_INSTRUCTIONS[0])
+
+    captured_replan_vels: dict[int, np.ndarray] = {}
+    orig_predict = pol.predict_action_chunk
+
+    def _spy_predict(w_img, a_img, proprio, lang=None, *, gripper_vel=None):
+        step_idx = len(pol._vel_tracker.history) - 1
+        assert gripper_vel is not None
+        captured_replan_vels[step_idx] = np.asarray(gripper_vel, dtype=np.float32).copy()
+        return orig_predict(w_img, a_img, proprio, lang=lang, gripper_vel=gripper_vel)
+
+    pol.predict_action_chunk = _spy_predict  # type: ignore[method-assign]
+    w_img = np.zeros((128, 128, 3), dtype=np.uint8)
+    a_img = np.zeros((128, 128, 3), dtype=np.uint8)
+    for t in range(T):
+        act = pol.step_env_action(w_img, a_img, pr[t])
+        assert act.shape == (7,) and np.all(np.isfinite(act))
+
+    assert sorted(captured_replan_vels.keys()) == [0, 8, 16, 24]
+    for t_rep, v_eval in captured_replan_vels.items():
+        assert np.allclose(v_eval, ref_contacts.gripper_vel[t_rep], atol=1e-6), (
+            f"Replan velocity at step {t_rep} diverged from adjacent-frame training velocity: "
+            f"eval={v_eval} vs train={ref_contacts.gripper_vel[t_rep]}"
+        )
+    # Explicitly assert step 8 did NOT use buggy 8-step jump (eef_8 - eef_0) / pos_scale_m!
+    buggy_jump_8 = ((pr[8, :3] - pr[0, :3]) / data_mod.DEFAULT_POS_SCALE_M).astype(np.float32)
+    assert np.linalg.norm(captured_replan_vels[8] - buggy_jump_8) > 1.0
+
+    # 2. Verify LIBERO-master (500 eps) vs LIBERO-plus-main (376 eps) installation binding checks
+    master_dir = tmp_path / "LIBERO-master" / "libero"
+    (master_dir / "libero" / "bddl_files").mkdir(parents=True)
+    (master_dir / "libero" / "init_states").mkdir(parents=True)
+    (master_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    plus_dir = tmp_path / "LIBERO-plus-main" / "libero"
+    (plus_dir / "libero" / "benchmark").mkdir(parents=True)
+    (plus_dir / "libero" / "bddl_files").mkdir(parents=True)
+    (plus_dir / "libero" / "init_states").mkdir(parents=True)
+    (plus_dir / "libero" / "benchmark" / "task_classification.json").write_text("{}", encoding="utf-8")
+    (plus_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    ord_receipt = eval_mod.verify_libero_installation_binding(
+        cell_spec="libero_spatial:50",
+        suite_name="libero_spatial",
+        is_plus_camera=False,
+        suite_n_tasks=10,
+        task_ids=list(range(10)),
+        trials=50,
+        libero_module_file=master_dir / "__init__.py",
+        bddl_files_root=master_dir / "libero" / "bddl_files",
+        init_states_root=master_dir / "libero" / "init_states",
+        expected_libero_root=tmp_path / "LIBERO-master",
+    )
+    assert ord_receipt["installation_kind"] == "libero_master"
+    assert ord_receipt["total_planned_episodes"] == 500
+
+    cam_ids = list(range(100, 476))  # 376 unseen +Cam task IDs
+    cam_receipt = eval_mod.verify_libero_installation_binding(
+        cell_spec="plus_camera:libero_spatial",
+        suite_name="libero_spatial",
+        is_plus_camera=True,
+        suite_n_tasks=2400,
+        task_ids=cam_ids,
+        trials=1,
+        libero_module_file=plus_dir / "__init__.py",
+        bddl_files_root=plus_dir / "libero" / "bddl_files",
+        init_states_root=plus_dir / "libero" / "init_states",
+        expected_libero_root=tmp_path / "LIBERO-plus-main",
+    )
+    assert cam_receipt["installation_kind"] == "libero_plus"
+    assert cam_receipt["total_planned_episodes"] == 376
+
+    # Cross-wiring MUST fail closed!
+    with pytest.raises(RuntimeError, match="LIBERO-Plus"):
+        eval_mod.verify_libero_installation_binding(
+            cell_spec="libero_spatial:50",
+            suite_name="libero_spatial",
+            is_plus_camera=False,
+            suite_n_tasks=2400,
+            task_ids=list(range(2400)),
+            trials=50,
+            libero_module_file=plus_dir / "__init__.py",
+            bddl_files_root=plus_dir / "libero" / "bddl_files",
+            init_states_root=plus_dir / "libero" / "init_states",
+        )
+    with pytest.raises(RuntimeError, match="binding error"):
+        eval_mod.verify_libero_installation_binding(
+            cell_spec="plus_camera:libero_spatial",
+            suite_name="libero_spatial",
+            is_plus_camera=True,
+            suite_n_tasks=10,
+            task_ids=cam_ids,
+            trials=1,
+            libero_module_file=master_dir / "__init__.py",
+            bddl_files_root=master_dir / "libero" / "bddl_files",
+            init_states_root=master_dir / "libero" / "init_states",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Test 6: Offline Demo Proprio Contact Extractor + Norm + Camera Augmentation
 # ---------------------------------------------------------------------------
 
 
@@ -381,11 +877,11 @@ def test_offline_proprio_contact_extractor_and_dataset_contract():
     assert float(aug.min().item()) >= 0.0 and float(aug.max().item()) <= 1.0
     assert float((aug - img).abs().mean().item()) > 0.05
 
-    # 4. Real local `where_frames/*.npz` smoke read (read-only, 1 episode only when staged locally)
+    # 4. Real local `where_frames/*.npz` smoke read (read-only, explicit allow_synthetic_subset=True when staged locally)
     if data_mod.DEFAULT_LOCAL_WHERE_FRAMES.is_dir() and list(data_mod.DEFAULT_LOCAL_WHERE_FRAMES.glob("*.npz")):
         ds_real = data_mod.LiberoContactDataset(
             data_root=data_mod.DEFAULT_LOCAL_WHERE_FRAMES,
-            subset="d5_s0",
+            subset="d1",
             qwen_hw=(128, 128),
             da3_hw=(112, 112),
             seq_len=24,
@@ -393,6 +889,8 @@ def test_offline_proprio_contact_extractor_and_dataset_contract():
             frame_stride=10,
             max_episodes=1,
             seed=17,
+            allow_synthetic_subset=True,
+            allow_surrogate_tokenizer=True,
         )
         item = ds_real[0]
         assert item["rgb_qwen"].shape == (2, 3, 128, 128)
@@ -404,12 +902,12 @@ def test_offline_proprio_contact_extractor_and_dataset_contract():
 
 
 # ---------------------------------------------------------------------------
-# Test 4: Pose-Free Inference Bridge + Action Early Exit + Paired Holm CI
+# Test 7: Pose-Free Inference Bridge + Action Early Exit + Paired Holm CI
 # ---------------------------------------------------------------------------
 
 
 def test_pose_free_inference_and_eval_bridge_latency_and_holm_ci(tmp_path: Path):
-    # Export a tiny VLA bundle with CanonicalContactHead enabled
+    # Export a tiny VLA bundle with CanonicalContactHead + LearnedGeoToBaseSE3Aligner enabled
     qa_bundle = _build_qa_sealed_tiny_bundle(tmp_path / "qa_b", seed=17)
     args = train_mod.parse_args(
         [
@@ -446,6 +944,8 @@ def test_pose_free_inference_and_eval_bridge_latency_and_holm_ci(tmp_path: Path)
     assert receipt["pose_free_inference"] is True
     assert receipt["external_tools"] == 0
     assert receipt["has_canonical_contact"] is True
+    assert receipt["geo_to_base_mode"] == "learned_se3"
+    assert receipt["applied_learned_se3"] is True
     assert receipt["action_chunk_shape"] == [8, 7]
     assert receipt["latency"]["p50_ms"] is not None and receipt["latency"]["p95_ms"] > 0.0
 
@@ -461,11 +961,9 @@ def test_pose_free_inference_and_eval_bridge_latency_and_holm_ci(tmp_path: Path)
     for arm_name, rate_p in (("cand", 0.85), ("B0", 0.35), ("B1", 0.65)):
         d = tmp_path / "cmp" / arm_name / "plus_camera_libero_spatial"
         d.mkdir(parents=True, exist_ok=True)
-        rng = np.random.default_rng(100 if arm_name == "cand" else (101 if arm_name == "B0" else 102))
         with (d / "w0.jsonl").open("w", encoding="utf-8") as fh:
             for tid in range(10):
                 for tr in range(15):  # 150 paired episodes (>= 100 pair threshold)
-                    # Correlate easy episodes while giving cand strict advantage
                     succ = bool(tr < int(round(rate_p * 15)))
                     fh.write(
                         json.dumps(

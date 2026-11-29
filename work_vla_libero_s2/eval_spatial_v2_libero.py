@@ -3,24 +3,24 @@
 
 100% Single-Checkpoint Differentiable Inference Contract:
   - ZERO external detectors, ZERO external geometry/depth models, ZERO GT camera extrinsics!
-  - Calls `SpatialV2.forward_unified(..., K=None, world_to_base_T=None, base_transform_valid=None)`
-    passing ONLY raw dual-view RGB `[wrist, agent]`, language instruction, robot `proprio`, and
-    strictly causal finite-difference `gripper_vel`.
-  - Supports `--fast-deltanet-backend {reference, solve_triangular, triton_fwdsub}` and
-    `--action-exit-layer 24` (retaining all 72/72 protected checkpoint parameters intact).
-  - Evaluates:
-      * `libero_spatial:50` (500 ordinary episodes across 10 tasks)
-      * `plus_camera:libero_spatial` (376 zero-demo unseen `+Cam` viewpoints from `plus_camera_ids.json`)
-      * `--offline-smoke` (zero-MuJoCo pose-free inference & latency benchmark for CPU/GPU CI)
-  - Saves exact `orchard_kit/kit/compare_arms.py`-compatible JSONL episode receipts, cell `summary.json`,
-    batch-1 `p50/p95/p99` ms latency (`<= 150 ms` gate), and optional paired task-clustered Holm 95% CIs
-    vs `B0` and `B1`.
+  - Loads `LiberoSpatialV2PolicyModel` (`SpatialV2Stage2Model` + strict FP32 `LearnedGeoToBaseSE3Aligner`)
+    so geometry-frame slot centers are transformed to robot-base coordinates (`geo_to_base_mode="learned_se3"`)
+    BEFORE `CanonicalContactHead` computes `r_target_hat = p_target_base_hat - eef_pos_base`.
+  - Calls `forward_unified(..., K=None, world_to_base_T=None, base_transform_valid=None)` with
+    explicit `prompt_attention_mask` + `allow_full_prompt_slots=True` strictly on verified prompt-only
+    instruction tokens (zero gold/assistant tokens).
+  - Computes per-step adjacent-frame EEF velocity (`eef_t - eef_{t-1}`, `dt=1` step) across the entire
+    rollout loop — matching `libero_contact_dataset.py:186-198` identically even when `replan_steps > 1`.
+  - Fails closed if offline HF tokenizer is missing in real (non-tiny) mode, and explicitly verifies
+    and logs the imported `libero` package root path + exact suite/episode IDs for both ordinary
+    `LIBERO-Spatial` (500 eps, `LIBERO-master`) and `LIBERO-Plus +Cam` (376 eps, `LIBERO-plus-main`).
 """
 from __future__ import annotations
 
 import argparse
 import collections
 import glob
+import hashlib
 import json
 import math
 import os
@@ -40,6 +40,7 @@ if str(ROOT) not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from geo_to_base import LiberoSpatialV2PolicyModel
 from libero_contact_dataset import (
     DEFAULT_POS_SCALE_M,
     LIBERO_SPATIAL_INSTRUCTIONS,
@@ -48,8 +49,11 @@ from libero_contact_dataset import (
     tokenize_instruction,
 )
 from spatial_v2.fast_deltanet import install_fast_deltanet_backend
-from spatial_v2.stage2_model import SpatialV2Stage2Model
-from train_spatial_v2_libero import load_spatial_v2_bundle_any, verify_all_vla_fp32_invariants
+from train_spatial_v2_libero import (
+    load_libero_policy_bundle,
+    load_required_tokenizer,
+    verify_all_vla_fp32_invariants,
+)
 
 DUMMY_ACTION = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]
 MAX_STEPS_BY_SUITE = {"libero_spatial": 220, "libero_object": 280, "libero_goal": 300, "libero_10": 520}
@@ -65,6 +69,29 @@ def robot_state_from_obs(obs: Dict[str, Any]) -> np.ndarray:
             np.asarray(obs["robot0_gripper_qpos"], dtype=np.float64),
         ]
     ).astype(np.float32)
+
+
+class AdjacentFrameVelocityTracker:
+    """Per-step causal EEF velocity tracker (`eef_t - eef_{t-1}`, `dt=1` step).
+
+    Matches `libero_contact_dataset.py:186-198` identically regardless of `replan_steps`:
+      - Step `t == 0`: `[0, 0, 0]`
+      - Step `t >= 1`: `((eef_t - eef_{t-1}) / pos_scale_m).astype(np.float32)`
+    """
+
+    def __init__(self, pos_scale_m: float = DEFAULT_POS_SCALE_M) -> None:
+        self.pos_scale_m = float(pos_scale_m)
+        self.history: List[np.ndarray] = []
+
+    def reset(self) -> None:
+        self.history.clear()
+
+    def step(self, proprio: np.ndarray) -> np.ndarray:
+        eef_t = np.asarray(proprio, dtype=np.float64).reshape(-1)[:3].copy()
+        self.history.append(eef_t)
+        if len(self.history) <= 1:
+            return np.zeros(3, dtype=np.float32)
+        return ((self.history[-1] - self.history[-2]) / self.pos_scale_m).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -88,6 +115,7 @@ class SpatialV2LiberoPolicy:
         da3_hw: Optional[Tuple[int, int]] = None,
         unmirror_x: bool = True,
         pos_scale_m: float = DEFAULT_POS_SCALE_M,
+        tokenizer_path: Optional[str | Path] = None,
     ) -> None:
         self.bundle_dir = Path(bundle_dir)
         self.device = torch.device(device)
@@ -96,21 +124,32 @@ class SpatialV2LiberoPolicy:
         self.unmirror_x = bool(unmirror_x)
         self.pos_scale_m = float(pos_scale_m)
 
-        self.model, self.load_meta = load_spatial_v2_bundle_any(
+        # Load SpatialV2Stage2Model + FP32 LearnedGeoToBaseSE3Aligner (fails closed if aligner missing!)
+        self.policy_model, self.load_meta = load_libero_policy_bundle(
             self.bundle_dir,
             device=self.device,
             param_dtype=self.dtype,
             gradient_checkpointing=False,
             offline=True,
+            require_geo_to_base=True,
         )
+        self.model = self.policy_model.s2
+        self.policy_model.eval()
         self.model.eval()
         if self.model.vla_head_mode != "qwen_oft" or self.model.qwen_oft_head is None:
             raise RuntimeError(
                 f"Bundle at {self.bundle_dir} does not have an active QwenOFTHead (vla_head_mode={self.model.vla_head_mode!r})."
             )
 
-        # Preserve & verify 72/72 GatedDeltaNet FP32 invariant (or tiny layer count)
-        self.fp32_receipt = verify_all_vla_fp32_invariants(self.model, check_canonical_head_fp32=False)
+        # Verify 72/72 GatedDeltaNet + rotary + geometry + CanonicalContactHead + LearnedGeoToBaseSE3Aligner FP32!
+        self.fp32_receipt = verify_all_vla_fp32_invariants(
+            self.policy_model,
+            check_canonical_head_fp32=True,
+            check_geo_to_base_fp32=True,
+        )
+        self.geo_to_base_mode: str = (
+            "learned_se3" if self.model.canonical_contact_conditioning else "disabled"
+        )
 
         # Install optional fast GatedDeltaNet backend (`solve_triangular` or `triton_fwdsub` on CUDA)
         eff_backend = fast_deltanet_backend
@@ -151,22 +190,32 @@ class SpatialV2LiberoPolicy:
         else:
             self.action_norm = ActionNormStats.identity(gripper_convention="pm1")
 
-        # Load offline tokenizer if bundled alongside checkpoint
-        self.tokenizer = None
-        for tok_cand in (self.bundle_dir / "tokenizer", self.bundle_dir):
-            if (tok_cand / "tokenizer.json").is_file() or (tok_cand / "tokenizer_config.json").is_file():
-                if not self.model.tiny:
-                    from transformers import AutoTokenizer
-
-                    self.tokenizer = AutoTokenizer.from_pretrained(str(tok_cand), local_files_only=True)
-                break
+        # Fail-closed offline HF tokenizer loading in real (non-tiny) mode!
+        self.tokenizer, self.resolved_tokenizer_dir = load_required_tokenizer(
+            [
+                tokenizer_path,
+                self.bundle_dir / "tokenizer",
+                self.bundle_dir,
+            ],
+            is_tiny=bool(self.model.tiny),
+        )
 
         self._tok_cache: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._lang: str = ""
-        self._prev_eef_pos: Optional[np.ndarray] = None
+        self._vel_tracker = AdjacentFrameVelocityTracker(pos_scale_m=self.pos_scale_m)
+        self.last_gripper_vel: Optional[np.ndarray] = None
         self._chunk_buf: Optional[np.ndarray] = None
         self._chunk_idx: int = 0
         self.latencies_ms: List[float] = []
+
+        print(
+            f"[LIBERO Eval Policy] bundle={self.bundle_dir} geo_to_base_mode={self.geo_to_base_mode} "
+            f"canonical_contact={self.model.canonical_contact_conditioning} "
+            f"fp32_canon_params={self.fp32_receipt['canonical_contact_fp32_params']} "
+            f"fp32_aligner_params={self.fp32_receipt['geo_to_base_fp32_params']} "
+            f"tokenizer={self.resolved_tokenizer_dir or ('tiny_surrogate' if self.model.tiny else 'MISSING')}",
+            flush=True,
+        )
 
     def _extract_extra_meta(self) -> Dict[str, Any]:
         for k in ("dtype_manifest", "bundle_config", "model_config"):
@@ -177,13 +226,20 @@ class SpatialV2LiberoPolicy:
 
     def reset(self, task_description: str) -> None:
         self._lang = str(task_description).strip()
-        self._prev_eef_pos = None
+        self._vel_tracker.reset()
+        self.last_gripper_vel = None
         self._chunk_buf = None
         self._chunk_idx = 0
 
     def _get_lang_tokens(self, lang: str) -> Tuple[torch.Tensor, torch.Tensor]:
         if lang not in self._tok_cache:
-            ids, mask = tokenize_instruction(lang, seq_len=self.seq_len, vocab_size=self.vocab_size, tokenizer=self.tokenizer)
+            ids, mask = tokenize_instruction(
+                lang,
+                seq_len=self.seq_len,
+                vocab_size=self.vocab_size,
+                tokenizer=self.tokenizer,
+                allow_surrogate=bool(self.model.tiny),
+            )
             self._tok_cache[lang] = (ids.unsqueeze(0).to(self.device), mask.unsqueeze(0).to(self.device))
         return self._tok_cache[lang]
 
@@ -194,20 +250,27 @@ class SpatialV2LiberoPolicy:
         agent_rgb_u8: np.ndarray,
         proprio: np.ndarray,
         lang: Optional[str] = None,
+        *,
+        gripper_vel: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, float, Dict[str, Any]]:
         """Strictly pose-free single-checkpoint forward pass (`K=None`, `world_to_base_T=None`).
 
+        Uses `LearnedGeoToBaseSE3Aligner` (`geo_to_base_mode="learned_se3"`) before `CanonicalContactHead`
+        and adjacent-frame `gripper_vel` (`eef_t - eef_{t-1}`).
         Returns `(env_action_chunk [chunk_size, 7], latency_ms, aux_diag)`.
         """
         eff_lang = self._lang if lang is None else str(lang).strip()
         input_ids, attn_mask = self._get_lang_tokens(eff_lang)
+        # Verify prompt-only instruction mask (zero assistant/gold tokens) before opting in to prompt-only slots
+        if attn_mask is None or not bool(attn_mask.any().item()):
+            raise RuntimeError("Verified prompt-only instruction attention_mask is empty!")
 
         pr = np.asarray(proprio, dtype=np.float32).reshape(-1)
-        if self._prev_eef_pos is None:
-            vel_np = np.zeros(3, dtype=np.float32)
+        if gripper_vel is not None:
+            vel_np = np.asarray(gripper_vel, dtype=np.float32).reshape(3)
         else:
-            vel_np = ((pr[:3] - self._prev_eef_pos) / self.pos_scale_m).astype(np.float32)
-        self._prev_eef_pos = pr[:3].copy()
+            vel_np = self._vel_tracker.step(pr)
+        self.last_gripper_vel = vel_np.copy()
 
         # Unmirror LIBERO images so standard right-handed OpenCV fx > 0 matches Stage-1B-Geom
         w_im = np.ascontiguousarray(wrist_rgb_u8[:, ::-1]) if self.unmirror_x else np.ascontiguousarray(wrist_rgb_u8)
@@ -236,7 +299,8 @@ class SpatialV2LiberoPolicy:
 
         use_amp = self.device.type == "cuda" and self.dtype == torch.bfloat16
         with torch.amp.autocast(device_type=self.device.type, dtype=self.dtype, enabled=use_amp):
-            out = self.model.forward_unified(
+            # Verified prompt-only instruction inference call (explicit prompt_attention_mask + zero gold tokens)
+            out = self.policy_model.forward_unified(
                 rgb=rgb_t,
                 input_ids=input_ids,
                 timestamps=ts_t,
@@ -249,7 +313,7 @@ class SpatialV2LiberoPolicy:
                 proprio=prop_t,
                 gripper_vel=vel_t,
                 return_logits=False,
-                allow_full_prompt_slots=True,
+                allow_full_prompt_slots=True,  # Verified prompt-only robot instruction inference!
                 da3_size_hw=self.da3_hw,
                 action_exit_layer=self.action_exit_layer,
             )
@@ -259,14 +323,24 @@ class SpatialV2LiberoPolicy:
         lat_ms = (time.perf_counter() - t0) * 1000.0
         self.latencies_ms.append(lat_ms)
 
+        align_diag = self.policy_model.last_align_diag
+        if self.model.canonical_contact_conditioning:
+            if align_diag.get("geo_to_base_mode") != "learned_se3" or not align_diag.get("applied_learned_se3"):
+                raise RuntimeError(
+                    f"Pose-free canonical contact inference did not run LearnedGeoToBaseSE3Aligner: {align_diag}"
+                )
+
         dist_out = out.action_distribution
         assert dist_out is not None and dist_out.actions_mean is not None
         raw_pred = dist_out.actions_mean[0].float().cpu().numpy()  # [chunk_size, 7]
         env_chunk = self.action_norm.unnormalize_for_env(raw_pred)
         diag = {
             "has_canonical_contact": dist_out.p_target_base is not None,
+            "geo_to_base_mode": str(align_diag.get("geo_to_base_mode", "disabled")),
+            "applied_learned_se3": bool(align_diag.get("applied_learned_se3", False)),
             "p_target_base": dist_out.p_target_base[0].float().cpu().tolist() if dist_out.p_target_base is not None else None,
             "r_target": dist_out.r_target[0].float().cpu().tolist() if dist_out.r_target is not None else None,
+            "gripper_vel": vel_np.tolist(),
             "pose_free_inference": True,
             "external_tools": 0,
         }
@@ -279,9 +353,17 @@ class SpatialV2LiberoPolicy:
         proprio: np.ndarray,
         lang: Optional[str] = None,
     ) -> np.ndarray:
-        """Return next 7-D LIBERO action, replanning every `self.replan_steps` steps."""
+        """Return next 7-D LIBERO action, recording EEF history EVERY step for exact `dt=1` velocity parity."""
+        # Record per-step EEF position EVERY simulator step so replan velocity == (eef_t - eef_{t-1})!
+        vel_np = self._vel_tracker.step(proprio)
         if self._chunk_buf is None or self._chunk_idx >= min(self.replan_steps, len(self._chunk_buf)):
-            self._chunk_buf, _, _ = self.predict_action_chunk(wrist_rgb_u8, agent_rgb_u8, proprio, lang=lang)
+            self._chunk_buf, _, _ = self.predict_action_chunk(
+                wrist_rgb_u8,
+                agent_rgb_u8,
+                proprio,
+                lang=lang,
+                gripper_vel=vel_np,
+            )
             self._chunk_idx = 0
         act = self._chunk_buf[self._chunk_idx]
         self._chunk_idx += 1
@@ -305,6 +387,127 @@ class SpatialV2LiberoPolicy:
             "fast_deltanet_backend": self.fast_deltanet_backend,
             "action_exit_layer": self.action_exit_layer,
         }
+
+
+# ---------------------------------------------------------------------------
+# LIBERO Installation Binding & Exact Suite/Episode Provenance Verification
+# ---------------------------------------------------------------------------
+
+
+def verify_libero_installation_binding(
+    *,
+    cell_spec: str,
+    suite_name: str,
+    is_plus_camera: bool,
+    suite_n_tasks: int,
+    task_ids: Sequence[int],
+    trials: int,
+    libero_module_file: str | Path,
+    bddl_files_root: str | Path,
+    init_states_root: str | Path,
+    limit_tasks: int = 0,
+    expected_libero_root: Optional[str | Path] = None,
+    worker_pairs_count: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Verify & record exact imported `libero` package root and episode IDs (`LIBERO-master` vs `LIBERO-plus-main`).
+
+    Fails closed if:
+      - Ordinary `libero_spatial` accidentally binds `LIBERO-plus-main` (`n_tasks != 10` or `"plus"` in path).
+      - `plus_camera:libero_spatial` accidentally binds plain `LIBERO-master` (`n_tasks <= max(task_ids)`
+        or `len(task_ids) != 376` when `limit_tasks == 0`, or missing LIBERO-Plus marker).
+      - `--expected-libero-root` is provided and does not contain the imported `libero` package.
+    """
+    mod_file = Path(libero_module_file).resolve()
+    pkg_root = mod_file.parent
+    bddl_root = Path(bddl_files_root).resolve()
+    init_root = Path(init_states_root).resolve()
+    tid_list = [int(t) for t in task_ids]
+
+    if len(set(tid_list)) != len(tid_list):
+        raise RuntimeError(f"Duplicate task_ids detected for cell {cell_spec!r}: count={len(tid_list)}, unique={len(set(tid_list))}")
+
+    if expected_libero_root is not None and str(expected_libero_root).strip() != "":
+        exp_root = Path(expected_libero_root).resolve()
+        try:
+            mod_file.relative_to(exp_root)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"LIBERO installation mismatch for {cell_spec!r}: imported libero from {mod_file}, "
+                f"which is NOT inside expected root {exp_root}!"
+            ) from exc
+
+    path_hint = f"{pkg_root} {bddl_root}".lower()
+    has_plus_tc = (pkg_root / "libero" / "benchmark" / "task_classification.json").is_file() or (
+        pkg_root / "benchmark" / "task_classification.json"
+    ).is_file()
+
+    if is_plus_camera:
+        if not tid_list:
+            raise RuntimeError(f"LIBERO-Plus +Cam cell {cell_spec!r} resolved 0 task IDs!")
+        if suite_n_tasks <= max(tid_list):
+            raise RuntimeError(
+                f"LIBERO-Plus +Cam binding error for {cell_spec!r}: suite.n_tasks={suite_n_tasks} <= "
+                f"max(task_id)={max(tid_list)} (likely bound to ordinary LIBERO-master at {pkg_root} "
+                "instead of LIBERO-plus-main!)."
+            )
+        if suite_name == "libero_spatial" and limit_tasks == 0 and len(tid_list) != 376:
+            raise RuntimeError(
+                f"LIBERO-Plus +Cam episode count mismatch for libero_spatial: expected 376 tasks, got {len(tid_list)}"
+            )
+        if not (has_plus_tc or "plus" in path_hint):
+            raise RuntimeError(
+                f"LIBERO-Plus +Cam cell {cell_spec!r} imported libero from {pkg_root}, which lacks both "
+                "task_classification.json and a LIBERO-Plus path marker — verify PYTHONPATH points to LIBERO-plus-main!"
+            )
+    else:
+        if "libero-plus" in path_hint or "libero_plus" in path_hint:
+            raise RuntimeError(
+                f"Ordinary LIBERO cell {cell_spec!r} accidentally imported LIBERO-Plus ({pkg_root}) "
+                "instead of ordinary LIBERO-master!"
+            )
+        if suite_name == "libero_spatial":
+            if suite_n_tasks != 10:
+                raise RuntimeError(
+                    f"Ordinary LIBERO-Spatial binding error: expected suite.n_tasks==10 (LIBERO-master), "
+                    f"got {suite_n_tasks} from {pkg_root} (likely bound to LIBERO-plus-main!)."
+                )
+            if limit_tasks == 0:
+                if tid_list != list(range(10)):
+                    raise RuntimeError(f"Ordinary LIBERO-Spatial expected task_ids [0..9], got {tid_list}")
+                if trials == 50 and len(tid_list) * trials != 500:
+                    raise RuntimeError(f"Ordinary LIBERO-Spatial expected 500 episodes, got {len(tid_list) * trials}")
+
+    all_pairs = [(t, k) for t in tid_list for k in range(int(trials))]
+    receipt = {
+        "cell": cell_spec,
+        "suite": suite_name,
+        "is_plus_camera": bool(is_plus_camera),
+        "installation_kind": "libero_plus" if is_plus_camera else "libero_master",
+        "libero_module_file": str(mod_file),
+        "libero_pkg_root": str(pkg_root),
+        "bddl_files_root": str(bddl_root),
+        "init_states_root": str(init_root),
+        "has_task_classification_json": bool(has_plus_tc),
+        "suite_n_tasks": int(suite_n_tasks),
+        "trials_per_task": int(trials),
+        "total_planned_episodes": int(len(all_pairs)),
+        "worker_planned_episodes": int(worker_pairs_count if worker_pairs_count is not None else len(all_pairs)),
+        "task_ids_count": int(len(tid_list)),
+        "task_ids_min": int(min(tid_list)) if tid_list else None,
+        "task_ids_max": int(max(tid_list)) if tid_list else None,
+        "task_ids_sha256": hashlib.sha256(json.dumps(tid_list).encode("utf-8")).hexdigest(),
+        "episode_keys_sha256": hashlib.sha256(json.dumps(all_pairs).encode("utf-8")).hexdigest(),
+        "task_ids": tid_list,
+    }
+    print(
+        f"[LIBERO Binding] cell={cell_spec} kind={receipt['installation_kind']} "
+        f"libero_root={pkg_root} suite_n_tasks={suite_n_tasks} "
+        f"planned_eps={receipt['total_planned_episodes']} "
+        f"task_ids=[{receipt['task_ids_min']}..{receipt['task_ids_max']}] (n={len(tid_list)}) "
+        f"ep_sha={receipt['episode_keys_sha256'][:12]}",
+        flush=True,
+    )
+    return receipt
 
 
 # ---------------------------------------------------------------------------
@@ -467,8 +670,10 @@ def run_libero_cell(
     wait_steps: int = 10,
     limit_tasks: int = 0,
     plus_ids_path: Optional[Path] = None,
+    expected_libero_root: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    """Run one closed-loop LIBERO or LIBERO-Plus +Cam cell with per-episode JSONL resume."""
+    """Run one closed-loop LIBERO or LIBERO-Plus +Cam cell with per-episode JSONL resume & binding receipt."""
+    import libero
     from libero.libero import benchmark, get_libero_path
     from libero.libero.envs import OffScreenRenderEnv
 
@@ -496,6 +701,22 @@ def run_libero_cell(
     suite = benchmark.get_benchmark_dict()[suite_name]()
     pairs = [(t, k) for t in task_ids for k in range(trials)]
     pairs = pairs[worker::workers]
+
+    # Verify and log the exact imported `libero` installation & episode set BEFORE stepping the simulator!
+    binding_receipt = verify_libero_installation_binding(
+        cell_spec=cell_spec,
+        suite_name=suite_name,
+        is_plus_camera=bool(plus_category),
+        suite_n_tasks=int(suite.n_tasks),
+        task_ids=task_ids,
+        trials=trials,
+        libero_module_file=libero.__file__,
+        bddl_files_root=get_libero_path("bddl_files"),
+        init_states_root=get_libero_path("init_states"),
+        limit_tasks=limit_tasks,
+        expected_libero_root=expected_libero_root or os.environ.get("EXPECTED_LIBERO_ROOT") or None,
+        worker_pairs_count=len(pairs),
+    )
 
     done: set[Tuple[int, int]] = set()
     if jsonl_path.is_file():
@@ -541,6 +762,7 @@ def run_libero_cell(
                 agent_img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
                 wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
                 prop = robot_state_from_obs(obs)
+                # step_env_action records EEF pos EVERY simulator step -> exact dt=1 velocity at every replan!
                 action = policy.step_env_action(wrist_img, agent_img, prop, lang=lang)
                 obs, _, done_flag, _ = env.step(action.tolist())
                 if done_flag:
@@ -557,6 +779,8 @@ def run_libero_cell(
                 "task": str(task.name),
                 "lang": lang,
                 "policy": "spatial_v2_single_ckpt",
+                "geo_to_base_mode": policy.geo_to_base_mode,
+                "libero_pkg_root": binding_receipt["libero_pkg_root"],
                 "pose_free_inference": True,
                 "trial": int(trial),
                 "success": bool(success),
@@ -588,6 +812,8 @@ def run_libero_cell(
         "rate": round(succ / float(max(n_eps, 1)), 5),
         "rate_pct": round(100.0 * succ / float(max(n_eps, 1)), 2),
         "per_task": {str(k): v for k, v in sorted(per_task.items())},
+        "geo_to_base_mode": policy.geo_to_base_mode,
+        "libero_binding": binding_receipt,
         "pose_free_inference": True,
         "external_tools": 0,
     }
@@ -601,7 +827,7 @@ def run_offline_pose_free_smoke(
     num_steps: int = 8,
     seed: int = 17,
 ) -> Dict[str, Any]:
-    """Zero-MuJoCo pose-free inference & latency benchmark (verifies zero GT extrinsics & output shapes)."""
+    """Zero-MuJoCo pose-free inference & latency benchmark (verifies zero GT extrinsics & learned SE(3) alignment)."""
     rng = np.random.default_rng(seed)
     out_dir.mkdir(parents=True, exist_ok=True)
     policy.reset(LIBERO_SPATIAL_INSTRUCTIONS[0])
@@ -628,6 +854,8 @@ def run_offline_pose_free_smoke(
         "pose_free_inference": True,
         "external_tools": 0,
         "has_canonical_contact": bool(diags[-1]["has_canonical_contact"]),
+        "geo_to_base_mode": str(diags[-1]["geo_to_base_mode"]),
+        "applied_learned_se3": bool(diags[-1]["applied_learned_se3"]),
         "fp32_receipt": policy.fp32_receipt,
         "latency": lat,
     }
@@ -639,8 +867,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Spatial-V2 Pose-Free LIBERO-Spatial & LIBERO-Plus +Cam Evaluator")
     ap.add_argument("--bundle-dir", type=str, required=True)
     ap.add_argument("--out-dir", type=str, required=True)
+    ap.add_argument("--tokenizer-path", type=str, default="", help="Optional offline HF tokenizer dir (auto-detected from bundle)")
     ap.add_argument("--cells", type=str, default="libero_spatial:50,plus_camera:libero_spatial")
     ap.add_argument("--plus-camera-ids-json", type=str, default=str(DEFAULT_PLUS_CAMERA_IDS))
+    ap.add_argument("--expected-libero-root", type=str, default="", help="Assert imported libero package lives under this root")
     ap.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--dtype", type=str, default="auto", choices=["auto", "fp32", "bf16"])
     ap.add_argument("--fast-deltanet-backend", type=str, default="solve_triangular", choices=["reference", "solve_triangular", "triton_fwdsub"])
@@ -675,6 +905,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         fast_deltanet_backend=args.fast_deltanet_backend,
         action_exit_layer=args.action_exit_layer,
         replan_steps=args.replan_steps,
+        tokenizer_path=args.tokenizer_path or None,
     )
 
     if args.offline_smoke:
@@ -694,6 +925,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             seed=args.seed,
             limit_tasks=args.limit_tasks,
             plus_ids_path=plus_ids,
+            expected_libero_root=args.expected_libero_root or None,
         )
 
     # Compute paired +Cam drop when both ordinary & plus_camera cells ran
@@ -710,6 +942,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     final_receipt = {
         "bundle_dir": str(args.bundle_dir),
+        "geo_to_base_mode": policy.geo_to_base_mode,
         "pose_free_inference": True,
         "external_tools": 0,
         "fp32_receipt": policy.fp32_receipt,
