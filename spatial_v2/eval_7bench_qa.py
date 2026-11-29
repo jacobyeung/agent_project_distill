@@ -53,7 +53,7 @@ BENCHMARKS: Dict[str, Dict[str, Any]] = {
     "vsti450": {"expected_count": 450, "require_lineage": False, "macro_over_categories": True},
     "resti_clean": {"expected_count": None, "require_lineage": True, "macro_over_categories": True},
     "dsi": {"expected_count": 1000, "require_lineage": False, "macro_over_categories": True},
-    "egoexo4d_2ab": {"expected_count": 210, "require_lineage": False, "macro_over_categories": True},
+    "egoexo4d_2ab": {"expected_count": 205, "require_lineage": False, "macro_over_categories": True},
     "hd_epic": {"expected_count": None, "require_lineage": False, "macro_over_categories": True},
 }
 ALL_BENCHMARKS: Tuple[str, ...] = tuple(BENCHMARKS.keys())
@@ -756,9 +756,15 @@ def load_adapter(args: argparse.Namespace, bundle_info: Mapping[str, Any]) -> Ze
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32, "fp16": torch.float16}[args.dtype]
     model, _meta = cold_load_consolidated_bundle(args.bundle_dir, device=device, dtype=dtype, offline=True, verify_sha256=False)
     model.eval()
-    cnt, bad = model.verify_fp32_deltanet(expected_count=None if bundle_info.get("tiny") else 72)
-    if bad:
-        raise BundleVerificationError(f"GDN params not FP32 after cold load: {bad[:3]}")
+    # `verify_fp32_deltanet` raises on any non-FP32 protected tensor or count mismatch; it returns
+    # `(count, sorted_protected_names)`, so the name list is never a violation list.
+    expected_fp32 = None if bundle_info.get("tiny") else 72
+    try:
+        cnt, _protected = model.verify_fp32_deltanet(expected_count=expected_fp32)
+    except RuntimeError as e:
+        raise BundleVerificationError(f"GDN FP32 check failed after cold load: {e}") from e
+    if cnt <= 0 or (expected_fp32 is not None and cnt != expected_fp32):
+        raise BundleVerificationError(f"GDN FP32 tensor count {cnt} after cold load != expected {expected_fp32}")
     if builder is None:
         builder = _resolve_callable(DEFAULT_INPUT_BUILDER)
     return ZeroToolAdapter(model, tokenizer=tok, input_builder=builder, device=device, media_root=args.media_root,

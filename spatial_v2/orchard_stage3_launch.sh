@@ -161,11 +161,29 @@ export PYTHONUNBUFFERED=1
 # Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
 ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_s3_v11_${SLURM_JOB_ID:-local}.out}"
 ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_s3_v11_${SLURM_JOB_ID:-local}.err}"
+# Slurm `job_container` gives each job a private /tmp, so the host-side `--output=/tmp/<name>_<job>.out` file is
+# invisible inside the job. Read the job's own stdout/stderr through /proc/<main pid>/fd/{1,2} instead (`exec`
+# keeps the PID, so the submit helper's PID stays valid here), falling back to ORCH_LOG_OUT/ORCH_LOG_ERR, and
+# upload a regular-file snapshot staged under ORCH_MIRROR_DIR.
+ORCH_MAIN_PID="${ORCH_MAIN_PID:-$$}"
+ORCH_MIRROR_DIR="${ORCH_MIRROR_DIR:-${WORK_ROOT}}"
+orch_log_snapshot() {
+  local fd="$1" fallback="$2" dest="$3" src
+  src="/proc/${ORCH_MAIN_PID}/fd/${fd}"
+  { [ -f "${src}" ] && [ -r "${src}" ]; } || src="${fallback}"
+  { [ -n "${src}" ] && [ -f "${src}" ] && [ -r "${src}" ] && [ -s "${src}" ]; } || return 1
+  mkdir -p "${dest%/*}" 2>/dev/null || return 1
+  cat "${src}" >"${dest}" 2>/dev/null
+}
 orch_log_flush() {
   [ -n "${GCS_LIVE_LOG_URI:-}" ] || return 0
   local base="${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID:-local}"
-  if [ -f "${ORCH_LOG_OUT}" ]; then gcloud storage cp "${ORCH_LOG_OUT}" "${base}.out" >/dev/null 2>&1 || true; fi
-  if [ -f "${ORCH_LOG_ERR}" ]; then gcloud storage cp "${ORCH_LOG_ERR}" "${base}.err" >/dev/null 2>&1 || true; fi
+  if orch_log_snapshot 1 "${ORCH_LOG_OUT}" "${ORCH_MIRROR_DIR}/_mirror.out"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.out" "${base}.out" >/dev/null 2>&1 || true
+  fi
+  if orch_log_snapshot 2 "${ORCH_LOG_ERR}" "${ORCH_MIRROR_DIR}/_mirror.err"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.err" "${base}.err" >/dev/null 2>&1 || true
+  fi
 }
 orch_log_exit() {
   local rc=$?

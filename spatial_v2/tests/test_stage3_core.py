@@ -346,6 +346,31 @@ def _stage3_fsdp2_worker(rank: int, world: int, port: int, parent: str, out_dir:
             dist.destroy_process_group()
 
 
+def test_stage3_loader_forkserver_rollover_and_cuda_peak_keys() -> None:
+    from torch.utils.data import TensorDataset, default_collate
+
+    from spatial_v2.train_stage2 import EpochRolloverIterator, build_stage2_train_loader
+    from spatial_v2.train_stage3 import cuda_peak_mem_gib
+
+    ds = TensorDataset(torch.arange(6, dtype=torch.float32).reshape(6, 1))
+    loader = build_stage2_train_loader(ds, batch_size=2, sampler=None, num_workers=1, pin_memory=False,
+                                       collate_fn=default_collate, generator=torch.Generator().manual_seed(0))
+    assert loader.multiprocessing_context is not None
+    assert loader.multiprocessing_context.get_start_method() in ("forkserver", "spawn")
+    if "forkserver" in __import__("multiprocessing").get_all_start_methods():
+        assert loader.multiprocessing_context.get_start_method() == "forkserver"
+    assert loader.persistent_workers is False
+    it = EpochRolloverIterator(loader)
+    seen = [float(v) for _ in range(7) for v in it.next()[0].flatten()]  # 3 batches/epoch -> rolls over twice
+    assert it.rollovers == 2 and it.epoch == 2 and sorted(seen[:6]) == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    it.close()
+    assert it._it is None
+    zero_loader = build_stage2_train_loader(ds, batch_size=2, sampler=None, num_workers=0, pin_memory=False,
+                                            collate_fn=default_collate, generator=None)
+    assert zero_loader.multiprocessing_context is None
+    assert cuda_peak_mem_gib(torch.device("cpu")) == {"peak_alloc_gib": 0.0, "peak_reserved_gib": 0.0}
+
+
 def test_stage3_fsdp2_2rank_train_export_isolated_cold_reload() -> None:
     parent_model = _tiny(seed=81)
     with tempfile.TemporaryDirectory() as td:
@@ -366,6 +391,10 @@ def test_stage3_fsdp2_2rank_train_export_isolated_cold_reload() -> None:
         summ = json.loads((out_dir / "run_summary.json").read_text())
         assert summ["inline_reload_state_digest_match"] is True
         assert summ["inline_reload_kv_diff"] < 1e-4
+        assert summ["peak_alloc_gib"] == 0.0 and summ["peak_reserved_gib"] == 0.0  # CPU run
+        assert summ["dataloader_mp_context"] is None  # synthetic data: no DataLoader
+        log_rows = [json.loads(l) for l in (out_dir / "train_log.jsonl").read_text().splitlines() if l.strip()]
+        assert log_rows and all("peak_alloc_gib" in r and "peak_reserved_gib" in r for r in log_rows)
 
         rec_json, rec_pt = out_dir / "verify.json", out_dir / "verify.pt"
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", CUDA_VISIBLE_DEVICES="",

@@ -2560,3 +2560,50 @@ def test_s2_hostram_real_multistream_dataset_survives_forkserver_pickling() -> N
         assert stream.rollovers == 1
     finally:
         stream.close()
+
+
+def test_cold_load_bf16_keeps_fp32_gdn_and_donor_bit_exact() -> None:
+    """`cold_load_consolidated_bundle(dtype=bf16)` keeps FP32 GatedDeltaNet tensors and `log_gamma_donor` bit-exact.
+
+    `1.0 + 1e-6` rounds to `1.0` in BF16, so any BF16 round trip of a protected tensor fails this test.
+    """
+    from spatial_v2.config import SpatialV2UnifiedConfig
+    from spatial_v2.stage2_model import collect_fp32_dtype_manifest
+
+    torch.manual_seed(5)
+    cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True, use_aux_slot_readout=True)
+    model = SpatialV2Stage2Model.from_unified_config(cfg, gradient_checkpointing=False)
+    probe = 1.0 + 1e-6
+    assert torch.tensor(probe, dtype=torch.float32).to(torch.bfloat16).float().item() == 1.0
+    protected = set(collect_fp32_dtype_manifest(model).keys())
+    params = dict(model.named_parameters())
+    gdn = sorted(k for k in protected if "linear_attn" in k)
+    assert len(gdn) == 72
+    with torch.no_grad():
+        for i, k in enumerate(gdn):
+            params[k].fill_(probe + i * 1e-7)
+        model.scale_donor.log_gamma_donor = nn.Parameter(torch.tensor([probe], dtype=torch.float32), requires_grad=False)
+        model.scale_donor.enabled = model.scale_donor.loaded = True
+    ref = {k: params[k].detach().clone() for k in gdn}
+    with tempfile.TemporaryDirectory() as td:
+        bdir = Path(td) / "bundle"
+        export_consolidated_bundle(bundle_dir=bdir, model=model)
+        rel, _ = cold_load_consolidated_bundle(bdir, device="cpu", dtype=torch.bfloat16, offline=True, verify_sha256=True)
+    rp = dict(rel.named_parameters())
+    for k in gdn:
+        assert rp[k].dtype == torch.float32, k
+        assert torch.equal(rp[k], ref[k]), (k, (rp[k] - ref[k]).abs().max().item())
+    assert rel.scale_donor.log_gamma_donor is not None
+    assert rel.scale_donor.log_gamma_donor.dtype == torch.float32
+    assert rel.scale_donor.log_gamma_donor.item() == torch.tensor(probe, dtype=torch.float32).item()
+    assert rel.aux_slot_readout is not None
+    assert all(p.dtype == torch.bfloat16 for p in rel.aux_slot_readout.parameters())
+    emb = rel.lm.get_input_embeddings().weight
+    assert emb.dtype == torch.bfloat16
+    # Every other tensor takes exactly the dtype the model's own bf16 cast gives it (geometry heads stay FP32).
+    want = {k: p.dtype for k, p in model.to(dtype=torch.bfloat16).named_parameters()}
+    want["scale_donor.log_gamma_donor"] = torch.float32
+    got = {k: p.dtype for k, p in rp.items()}
+    assert got == want, sorted(k for k in set(got) | set(want) if got.get(k) != want.get(k))[:8]
+    assert sum(d == torch.bfloat16 for d in got.values()) > 0
+    verify_gated_deltanet_fp32(rel, expected_count=72)

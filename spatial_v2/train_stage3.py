@@ -59,6 +59,7 @@ from .stage3_data import (
 )
 from .train_stage2 import (
     EpochRolloverIterator,
+    _malloc_trim,
     _gather_full_state_dict,
     build_stage2_train_loader,
     cold_load_consolidated_bundle,
@@ -73,6 +74,16 @@ from .train_stage2 import (
 
 STAGE3_NAME = "stage3_qa_sft"
 EXPECTED_GDN_FP32 = 72
+
+
+def cuda_peak_mem_gib(device: torch.device) -> Dict[str, float]:
+    """Peak CUDA allocated / reserved memory (GiB) on `device` since process start; 0.0 off CUDA."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return {"peak_alloc_gib": 0.0, "peak_reserved_gib": 0.0}
+    return {
+        "peak_alloc_gib": round(float(torch.cuda.max_memory_allocated(device)) / float(1024**3), 3),
+        "peak_reserved_gib": round(float(torch.cuda.max_memory_reserved(device)) / float(1024**3), 3),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +759,7 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
             "lr_mult": round(lr_mult, 5),
             "step_time_s": round(time.monotonic() - t0, 3),
         }
+        rec.update(cuda_peak_mem_gib(device))
         if step == 1 or step % 10 == 0 or step == args.steps:
             rec.update(host_mem_stats())
             rec["rank"] = rank
@@ -759,7 +771,7 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
                 rec["per_rank_host_rss_gib"] = [round(float(x[0]), 3) for x in all_rss]
                 rec["per_rank_child_rss_gib"] = [round(float(x[1]), 3) for x in all_rss]
             print(f"[stage3 mem rank{rank} step{step}] host_rss={rec['host_rss_gib']:.2f} child_rss={rec['child_rss_gib']:.2f} "
-                  f"cgroup={rec['cgroup_mem_gib']:.2f} GiB epoch={rec['data_epoch']}", flush=True)
+                  f"cgroup={rec['cgroup_mem_gib']:.2f} GiB peak_alloc={rec['peak_alloc_gib']:.2f} peak_reserved={rec['peak_reserved_gib']:.2f} GiB epoch={rec['data_epoch']}", flush=True)
         loss_curve.append(rec)
         if is_main and (step % args.log_every == 0 or step in (1, args.steps)):
             print(f"[stage3 {step:05d}/{args.steps}] {json.dumps(rec)}", flush=True)
@@ -770,6 +782,8 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
     if data_iter is not None:
         data_iter.close()
         del data_iter
+        gc.collect()
+        _malloc_trim()
 
     # 4. End-of-training frozen-ViT bit-identity check (collective under FSDP2).
     vision_end = inspect_base_vision_state(model, is_dist=is_dist, sharding=args.sharding)
@@ -851,6 +865,8 @@ def run_stage3(args: argparse.Namespace) -> Dict[str, Any]:
         if is_dist:
             dist.barrier()
 
+    summary.update(cuda_peak_mem_gib(device))
+    summary["dataloader_mp_context"] = header["dataloader_mp_context"]
     summary["vision_step0"] = vision_step0
     summary["vision_end"] = vision_end
     summary["base_vision_sha256_match"] = bool(vision_match)

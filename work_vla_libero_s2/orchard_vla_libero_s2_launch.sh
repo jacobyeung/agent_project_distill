@@ -27,6 +27,10 @@
 #   sbatch \
 #     --export=ALL,GCS_SEALED_BUNDLE=gs://cmu-gpucloud-jjyeung/spatial_v2/<run>/consolidated_bundle,GCS_LIBERO_TAR=gs://cmu-gpucloud-jjyeung/vla_libero/datasets/libero_spatial_lerobot.tar,SUBSET=d5_s0,STEPS=10000 \
 #     work_vla_libero_s2/orchard_vla_libero_s2_launch.sh
+# On Orchard with no GCS_LIBERO_TAR, training reads the read-only full LeRobot set
+# ${ORCHARD_LIBERO_ROOT}/data/lerobot/libero_spatial_no_noops_1.0.0_lerobot with the exact episode list
+# ${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json (the dataset reader selects episodes by `episode_index`).
+# SKIP_GCS_UPLOAD=1 skips the (otherwise fail-closed) GCS upload of the trained bundle for local tests.
 # ==============================================================================
 
 set -euo pipefail
@@ -49,6 +53,18 @@ RUN_EVAL="${RUN_EVAL:-1}"
 EVAL_CELLS="${EVAL_CELLS:-libero_spatial:50,plus_camera:libero_spatial}"
 FAST_DELTANET_BACKEND="${FAST_DELTANET_BACKEND:-triton_fwdsub}"
 ACTION_EXIT_LAYER="${ACTION_EXIT_LAYER:-24}"
+
+# Pinned Orchard envs: e_sv trains (starVLA env), e_lb runs LIBERO MuJoCo closed-loop.
+ORCHARD_PROJECT="${ORCHARD_PROJECT:-/project/community/jjyeung/45e92888780e}"
+E_SV="${E_SV:-${ORCHARD_PROJECT}/envs/e_sv}"
+PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
+E_LB="${E_LB:-${ORCHARD_PROJECT}/envs/e_lb}"
+EVAL_PYTHON_BIN="${EVAL_PYTHON_BIN:-${PYTHON_BIN}}"
+export E_SV E_LB
+ORCHARD_LIBERO_ROOT="${ORCHARD_LIBERO_ROOT:-${ORCHARD_PROJECT}}"
+GCS_DATA_BASE="${GCS_DATA_BASE:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1}"
+GCS_DA3_SRC_TAR="${GCS_DA3_SRC_TAR:-${GCS_DATA_BASE}/da3_src.tar.zst}"
+GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 RUN_ID="${RUN_ID:-s4_vla2_${SUBSET}_s${SEED}_${JOB_TAG}}"
@@ -89,11 +105,29 @@ export PYTHONUNBUFFERED=1
 # Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
 ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_cot_apvla2_${SLURM_JOB_ID:-local}.out}"
 ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_cot_apvla2_${SLURM_JOB_ID:-local}.err}"
+# Slurm `job_container` gives each job a private /tmp, so the host-side `--output=/tmp/<name>_<job>.out` file is
+# invisible inside the job. Read the job's own stdout/stderr through /proc/<main pid>/fd/{1,2} instead (`exec`
+# keeps the PID, so the submit helper's PID stays valid here), falling back to ORCH_LOG_OUT/ORCH_LOG_ERR, and
+# upload a regular-file snapshot staged under ORCH_MIRROR_DIR.
+ORCH_MAIN_PID="${ORCH_MAIN_PID:-$$}"
+ORCH_MIRROR_DIR="${ORCH_MIRROR_DIR:-${WORK_ROOT}}"
+orch_log_snapshot() {
+  local fd="$1" fallback="$2" dest="$3" src
+  src="/proc/${ORCH_MAIN_PID}/fd/${fd}"
+  { [ -f "${src}" ] && [ -r "${src}" ]; } || src="${fallback}"
+  { [ -n "${src}" ] && [ -f "${src}" ] && [ -r "${src}" ] && [ -s "${src}" ]; } || return 1
+  mkdir -p "${dest%/*}" 2>/dev/null || return 1
+  cat "${src}" >"${dest}" 2>/dev/null
+}
 orch_log_flush() {
   [ -n "${GCS_LIVE_LOG_URI:-}" ] || return 0
   local base="${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID:-local}"
-  if [ -f "${ORCH_LOG_OUT}" ]; then gcloud storage cp "${ORCH_LOG_OUT}" "${base}.out" >/dev/null 2>&1 || true; fi
-  if [ -f "${ORCH_LOG_ERR}" ]; then gcloud storage cp "${ORCH_LOG_ERR}" "${base}.err" >/dev/null 2>&1 || true; fi
+  if orch_log_snapshot 1 "${ORCH_LOG_OUT}" "${ORCH_MIRROR_DIR}/_mirror.out"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.out" "${base}.out" >/dev/null 2>&1 || true
+  fi
+  if orch_log_snapshot 2 "${ORCH_LOG_ERR}" "${ORCH_MIRROR_DIR}/_mirror.err"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.err" "${base}.err" >/dev/null 2>&1 || true
+  fi
 }
 orch_log_exit() {
   local rc=$?
@@ -125,6 +159,55 @@ if [ "${FREE_TMP_GIB:-0}" -lt 250 ] && [ "${SKIP_TMP_SPACE_CHECK:-0}" != "1" ]; 
   exit 1
 fi
 
+fatal() { echo "FATAL: $*" >&2; exit 1; }
+extract_archive() {
+  local archive="$1" dest="$2"
+  mkdir -p "${dest}"
+  case "${archive}" in
+    *.tar.zst|*.tzst)
+      if command -v zstd >/dev/null 2>&1; then zstd -dc "${archive}" | tar -xf - -C "${dest}"
+      else tar --zstd -xf "${archive}" -C "${dest}"; fi ;;
+    *.tar) tar -xf "${archive}" -C "${dest}" ;;
+    *) fatal "Unknown archive type ${archive}" ;;
+  esac
+}
+
+# 2b. Code root (spatial_v2/ arrives beside work_vla_libero_s2/ via the submit helper's stage-3 code tar),
+#     DA3 source + deps on PYTHONPATH, and a fast import preflight before any 43 GB bundle download.
+[ -x "${PYTHON_BIN}" ] || fatal "Pinned Python not executable: ${PYTHON_BIN} (set E_SV or PYTHON_BIN)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CODE_ROOT="${CODE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+[ -f "${CODE_ROOT}/spatial_v2/stage2_model.py" ] || fatal "${CODE_ROOT}/spatial_v2/ missing (submit with GCS_EXTRA_CODE_TAR = stage-3 code tar)"
+if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] || [ -n "${GCS_SEALED_BUNDLE:-}" ]; then
+  if [ -z "${DA3_SRC_DIR:-}" ]; then
+    gcloud storage cp "${GCS_DA3_SRC_TAR}" "${STAGE_ROOT}/da3_src.tar.zst"
+    extract_archive "${STAGE_ROOT}/da3_src.tar.zst" "${STAGE_ROOT}/da3_src"
+    FOUND_DA3=$(find "${STAGE_ROOT}/da3_src" -maxdepth 4 -type d -name 'depth_anything_3' | head -n 1 || true)
+    [ -n "${FOUND_DA3}" ] || fatal "depth_anything_3 package not inside ${GCS_DA3_SRC_TAR}"
+    DA3_SRC_DIR="$(dirname "${FOUND_DA3}")"
+  fi
+  if [ -z "${DA3_DEPS_DIR:-}" ]; then
+    gcloud storage cp "${GCS_DA3_DEPS_TAR}" "${STAGE_ROOT}/da3_deps.tar.zst"
+    extract_archive "${STAGE_ROOT}/da3_deps.tar.zst" "${STAGE_ROOT}/da3_deps"
+    FOUND_ADDICT=$(find "${STAGE_ROOT}/da3_deps" -maxdepth 3 -type d -name 'addict' | head -n 1 || true)
+    [ -n "${FOUND_ADDICT}" ] || fatal "addict package not inside ${GCS_DA3_DEPS_TAR}"
+    DA3_DEPS_DIR="$(dirname "${FOUND_ADDICT}")"
+  fi
+fi
+export PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}${DA3_SRC_DIR:+:${DA3_SRC_DIR}}${DA3_DEPS_DIR:+:${DA3_DEPS_DIR}}:${PYTHONPATH:-}"
+if [ "${SKIP_IMPORT_PREFLIGHT:-0}" != "1" ]; then
+  PREFLIGHT_MODS="torch, transformers, spatial_v2.stage2_model, work_vla_libero_s2.geo_to_base"
+  if [ -n "${DA3_SRC_DIR:-}" ]; then PREFLIGHT_MODS="addict, depth_anything_3, ${PREFLIGHT_MODS}"; fi
+  "${PYTHON_BIN}" -B -c "
+import importlib
+mods = [m.strip() for m in '${PREFLIGHT_MODS}'.split(',')]
+for m in mods:
+    importlib.import_module(m)
+import torch, transformers
+print(f'[preflight] OK {mods} torch={torch.__version__} transformers={transformers.__version__}')
+" || fatal "Import preflight failed (PYTHONPATH=${PYTHONPATH})"
+fi
+
 # 3. Stage sealed Spatial-V2 single-checkpoint bundle from GCS into /tmp
 SEALED_BUNDLE_DIR="${SEALED_BUNDLE_DIR:-${STAGE_ROOT}/sealed_bundle}"
 if [ ! -d "${SEALED_BUNDLE_DIR}" ] && [ -n "${GCS_SEALED_BUNDLE:-}" ]; then
@@ -146,11 +229,34 @@ if [ ! -d "${LIBERO_DATA_DIR}" ] && [ -n "${GCS_LIBERO_TAR:-}" ]; then
   gcloud storage cp "${GCS_LIBERO_TAR}" "${STAGE_ROOT}/libero_data.tar"
   tar xf "${STAGE_ROOT}/libero_data.tar" -C "${LIBERO_DATA_DIR}" --strip-components=1 || tar xf "${STAGE_ROOT}/libero_data.tar" -C "${LIBERO_DATA_DIR}"
 fi
-
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CODE_ROOT="${CODE_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
-export PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}:${PYTHONPATH:-}"
+# Orchard read-only LIBERO: the full LeRobot set plus the exact kit subset JSON (no copy, no rebuild).
+ORCHARD_LEROBOT_DIR="${ORCHARD_LIBERO_ROOT}/data/lerobot/libero_spatial_no_noops_1.0.0_lerobot"
+if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ ! -d "${LIBERO_DATA_DIR}" ] && [ -z "${GCS_LIBERO_TAR:-}" ] \
+    && [ -d "${ORCHARD_LEROBOT_DIR}/data" ]; then
+  LIBERO_DATA_DIR="${ORCHARD_LEROBOT_DIR}"
+  SUBSET_JSON="${SUBSET_JSON:-${ORCHARD_LIBERO_ROOT}/kit/subsets/${SUBSET}.json}"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Using Orchard read-only LIBERO ${LIBERO_DATA_DIR} with subset ${SUBSET_JSON}"
+fi
+if [ -z "${LIBERO_MASTER_ROOT:-}" ] && [ -d "${ORCHARD_LIBERO_ROOT}/src/LIBERO-master" ]; then
+  LIBERO_MASTER_ROOT="${ORCHARD_LIBERO_ROOT}/src/LIBERO-master"
+fi
+if [ -z "${LIBERO_PLUS_ROOT:-}" ] && [ -d "${ORCHARD_LIBERO_ROOT}/src/LIBERO-plus-main" ]; then
+  LIBERO_PLUS_ROOT="${ORCHARD_LIBERO_ROOT}/src/LIBERO-plus-main"
+fi
+# Fail closed before training: every subset episode must exist in the LeRobot tree.
+if [ "${SYNTHETIC_SMOKE:-0}" != "1" ] && [ -n "${SUBSET_JSON:-}" ] && [ -d "${LIBERO_DATA_DIR}/data" ]; then
+  "${PYTHON_BIN}" -B -c "
+import json, sys
+from pathlib import Path
+sj, root = Path(sys.argv[1]), Path(sys.argv[2])
+eps = json.loads(sj.read_text()).get('episodes')
+assert isinstance(eps, list) and eps, f'{sj}: no episodes list'
+have = {int(p.stem.split('_')[-1]) for p in root.glob('data/chunk-*/episode_*.parquet')}
+miss = sorted({int(e) for e in eps} - have)
+assert not miss, f'{len(miss)} subset episodes missing under {root}: {miss[:8]}'
+print(f'[preflight] subset {sj.name}: {len(eps)} episodes present in {root}')
+" "${SUBSET_JSON}" "${LIBERO_DATA_DIR}" || fatal "LIBERO subset preflight failed"
+fi
 
 # 5. Build fail-closed training arguments
 TRAIN_ARGS=(
@@ -202,13 +308,14 @@ fi
   "${SCRIPT_DIR}/train_spatial_v2_libero.py" \
   "${TRAIN_ARGS[@]}"
 
-# 7. Sync trained single-checkpoint VLA bundle & training logs to GCS immediately
-if command -v gcloud >/dev/null 2>&1; then
+# 7. Sync trained single-checkpoint VLA bundle & training logs to GCS immediately (bundle upload fails closed)
+if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then
+  command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH (set SKIP_GCS_UPLOAD=1 for local tests)"
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Syncing VLA bundle & training receipts -> ${GCS_OUT_PREFIX}"
   gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/train_log.jsonl" "${OUT_DIR}/action_norm.json" "${OUT_DIR}/proprio_norm.json" "${GCS_OUT_PREFIX}/" || true
-  if [ -d "${EXPORT_BUNDLE_DIR}" ]; then
-    gcloud storage cp -r "${EXPORT_BUNDLE_DIR}" "${GCS_OUT_PREFIX}/vla_consolidated_bundle" || true
-  fi
+  [ -d "${EXPORT_BUNDLE_DIR}" ] || fatal "Training finished without an exported bundle at ${EXPORT_BUNDLE_DIR}"
+  gcloud storage cp -r "${EXPORT_BUNDLE_DIR}" "${GCS_OUT_PREFIX}/vla_consolidated_bundle"
+  gcloud storage ls "${GCS_OUT_PREFIX}/vla_consolidated_bundle/" >/dev/null || fatal "Bundle upload verification failed"
 fi
 
 # 8. Optional closed-loop pose-free evaluation on LIBERO-Spatial (500 eps) + zero-demo LIBERO-Plus +Cam (376 eps)
@@ -229,7 +336,7 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   if [ -n "${COMPARE_B1_DIR:-}" ]; then COMMON_EVAL_ARGS+=(--compare-b1 "${COMPARE_B1_DIR}"); fi
 
   if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
-    CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+    CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
       "${COMMON_EVAL_ARGS[@]}" --offline-smoke --smoke-steps 8
   elif [ -n "${LIBERO_MASTER_ROOT:-}" ] || [ -n "${LIBERO_PLUS_ROOT:-}" ]; then
     # Separate processes per benchmark installation so ordinary LIBERO-master & LIBERO-plus-main never collide!
@@ -246,17 +353,17 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
       if [ -n "${CELL_ROOT}" ]; then
         CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}")
         CUDA_VISIBLE_DEVICES=0 PYTHONPATH="${CELL_ROOT}:${PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
-          "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+          "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       else
-        CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+        CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       fi
     done
   else
-    CUDA_VISIBLE_DEVICES=0 "${PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
+    CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
       "${COMMON_EVAL_ARGS[@]}" --cells "${EVAL_CELLS}"
   fi
 
-  if command -v gcloud >/dev/null 2>&1; then
+  if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ] && command -v gcloud >/dev/null 2>&1; then
     gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/eval" || true
   fi
 fi

@@ -690,3 +690,61 @@ def test_g3_zero_intervention_report_and_lineage_in_receipt(tmp_path):
     lin = rec["dev_twins_lineage"]
     assert lin["parent_stage2_trained_geometry_on_dev_twins_rooms"] is True
     assert lin["stage3_excluded_dev_twins_from_qa_and_k1_replay"] is False  # mock bundle has no Stage-3 manifest
+
+
+class _DecodeTok:
+    """Stand-in for the bundle tokenizer: `DeterministicTraceTokenizer` plus a fixed `decode`."""
+
+    def __new__(cls):
+        from spatial_v2.stage2_data import DeterministicTraceTokenizer
+
+        class _T(DeterministicTraceTokenizer):
+            def decode(self, ids, skip_special_tokens=True, **_kw):
+                return "A"
+
+        return _T(vocab_size=1024)
+
+
+def test_real_stage3_bundle_load_adapter_bf16_and_one_item(tmp_path, monkeypatch):
+    """Real tiny Stage-3 bundle (AuxSlotReadout) through the real `load_adapter` (no `--mock-model`) in bf16."""
+    from PIL import Image
+
+    from spatial_v2.config import SpatialV2UnifiedConfig
+    from spatial_v2.stage2_model import SpatialV2Stage2Model
+    from spatial_v2.train_stage2 import export_consolidated_bundle
+
+    torch.manual_seed(7)
+    cfg = SpatialV2UnifiedConfig.spatial_v2_v1(vla_head_mode="none", tiny=True, use_aux_slot_readout=True)
+    m = SpatialV2Stage2Model.from_unified_config(cfg, gradient_checkpointing=False, freeze_qwen_vision=True)
+    bundle = tmp_path / "bundle"
+    export_consolidated_bundle(bundle_dir=bundle, model=m)
+    del m
+    info = E.verify_sealed_bundle(bundle)
+    assert info["da3_metric_exported"] is False
+
+    scene = "abcdef0123456789"
+    frames = tmp_path / "media" / "frames" / scene
+    frames.mkdir(parents=True)
+    for i in range(40):
+        Image.fromarray(np.full((64, 96, 3), (i * 6) % 255, dtype=np.uint8)).save(frames / f"{scene}_{i:06d}.png")
+    data = tmp_path / "bench7"
+    write_jsonl(data / "dsi.jsonl", [_dsi_row("std", scene=scene)])
+    monkeypatch.setattr(E, "load_eval_tokenizer", lambda *a, **k: _DecodeTok())
+
+    args = E.build_parser().parse_args([
+        "run", "--bundle-dir", str(bundle), "--benchmarks", "dsi", "--data-root", str(data),
+        "--media-root", str(tmp_path / "media"), "--num-views", "4", "--out-dir", str(tmp_path / "out"),
+        "--shard-idx", "0", "--num-shards", "1", "--device", "cpu", "--dtype", "bf16", "--max-new-tokens", "2",
+        "--input-builder", "spatial_v2.stage3_data:build_zero_tool_eval_inputs", "--allow-count-mismatch",
+    ])
+    adapter = E.load_adapter(args, info)
+    assert not adapter.is_mock and adapter.model.aux_slot_readout is not None
+    cnt, names = adapter.model.verify_fp32_deltanet(expected_count=None)
+    assert cnt == len(names) == 72  # second value is the protected-name list, never a violation list
+    assert all(p.dtype == torch.bfloat16 for p in adapter.model.aux_slot_readout.parameters())
+    items = E.load_items(data / "dsi.jsonl")
+    rows = E.evaluate_items(adapter, items)
+    assert len(rows) == 1 and rows[0]["pred_text"] == "A" and rows[0]["score"] == 1.0
+
+    rec = E.cmd_run(args)  # full CLI path: verify -> collect -> preflight -> load_adapter -> eval -> receipt
+    assert rec["model_source"] == "bundle" and rec["n_shard_items"] == 1

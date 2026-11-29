@@ -2389,6 +2389,18 @@ class SpatialV2Stage2Model(nn.Module):
         return self.enforce_gated_deltanet_fp32()
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):  # type: ignore[override]
+        self.attach_heads_for_state_dict(state_dict)
+        # P0.3: Promote protected target params to fp32 BEFORE copy_ so fp32 checkpoint values NEVER truncate!
+        self.enforce_gated_deltanet_fp32()
+        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self.enforce_gated_deltanet_fp32()
+        return res
+
+    def attach_heads_for_state_dict(self, state_dict) -> None:
+        """Attach the optional heads a cold-reload `state_dict` carries so a strict load finds their keys.
+
+        Idempotent. `cold_load_consolidated_bundle` calls it before its dtype cast so the heads take the load dtype.
+        """
         # Auto-attach CanonicalContactHead during cold-reload (`skip_pretrained_load=True`) when loading
         # a bundle that contains `qwen_oft_head.canonical_contact.*` tensors (e.g. cold_load_consolidated_bundle).
         if (
@@ -2405,11 +2417,6 @@ class SpatialV2Stage2Model(nn.Module):
             aux_hidden_key = "aux_slot_readout.heads.chiral.0.weight"
             if aux_hidden_key in state_dict:
                 self.enable_aux_slot_readout(hidden=int(state_dict[aux_hidden_key].shape[0]))
-        # P0.3: Promote protected target params to fp32 BEFORE copy_ so fp32 checkpoint values NEVER truncate!
-        self.enforce_gated_deltanet_fp32()
-        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        self.enforce_gated_deltanet_fp32()
-        return res
 
     def _build_aux_slot_readout(self, device: Optional[torch.device] = None) -> AuxSlotReadout:
         if not self.use_geo_slots:

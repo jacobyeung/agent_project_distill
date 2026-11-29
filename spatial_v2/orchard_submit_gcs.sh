@@ -7,7 +7,8 @@
 # or full /home can never kill the job at start. The wrapped job (all on the compute node):
 #   1. copies /project/community/jjyeung/gcloud (read-only) -> /tmp/orch_<job>/gcloud_cfg
 #      and exports CLOUDSDK_CONFIG there,
-#   2. starts a 60 s live-log mirror to ${GCS_LIVE_LOG_URI}/job_<job>.{out,err},
+#   2. starts a 60 s live-log mirror to ${GCS_LIVE_LOG_URI}/job_<job>.{out,err} (read through
+#      /proc/<job shell pid>/fd/{1,2}: the job's private /tmp hides the host-side --output file),
 #   3. downloads GCS_CODE_TAR (+ .sha256, verified) to /tmp and extracts it,
 #   4. exec's the launcher (which replaces the mirror and flushes a final time on EXIT).
 #
@@ -19,7 +20,8 @@
 # Env:
 #   GCS_CODE_TAR        code tar (default per launcher, see below)
 #   GCS_EXTRA_CODE_TAR  second code tar extracted into the same root (default: stage-2 code tar
-#                       for nav_s2, which imports spatial_v2 as a sibling directory)
+#                       for nav_s2 and stage-3 code tar for vla_libero_s2, which both import
+#                       spatial_v2 as a sibling directory)
 #   GCS_LIVE_LOG_URI    live-log prefix (default gs://cmu-gpucloud-jjyeung/orchard_live_logs/<launcher>)
 #   SBATCH_EXTRA        extra sbatch flags, e.g. "-J my_name --nodelist=..."
 #   ORCH_SUBMIT_DRY_RUN=1  print the sbatch command and exit (never submits)
@@ -41,7 +43,7 @@ case "${LAUNCHER_KEY}" in
   stage2)        REL="spatial_v2/orchard_stage2_launch.sh";            LOGNAME_="a15_cot_aps2v2"; TAR="${S2_TAR}";  RES="--gpus-per-node=4 --cpus-per-task=32 --time=18:00:00";;
   stage3)        REL="spatial_v2/orchard_stage3_launch.sh";            LOGNAME_="a15_s3_v11";     TAR="${S3_TAR}";  RES="--gpus-per-node=4 --cpus-per-task=32 --time=18:00:00";;
   eval_qa)       REL="spatial_v2/orchard_eval_qa_launch.sh";           LOGNAME_="a15_s3_eval7";   TAR="${S3_TAR}";  RES="--gpus-per-node=4 --cpus-per-task=32 --time=12:00:00";;
-  vla_libero_s2) REL="work_vla_libero_s2/orchard_vla_libero_s2_launch.sh"; LOGNAME_="a15_cot_apvla2"; TAR="${VLA_TAR}"; RES="--gpus-per-node=4 --cpus-per-task=32 --time=18:00:00";;
+  vla_libero_s2) REL="work_vla_libero_s2/orchard_vla_libero_s2_launch.sh"; LOGNAME_="a15_cot_apvla2"; TAR="${VLA_TAR}"; RES="--gpus-per-node=4 --cpus-per-task=32 --time=18:00:00"; EXTRA_TAR_DEFAULT="${S3_TAR}";;
   nav_s2)        REL="work_nav_e2e_vla/orchard_nav_s2_launch.sh";      LOGNAME_="a15_cot_apnav2"; TAR="${NAV_TAR}"; RES="--account=mt01 --gres=gpu:4 --cpus-per-task=64 --time=1-00:00:00 --no-requeue"; EXTRA_TAR_DEFAULT="${S2_TAR}";;
   train_nav)     REL="work_nav_e2e_vla/orchard_train_nav_vla.sh";      LOGNAME_="a15_cot_apnav";  TAR="${NAV_TAR}"; RES="--account=mt01 --gres=gpu:4 --cpus-per-task=64 --time=1-00:00:00 --no-requeue";;
   *) echo "FATAL: unknown launcher '${LAUNCHER_KEY}'" >&2; exit 2;;
@@ -63,9 +65,22 @@ mkdir -p "${CLOUDSDK_CONFIG}"
 cp -r /project/community/jjyeung/gcloud/. "${CLOUDSDK_CONFIG}/"
 export ORCH_LOG_OUT="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.out"
 export ORCH_LOG_ERR="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.err"
+# Slurm job_container: the job's private /tmp hides the host-side --output file, so read this shell's own
+# stdout/stderr through /proc/$$/fd/{1,2}. `exec` below keeps the PID, so the launcher reuses ORCH_MAIN_PID.
+export ORCH_MAIN_PID=$$
+snap() {
+  local src="/proc/${ORCH_MAIN_PID}/fd/$1"
+  { [ -f "${src}" ] && [ -r "${src}" ]; } || src="$2"
+  { [ -f "${src}" ] && [ -r "${src}" ] && [ -s "${src}" ]; } || return 1
+  cat "${src}" >"$3" 2>/dev/null
+}
 flush() {
-  gcloud storage cp "${ORCH_LOG_OUT}" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.out" >/dev/null 2>&1 || true
-  gcloud storage cp "${ORCH_LOG_ERR}" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.err" >/dev/null 2>&1 || true
+  if snap 1 "${ORCH_LOG_OUT}" "${W}/_mirror.out"; then
+    gcloud storage cp "${W}/_mirror.out" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.out" >/dev/null 2>&1 || true
+  fi
+  if snap 2 "${ORCH_LOG_ERR}" "${W}/_mirror.err"; then
+    gcloud storage cp "${W}/_mirror.err" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.err" >/dev/null 2>&1 || true
+  fi
 }
 ( while true; do sleep 60; flush; done ) >/dev/null 2>&1 &
 export ORCH_MIRROR_PID=$!

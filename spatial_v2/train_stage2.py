@@ -770,17 +770,22 @@ def cold_load_consolidated_bundle(
         forbidden = [k for k in sd.keys() if "da3_metric" in k]
         if forbidden:
             raise RuntimeError(f"Consolidated bundle contains forbidden da3_metric weights: {forbidden[:5]}")
+        if dtype is not None:
+            # Cast BEFORE the load: `load_state_dict` copies into each parameter's existing dtype, so the FP32
+            # GatedDeltaNet / rotary / geometry tensors and `log_gamma_donor` take the bundle values bit-exactly
+            # while every other tensor takes `dtype`. A cast after the load would round FP32 values through
+            # `dtype`. Optional heads (AuxSlotReadout, CanonicalContactHead) attach first so they take `dtype` too.
+            model.attach_heads_for_state_dict(sd)
+            model = model.to(dtype=dtype)
+        if model.scale_donor.log_gamma_donor is not None:
+            model.scale_donor.log_gamma_donor.data = model.scale_donor.log_gamma_donor.data.float()
+        model.enforce_gated_deltanet_fp32()
         model.load_state_dict(sd, strict=True)
         model.optimizer_steps = int(model_cfg.get("optimizer_steps", 0))
         if isinstance(model_cfg.get("trained_subsystems"), dict):
             model.trained_subsystems = {k: bool(v) for k, v in model_cfg["trained_subsystems"].items()}
 
-        if dtype is not None:
-            model = model.to(device=device, dtype=dtype)
-        else:
-            model = model.to(device=device)
-        if model.scale_donor.log_gamma_donor is not None:
-            model.scale_donor.log_gamma_donor.data = model.scale_donor.log_gamma_donor.data.float()
+        model = model.to(device=device)  # device only: the dtype cast ran before the load
         model.enforce_gated_deltanet_fp32()
 
         expected_fp32_count = int(manifest.get("gated_deltanet_fp32_count", 72))

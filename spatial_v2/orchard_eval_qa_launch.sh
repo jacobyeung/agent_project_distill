@@ -25,7 +25,11 @@
 #               GCS_MANIFESTS_URI (stage3_eval_v1/manifests), GCS_MEDIA_URI (stage3_eval_v1/media),
 #               GCS_DSI_VIDEOS_TAR (DSI-Bench clips; dsi_frames.tar covers 8 of 922 clips),
 #               GCS_LINEAGE_EXCLUSIONS_URI (required for resti_clean), TOKENIZER_PATH,
-#               GCS_OUT_URI, INPUT_BUILDER, MAX_NEW_TOKENS, DTYPE, NUM_VIEWS.
+#               GCS_OUT_URI, INPUT_BUILDER, MAX_NEW_TOKENS, DTYPE, NUM_VIEWS,
+#               SHARD_STAGGER_S (default 15 s between shard starts), EVAL_EXTRA_ARGS (passed to every
+#               shard, e.g. "--allow-count-mismatch").
+# Shard logs upload on every exit to ${GCS_LIVE_LOG_URI}/job_<job>_shard_logs.tar and, on failure,
+# to ${GCS_OUT_URI}/fail_logs/job_<job>_shard_logs.tar.
 # Media layout under ${MEDIA_DIR}: vsibench_videos/ (vsi5130, vsti450), 32_frame/ (revsi999),
 # frames/ + DSI-Bench/videos/ (dsi), videos_* (resti_clean). Every shard resolves all of its
 # items' media before loading the model and fails closed on any missing clip.
@@ -110,26 +114,59 @@ export PYTHONUNBUFFERED=1
 # Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
 ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_s3_eval7_${SLURM_JOB_ID:-local}.out}"
 ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_s3_eval7_${SLURM_JOB_ID:-local}.err}"
+# Slurm `job_container` gives each job a private /tmp, so the host-side `--output=/tmp/<name>_<job>.out` file is
+# invisible inside the job. Read the job's own stdout/stderr through /proc/<main pid>/fd/{1,2} instead (`exec`
+# keeps the PID, so the submit helper's PID stays valid here), falling back to ORCH_LOG_OUT/ORCH_LOG_ERR, and
+# upload a regular-file snapshot staged under ORCH_MIRROR_DIR.
+ORCH_MAIN_PID="${ORCH_MAIN_PID:-$$}"
+ORCH_MIRROR_DIR="${ORCH_MIRROR_DIR:-${WORK_ROOT}}"
+orch_log_snapshot() {
+  local fd="$1" fallback="$2" dest="$3" src
+  src="/proc/${ORCH_MAIN_PID}/fd/${fd}"
+  { [ -f "${src}" ] && [ -r "${src}" ]; } || src="${fallback}"
+  { [ -n "${src}" ] && [ -f "${src}" ] && [ -r "${src}" ] && [ -s "${src}" ]; } || return 1
+  mkdir -p "${dest%/*}" 2>/dev/null || return 1
+  cat "${src}" >"${dest}" 2>/dev/null
+}
 orch_log_flush() {
   [ -n "${GCS_LIVE_LOG_URI:-}" ] || return 0
   local base="${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID:-local}"
-  if [ -f "${ORCH_LOG_OUT}" ]; then gcloud storage cp "${ORCH_LOG_OUT}" "${base}.out" >/dev/null 2>&1 || true; fi
-  if [ -f "${ORCH_LOG_ERR}" ]; then gcloud storage cp "${ORCH_LOG_ERR}" "${base}.err" >/dev/null 2>&1 || true; fi
+  if orch_log_snapshot 1 "${ORCH_LOG_OUT}" "${ORCH_MIRROR_DIR}/_mirror.out"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.out" "${base}.out" >/dev/null 2>&1 || true
+  fi
+  if orch_log_snapshot 2 "${ORCH_LOG_ERR}" "${ORCH_MIRROR_DIR}/_mirror.err"; then
+    gcloud storage cp "${ORCH_MIRROR_DIR}/_mirror.err" "${base}.err" >/dev/null 2>&1 || true
+  fi
+}
+# Shard logs (per-shard tracebacks) leave the node on every exit: tar ${LOG_DIR} and upload it next to the live
+# log, and also under ${GCS_OUT_URI}/fail_logs/ when the job fails.
+orch_upload_shard_logs() {
+  local rc="$1" tarf="${WORK_ROOT}/shard_logs_${SLURM_JOB_ID:-local}.tar"
+  [ -d "${LOG_DIR}" ] && [ -n "$(ls -A "${LOG_DIR}" 2>/dev/null)" ] || return 0
+  command -v gcloud >/dev/null 2>&1 || return 0
+  tar -C "${WORK_ROOT}" -cf "${tarf}" logs 2>/dev/null || return 0
+  if [ -n "${GCS_LIVE_LOG_URI:-}" ]; then
+    gcloud storage cp "${tarf}" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID:-local}_shard_logs.tar" >/dev/null 2>&1 || true
+  fi
+  if [ "${rc}" -ne 0 ] && [ -n "${GCS_OUT_URI:-}" ]; then
+    gcloud storage cp "${tarf}" "${GCS_OUT_URI%/}/fail_logs/job_${SLURM_JOB_ID:-local}_shard_logs.tar" >/dev/null 2>&1 || true
+  fi
 }
 orch_log_exit() {
   local rc=$?
   trap - EXIT
   if [ -n "${ORCH_MIRROR_PID:-}" ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; fi
-  orch_log_flush
+  orch_upload_shard_logs "${rc}"
+  if [ "${ORCH_LOG_MIRROR:-1}" != "0" ]; then orch_log_flush; fi
   exit "${rc}"
 }
 if [ -n "${GCS_LIVE_LOG_URI:-}" ] && [ "${ORCH_LOG_MIRROR:-1}" != "0" ]; then
   if [ -n "${ORCH_MIRROR_PID:-}" ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; fi  # replace the submit helper's loop
   ( while true; do sleep 60; orch_log_flush; done ) >/dev/null 2>&1 &
   ORCH_MIRROR_PID=$!
-  trap orch_log_exit EXIT
-  trap 'exit 143' TERM INT
 fi
+trap orch_log_exit EXIT
+trap 'exit 143' TERM INT
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
@@ -255,6 +292,7 @@ MEDIA_TARS=()
 if has_bench vsi5130 || has_bench vsti450; then MEDIA_TARS+=("vsibench_videos.tar"); fi
 if has_bench revsi999; then MEDIA_TARS+=("revsi_32frame.tar"); fi
 if has_bench resti_clean; then MEDIA_TARS+=("sti_bench_videos.tar"); fi
+if has_bench egoexo4d_2ab; then MEDIA_TARS+=("egoexo4d_2ab_frames.tar"); fi
 if has_bench dsi; then
   MEDIA_TARS+=("dsi_frames.tar")
   gcloud storage ls "${GCS_DSI_VIDEOS_TAR}" >/dev/null 2>&1 || \
@@ -276,10 +314,15 @@ if [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ]; then
 fi
 df -h /tmp
 
-# 2. Shards: one process per GPU
+# 2. Shards: one process per GPU; SHARD_STAGGER_S between starts spreads the cold-load host-RAM peaks
+SHARD_STAGGER_S="${SHARD_STAGGER_S:-15}"
+[[ "${SHARD_STAGGER_S}" =~ ^[0-9]+$ ]] || fatal "SHARD_STAGGER_S must be a non-negative integer"
+EVAL_EXTRA=()
+if [ -n "${EVAL_EXTRA_ARGS:-}" ]; then read -r -a EVAL_EXTRA <<<"${EVAL_EXTRA_ARGS}"; fi  # e.g. --allow-count-mismatch
 cd "${CODE_ROOT}"
 PIDS=()
 for ((i = 0; i < NUM_SHARDS; i++)); do
+  if [ "${i}" -gt 0 ] && [ "${NUM_SHARDS}" -gt 1 ] && [ "${SHARD_STAGGER_S}" -gt 0 ]; then sleep "${SHARD_STAGGER_S}"; fi
   log "Launching shard ${i}/${NUM_SHARDS} on GPU ${i}"
   CUDA_VISIBLE_DEVICES="${i}" "${PYTHON_BIN}" -B -m spatial_v2.eval_7bench_qa run \
     --bundle-dir "${BUNDLE_DIR}" \
@@ -294,6 +337,7 @@ for ((i = 0; i < NUM_SHARDS; i++)); do
     --input-builder "${INPUT_BUILDER}" --log-every 100 \
     ${LINEAGE_ARGS[@]+"${LINEAGE_ARGS[@]}"} \
     ${TOKENIZER_ARGS[@]+"${TOKENIZER_ARGS[@]}"} \
+    ${EVAL_EXTRA[@]+"${EVAL_EXTRA[@]}"} \
     >"${LOG_DIR}/shard${i}.log" 2>&1 &
   PIDS+=("$!")
 done
