@@ -380,10 +380,11 @@ def verify_fsdp2_fp32_policy(module: nn.Module, name: str) -> Dict[str, str]:
     if pg is None:
         raise RuntimeError(f"Expected {name} to own an FSDPParamGroup, got None.")
     mp = pg.mp_policy
-    if mp.param_dtype != torch.float32 or mp.reduce_dtype != torch.float32:
+    # torch 2.6 canonicalizes reduce_dtype==param_dtype to None (None reduces in param_dtype, i.e. FP32).
+    if mp.param_dtype != torch.float32 or mp.reduce_dtype not in (None, torch.float32):
         raise RuntimeError(
             f"FSDP2 FP32 protection violated on {name}: "
-            f"param_dtype={mp.param_dtype}, reduce_dtype={mp.reduce_dtype} (expected float32/float32)"
+            f"param_dtype={mp.param_dtype}, reduce_dtype={mp.reduce_dtype} (expected param float32, reduce float32 or None)"
         )
     return {
         "module": name,

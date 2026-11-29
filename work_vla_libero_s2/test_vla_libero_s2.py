@@ -392,7 +392,7 @@ def _fsdp2_worker(rank: int, world_size: int, port: int, qa_bundle_str: str, out
             assert prot_names == {"canonical_contact.fusion_gate_mlp", "canonical_contact", "geo_to_base"}
             for rec in summary["fsdp_counts"]["vla_fp32_protected_receipts"]:
                 assert rec["param_dtype"] == "torch.float32"
-                assert rec["reduce_dtype"] == "torch.float32"
+                assert rec["reduce_dtype"] in ("torch.float32", "None")
             assert summary["trained_subsystems"]["geo_to_base"] is True
             assert summary["trained_subsystems"]["vla"] is True
             assert summary["trained_subsystems"]["slots"] is True
@@ -989,3 +989,22 @@ def test_pose_free_inference_and_eval_bridge_latency_and_holm_ci(tmp_path: Path)
     assert cmp_out["holm_family"]["B1"]["holm_p"] < 0.05
     assert cmp_out["holm_family"]["B0"]["diff_points"] > 40.0
     assert cmp_out["holm_family"]["B1"]["diff_points"] > 15.0
+
+
+def test_verify_fsdp2_fp32_policy_accepts_none_reduce_dtype_rejects_low_precision(monkeypatch):
+    from types import SimpleNamespace
+
+    from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+
+    def run(param_dtype, reduce_dtype):
+        mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)
+        fake = SimpleNamespace(_fsdp_param_group=SimpleNamespace(mp_policy=mp_policy))
+        monkeypatch.setattr(fully_shard, "state", lambda module: fake, raising=False)
+        return g2b_mod.verify_fsdp2_fp32_policy(torch.nn.Linear(1, 1), "m")
+
+    assert run(torch.float32, None)["module"] == "m"
+    assert run(torch.float32, torch.float32)["module"] == "m"
+    for p_dt, r_dt in [(torch.float32, torch.bfloat16), (torch.float32, torch.float16),
+                       (torch.bfloat16, torch.float32), (torch.bfloat16, None)]:
+        with pytest.raises(RuntimeError, match="FP32 protection violated"):
+            run(p_dt, r_dt)

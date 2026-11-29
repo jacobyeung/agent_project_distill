@@ -1,0 +1,11 @@
+# receipt: fix_vla_fsdp2_torch26 (2026-11-29)
+- Fix: `work_vla_libero_s2/geo_to_base.py:384` now accepts `reduce_dtype in (None, torch.float32)` with `param_dtype == float32`. bf16/fp16 still raise.
+- Test update: `test_vla_libero_s2.py:395` accepts the receipt value "torch.float32" or "None".
+- New test: `test_verify_fsdp2_fp32_policy_accepts_none_reduce_dtype_rejects_low_precision` (about line 994), using a real `MixedPrecisionPolicy` under a monkeypatched `fully_shard.state`.
+- Pytest on trinity-2-28 (CPU, `CUDA_VISIBLE_DEVICES=""`): p1cpu (5.12.1) 8 passed; tf530 (5.3.0) 8 passed. The env python is `/scratch/jjyeung/envs/p1cpu`; its torch version was not checked, so it may not be 2.6. Logs: /scratch/jjyeung/fix_vla_fsdp2_20261129/{p1cpu,tf530}.log.
+- md5 matches on 2-28: geo_to_base 3ad1c084..., test ee2cb25d...
+- Audit: `reduce_dtype` appears nowhere else in `work_vla_libero_s2` as an assertion. `train_spatial_v2_libero.py:441` only constructs the policy. `work_nav_e2e_vla` has only comments (`train_nav_vla.py:99,803`), no check. Static grep found no `register_dataclass`, `create_causal_mask`, `cache_position`, `set_state_dict` or `forkserver` use in these files. `get_model_state_dict(full_state_dict=True, cpu_offload=True)` exists in torch 2.6. No other change was made. The tests did not run on torch 2.6 with real GPUs.
+- Tar: `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/vla_libero_s2_code_v1.tar.zst`, previous copy kept as `*.prev_m5` (+ `.sha256.prev_m5`). The 6 members are unchanged except for the 2 edited files.
+- GCS: gs://cmu-gpucloud-jjyeung/vla_libero/code/vla_libero_s2_code_v1.tar.zst (+ .sha256) uploaded. Remote 53656 bytes, sha256 fa17034e962f2113bf9e1b3f1c57b71cd6ffaca02cd8a8934d22f39ba5580504 (verified).
+- Untouched: `spatial_v2/`, `spatial_v2_code_*`, Orchard, Git, deletions.
+- Caveat: the old tar's hash is not in the launch script; resubmit with a new RUN_ID.
