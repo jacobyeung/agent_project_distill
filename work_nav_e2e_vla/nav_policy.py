@@ -17,6 +17,7 @@ Design guarantees:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import shutil
@@ -38,6 +39,47 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import (
     Qwen3_5VisionConfig,
 )
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+
+# transformers 5.3 requires `cache_position` in `create_causal_mask` / `_update_linear_attn_mask`;
+# transformers >= 5.12 removed it. These helpers dispatch on the live signature (same as spatial_v2/stage2_model.py).
+_CREATE_CAUSAL_MASK_NEEDS_CACHE_POS: Optional[bool] = None
+_LINEAR_ATTN_MASK_TAKES_CACHE_POS: Dict[type, bool] = {}
+_DECODER_LAYER_TAKES_CACHE_POS: Dict[type, bool] = {}
+
+
+def _create_causal_mask_compat(*, config, inputs_embeds, attention_mask, cache_position, position_ids, past_key_values=None):
+    global _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS
+    if _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS is None:
+        _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS = "cache_position" in inspect.signature(create_causal_mask).parameters
+    kwargs = {
+        "config": config,
+        "inputs_embeds": inputs_embeds,
+        "attention_mask": attention_mask,
+        "past_key_values": past_key_values,
+        "position_ids": position_ids,
+    }
+    if _CREATE_CAUSAL_MASK_NEEDS_CACHE_POS:
+        kwargs["cache_position"] = cache_position
+    return create_causal_mask(**kwargs)
+
+
+def _update_linear_attn_mask_compat(text_model: nn.Module, attention_mask, cache_position):
+    cls = type(text_model)
+    takes = _LINEAR_ATTN_MASK_TAKES_CACHE_POS.get(cls)
+    if takes is None:
+        takes = "cache_position" in inspect.signature(text_model._update_linear_attn_mask).parameters
+        _LINEAR_ATTN_MASK_TAKES_CACHE_POS[cls] = takes
+    return text_model._update_linear_attn_mask(attention_mask, cache_position if takes else None)
+
+
+def _decoder_layer_takes_cache_pos(layer: nn.Module) -> bool:
+    cls = type(layer)
+    takes = _DECODER_LAYER_TAKES_CACHE_POS.get(cls)
+    if takes is None:
+        takes = "cache_position" in inspect.signature(layer.forward).parameters
+        _DECODER_LAYER_TAKES_CACHE_POS[cls] = takes
+    return takes
 
 from nav_dataset import AUX_POLAR_DIM, NUM_ACTIONS, PROPRIO_DIM, select_causal_history_indices
 
@@ -123,7 +165,8 @@ def build_tiny_qwen35_config() -> Qwen3_5Config:
         out_hidden_size=128,
         num_position_embeddings=2304,
     )
-    return Qwen3_5Config(text_config=tcfg, vision_config=vcfg)
+    # `.to_dict()`: transformers 5.3 silently drops sub-config objects (only dicts or None are assigned).
+    return Qwen3_5Config(text_config=tcfg.to_dict(), vision_config=vcfg.to_dict())
 
 
 def patchify_qwen35_frames(
@@ -662,14 +705,14 @@ class Qwen35NavPolicy(nn.Module):
         rope_position_ids = position_ids[1:]
 
         attn_mask_int = attention_mask.to(dtype=torch.long)
-        causal_mask = create_causal_mask(
+        causal_mask = _create_causal_mask_compat(
             config=text_model.config,
             inputs_embeds=inputs_embeds,
             attention_mask=attn_mask_int,
-            past_key_values=None,
+            cache_position=pos_1d,
             position_ids=text_position_ids,
         )
-        linear_attn_mask = text_model._update_linear_attn_mask(attn_mask_int, None)
+        linear_attn_mask = _update_linear_attn_mask_compat(text_model, attn_mask_int, pos_1d)
         position_embeddings = text_model.rotary_emb(inputs_embeds, rope_position_ids)
 
         max_tap = max(self.cfg.tap_layers) if self.cfg.stop_at_max_tap else len(text_model.layers)
@@ -683,14 +726,18 @@ class Qwen35NavPolicy(nn.Module):
             decoder_layer = text_model.layers[i]
             layer_type = text_model.config.layer_types[i]
             layer_mask = linear_attn_mask if layer_type == "linear_attention" else causal_mask
-            hidden_states = decoder_layer(
-                hidden_states,
-                position_embeddings=position_embeddings,
-                attention_mask=layer_mask,
-                position_ids=text_position_ids,
-                past_key_values=None,
-                use_cache=False,
-            )
+            dl_kwargs = {
+                "position_embeddings": position_embeddings,
+                "attention_mask": layer_mask,
+                "position_ids": text_position_ids,
+                "past_key_values": None,
+                "use_cache": False,
+            }
+            if _decoder_layer_takes_cache_pos(decoder_layer):
+                dl_kwargs["cache_position"] = pos_1d
+            hidden_states = decoder_layer(hidden_states, **dl_kwargs)
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[0]
             lid = i + 1
             if slot_cross_attns is not None and geo_slots is not None and str(lid) in slot_cross_attns:
                 hidden_states = slot_cross_attns[str(lid)](hidden_states, geo_slots)
