@@ -9,7 +9,8 @@
 #      and exports CLOUDSDK_CONFIG there,
 #   2. starts a 60 s live-log mirror to ${GCS_LIVE_LOG_URI}/job_<job>.{out,err} (read through
 #      /proc/<job shell pid>/fd/{1,2}: the job's private /tmp hides the host-side --output file),
-#   3. downloads GCS_CODE_TAR (+ .sha256, verified) to /tmp and extracts it,
+#   3. downloads GCS_CODE_TAR (+ .sha256, verified) to /tmp, extracts it, and exports
+#      CODE_ROOT=<extracted root holding spatial_v2/> so launchers reuse the verified tree,
 #   4. exec's the launcher (which replaces the mirror and flushes a final time on EXIT).
 #
 # Usage:
@@ -100,6 +101,14 @@ fetch_extract() {
 fetch_extract "${GCS_CODE_TAR}"
 if [ -n "${GCS_EXTRA_CODE_TAR:-}" ]; then fetch_extract "${GCS_EXTRA_CODE_TAR}"; fi
 [ -f "${W}/code/${ORCH_REL}" ] || { echo "FATAL: ${ORCH_REL} not in ${GCS_CODE_TAR}" >&2; exit 1; }
+# Hand the SHA-256-verified extracted tree to the launcher so it never re-downloads unverified code.
+if [ -d "${W}/code/spatial_v2" ]; then
+  export CODE_ROOT="${W}/code"
+else
+  S2_PKG="$(find "${W}/code" -mindepth 2 -maxdepth 3 -type d -name spatial_v2 | head -n 1 || true)"
+  if [ -n "${S2_PKG}" ]; then export CODE_ROOT="$(dirname "${S2_PKG}")"; fi
+fi
+echo "[orch_submit] verified code at ${W}/code; CODE_ROOT=${CODE_ROOT:-<unset>}"
 trap - EXIT
 exec bash "${W}/code/${ORCH_REL}" "$@"
 PAYLOAD_EOF

@@ -121,19 +121,6 @@ extract_archive() {
   fi
 }
 
-# 0. Output-target guards: never write into Stage-2 data/bundle prefixes; never clobber a sealed Stage-3 bundle.
-case "${GCS_BUCKET_PREFIX}" in
-  *stage2_data_v1*|*s2_v11_final*)
-    echo "FATAL: GCS_BUCKET_PREFIX=${GCS_BUCKET_PREFIX} points at Stage-2 artifacts; refusing." >&2; exit 1 ;;
-esac
-if [ "${ALLOW_UNPINNED_PARENT:-0}" != "1" ] && [[ ! "${EXPECTED_S2_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
-  echo "FATAL: EXPECTED_S2_BUNDLE_SHA256 must be the 64-hex Stage-2 parent weights SHA-256 (or ALLOW_UNPINNED_PARENT=1)." >&2; exit 1
-fi
-case "${GCS_CODE_TAR}" in
-  */spatial_v2_code_v11.tar.zst)
-    echo "FATAL: GCS_CODE_TAR is the Stage-2 archive; Stage-3 requires spatial_v2_code_s3_v11.tar.zst" >&2; exit 1 ;;
-esac
-
 # 1. Caches & tmp strictly node-local
 export TMPDIR="${CACHE_ROOT}/tmp"
 export XDG_CACHE_HOME="${CACHE_ROOT}/xdg"
@@ -199,6 +186,19 @@ if [ -n "${GCS_LIVE_LOG_URI:-}" ] && [ "${ORCH_LOG_MIRROR:-1}" != "0" ]; then
   trap orch_log_exit EXIT
   trap 'exit 143' TERM INT
 fi
+# 0. Output-target guards (after the EXIT trap so every FATAL reaches GCS_LIVE_LOG_URI): never write into Stage-2 data/bundle prefixes; never clobber a sealed Stage-3 bundle.
+case "${GCS_BUCKET_PREFIX}" in
+  *stage2_data_v1*|*s2_v11_final*)
+    echo "FATAL: GCS_BUCKET_PREFIX=${GCS_BUCKET_PREFIX} points at Stage-2 artifacts; refusing." >&2; exit 1 ;;
+esac
+if [ "${ALLOW_UNPINNED_PARENT:-0}" != "1" ] && [[ ! "${EXPECTED_S2_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "FATAL: EXPECTED_S2_BUNDLE_SHA256 must be the 64-hex Stage-2 parent weights SHA-256 (or ALLOW_UNPINNED_PARENT=1)." >&2; exit 1
+fi
+case "${GCS_CODE_TAR}" in
+  */spatial_v2_code_v11.tar.zst)
+    echo "FATAL: GCS_CODE_TAR is the Stage-2 archive; Stage-3 requires spatial_v2_code_s3_v11.tar.zst" >&2; exit 1 ;;
+esac
+
 export TOKENIZERS_PARALLELISM=false
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 export PYTHONUNBUFFERED=1

@@ -50,6 +50,7 @@ from nav_policy import (
     NavPolicyConfig,
     Qwen35NavPolicy,
     load_nav_policy_bundle,
+    resolve_spatial_v2_tokenizer_dir,
 )
 from train_nav_vla import (
     _build_qwen35_from_state_dict,
@@ -523,6 +524,68 @@ def test_exclude_scenes_filters_nav_dataset_and_recovery_shards() -> None:
         load_action_labels=True,
     )
     assert {ep["scene"] for ep in ds_all.episodes} == set(all_scenes)
+
+
+def _tiny_cpu_policy() -> Qwen35NavPolicy:
+    torch.manual_seed(11)
+    cfg = NavPolicyConfig(backbone_type="qwen35", arm_name="N0", init_ckpt="", tap_layers=DEFAULT_TAP_LAYERS,
+                          head_dim=64, head_num_heads=4, head_num_layers=2, image_size=64, history_frames=4, tiny=True)
+    return Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=torch.float32, gradient_checkpointing=False)
+
+
+def _rotary_buffers(policy: nn.Module) -> Dict[str, torch.Tensor]:
+    suffixes = ("rotary_emb.inv_freq", "rotary_pos_emb.inv_freq", "rotary_emb.original_inv_freq",
+                "rotary_pos_emb.original_inv_freq")
+    return {n: b for n, b in policy.named_buffers() if n.endswith(suffixes)}
+
+
+@pytest.mark.parametrize("cast", ["bfloat16", "to_dtype", "to_dtype_positional", "half"])
+def test_qwen35_nav_policy_casts_keep_rotary_inv_freq_and_gdn_fp32(cast: str) -> None:
+    """Carbon P1-8: `.bfloat16()` / `.to(dtype=bf16)` / `.half()` keep rotary `inv_freq` + 72 GDN params exact FP32."""
+    policy = _tiny_cpu_policy()
+    before = {n: b.detach().clone() for n, b in _rotary_buffers(policy).items()}
+    assert any(n.endswith("language_model.rotary_emb.inv_freq") for n in before), sorted(before)
+    assert all(b.dtype == torch.float32 for b in before.values())
+    if cast == "bfloat16":
+        out = policy.bfloat16()
+    elif cast == "to_dtype":
+        out = policy.to(dtype=torch.bfloat16)
+    elif cast == "to_dtype_positional":
+        out = policy.to("cpu", torch.bfloat16)
+    else:
+        out = policy.half()
+    assert out is policy
+    after = _rotary_buffers(policy)
+    assert sorted(after) == sorted(before)
+    for n, b in after.items():
+        assert b.dtype == torch.float32, f"{n} downcast to {b.dtype}"
+        assert torch.equal(b, before[n]), f"{n} lost FP32 precision"
+    # 72 GatedDeltaNet params stay FP32 (conv1d FP32 is an FSDP2 grouping invariant, not a cast invariant).
+    cnt, _ = policy.verify_fp32_deltanet(expected_count=EXPECTED_DELTANET_FP32_COUNT)
+    assert cnt == EXPECTED_DELTANET_FP32_COUNT
+    want = torch.float16 if cast == "half" else torch.bfloat16
+    assert policy.lm.model.language_model.embed_tokens.weight.dtype == want
+
+
+def test_spatial_v2_backbone_uses_cold_loader_and_tokenizer_subdir(tmp_path: Path) -> None:
+    """Carbon P1-7: the `spatial_v2` branch imports a real loader and finds `<bundle>/tokenizer/` (fallback `<bundle>/`)."""
+    import inspect
+
+    import nav_policy as NP
+
+    src = inspect.getsource(NP.Qwen35NavPolicy.from_backbone)
+    assert "cold_load_consolidated_bundle" in src and "load_consolidated_spatial_v2" not in src
+    assert "param_dtype=param_dtype" not in src.split("cold_load_consolidated_bundle(", 1)[1].split(")", 1)[0]
+    ts_src = (WORK_DIR.parent / "spatial_v2" / "train_stage2.py").read_text(encoding="utf-8")
+    assert "def cold_load_consolidated_bundle(" in ts_src and "dtype: Optional[torch.dtype] = None" in ts_src
+    bundle = tmp_path / "bundle"
+    (bundle / "tokenizer").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError, match="missing tokenizer"):
+        resolve_spatial_v2_tokenizer_dir(bundle)
+    (bundle / "tokenizer_config.json").write_text("{}")
+    assert resolve_spatial_v2_tokenizer_dir(bundle) == bundle
+    (bundle / "tokenizer" / "tokenizer.json").write_text("{}")
+    assert resolve_spatial_v2_tokenizer_dir(bundle) == bundle / "tokenizer"
 
 
 def test_orchard_launcher_syntax_and_defaults() -> None:

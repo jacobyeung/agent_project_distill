@@ -2607,3 +2607,46 @@ def test_cold_load_bf16_keeps_fp32_gdn_and_donor_bit_exact() -> None:
     assert got == want, sorted(k for k in set(got) | set(want) if got.get(k) != want.get(k))[:8]
     assert sum(d == torch.bfloat16 for d in got.values()) > 0
     verify_gated_deltanet_fp32(rel, expected_count=72)
+
+
+def _s2_save_barrier_worker(rank: int, world_size: int, port: int, log_dir: str) -> None:
+    import time
+    from types import SimpleNamespace
+
+    import spatial_v2.train_stage2 as TS
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+    try:
+        logp = Path(log_dir)
+        trims: list = []
+        TS._gather_full_state_dict = lambda model, is_dist, sharding: {"w": torch.zeros(4)}
+        TS.collect_fp32_dtype_manifest = lambda model: {}
+        TS._malloc_trim = lambda: trims.append(1) or True
+
+        def _slow_write(path, *a, **k):
+            time.sleep(1.5)
+            path.write_text("ok")
+            (logp / "rank0_write_done.txt").write_text(f"{time.time()}\n")
+
+        TS._write_stage2_payload = _slow_write
+        model = SimpleNamespace(tiny=True, enforce_gated_deltanet_fp32=lambda: None)
+        TS.save_stage2_checkpoint(logp / "step_000001.pt", model, None, 1, SimpleNamespace(), {}, is_dist=True,
+                                  sharding="fsdp2", rank=rank)
+        (logp / f"rank{rank}_returned.txt").write_text(f"{time.time()} {len(trims)}\n")
+        tok = torch.tensor([float(rank + 1)])
+        dist.all_reduce(tok)  # next collective lines up after the save
+        assert float(tok.item()) == 3.0
+    finally:
+        dist.destroy_process_group()
+
+
+def test_s2_save_checkpoint_post_save_barrier_and_heap_release(tmp_path: Path) -> None:
+    """Carbon P1-1: ranks 1..N wait for rank 0's save/upload; rank 0 drops `full_sd`/`payload` and trims the heap."""
+    mp.spawn(_s2_save_barrier_worker, args=(2, _find_free_port(), str(tmp_path)), nprocs=2, join=True)
+    done = float((tmp_path / "rank0_write_done.txt").read_text().split()[0])
+    r1_t, _ = (tmp_path / "rank1_returned.txt").read_text().split()
+    _, r0_trims = (tmp_path / "rank0_returned.txt").read_text().split()
+    assert float(r1_t) >= done, "rank 1 left save_stage2_checkpoint before rank 0 finished writing"
+    assert int(r0_trims) >= 1 and (tmp_path / "step_000001.pt").read_text() == "ok"

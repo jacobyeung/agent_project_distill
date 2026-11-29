@@ -807,6 +807,20 @@ def cold_load_consolidated_bundle(
     return model, {"model_config": model_cfg, "dtype_manifest": manifest, "verified_fp32_count": actual_count}
 
 
+_SAVE_BARRIER_GROUP: Optional[object] = None
+
+
+def _post_save_barrier() -> None:
+    """All ranks wait for rank 0's gather/serialize/upload on a long-timeout CPU (gloo) group, never the NCCL watchdog."""
+    global _SAVE_BARRIER_GROUP
+    if _SAVE_BARRIER_GROUP is None:
+        from datetime import timedelta
+
+        timeout_s = float(os.environ.get("STAGE2_SAVE_BARRIER_TIMEOUT_S", "7200"))
+        _SAVE_BARRIER_GROUP = dist.new_group(backend="gloo", timeout=timedelta(seconds=timeout_s))
+    dist.barrier(group=_SAVE_BARRIER_GROUP)
+
+
 def save_stage2_checkpoint(
     path: Path,
     model: SpatialV2Stage2Model,
@@ -835,7 +849,37 @@ def save_stage2_checkpoint(
         )
 
     if is_dist and rank != 0:
+        del full_sd, full_opt_sd
+        gc.collect()
+        _post_save_barrier()
         return
+    try:
+        _write_stage2_payload(path, model, optimizer, step, args, metrics, gcs_sync_uri, is_dist, sharding,
+                              fp32_manifest, full_sd, save_full, full_opt_sd)
+    finally:
+        del full_sd, full_opt_sd
+        gc.collect()
+        _malloc_trim()
+        if is_dist:
+            _post_save_barrier()
+
+
+def _write_stage2_payload(
+    path: Path,
+    model: SpatialV2Stage2Model,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    args: argparse.Namespace,
+    metrics: Dict[str, object],
+    gcs_sync_uri: Optional[str],
+    is_dist: bool,
+    sharding: str,
+    fp32_manifest: Dict[str, str],
+    full_sd: Dict[str, torch.Tensor],
+    save_full: bool,
+    full_opt_sd: Optional[Dict[str, object]],
+) -> None:
+    """Rank-0 payload serialization + optional GCS sync; drops `payload` and returns its heap before returning."""
 
     def _sub_sd(prefix: str) -> Dict[str, torch.Tensor]:
         p = prefix + "."
@@ -894,8 +938,13 @@ def save_stage2_checkpoint(
             payload["optimizer_state_saved"] = False
     else:
         payload["optimizer_state_saved"] = False
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    finally:
+        del payload
+        gc.collect()
+        _malloc_trim()
     if gcs_sync_uri:
         sync_checkpoint_to_gcs(path, gcs_sync_uri)
 

@@ -59,7 +59,10 @@ ORCHARD_PROJECT="${ORCHARD_PROJECT:-/project/community/jjyeung/45e92888780e}"
 E_SV="${E_SV:-${ORCHARD_PROJECT}/envs/e_sv}"
 PYTHON_BIN="${PYTHON_BIN:-${E_SV}/bin/python}"
 E_LB="${E_LB:-${ORCHARD_PROJECT}/envs/e_lb}"
-EVAL_PYTHON_BIN="${EVAL_PYTHON_BIN:-${PYTHON_BIN}}"
+# Closed-loop rollouts default to e_lb (Orchard's MuJoCo LIBERO env); fall back to the training interpreter.
+if [ -z "${EVAL_PYTHON_BIN:-}" ]; then
+  if [ -x "${E_LB}/bin/python" ]; then EVAL_PYTHON_BIN="${E_LB}/bin/python"; else EVAL_PYTHON_BIN="${PYTHON_BIN}"; fi
+fi
 export E_SV E_LB
 ORCHARD_LIBERO_ROOT="${ORCHARD_LIBERO_ROOT:-${ORCHARD_PROJECT}}"
 GCS_DATA_BASE="${GCS_DATA_BASE:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1}"
@@ -102,6 +105,7 @@ fi
 # Cap glibc arenas (bounds per-thread retained heap) and flush stdout per line for crash forensics.
 export MALLOC_ARENA_MAX=2
 export PYTHONUNBUFFERED=1
+export PYTHONDONTWRITEBYTECODE=1  # never write __pycache__ next to code (may sit on full /project)
 # Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
 ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_cot_apvla2_${SLURM_JOB_ID:-local}.out}"
 ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_cot_apvla2_${SLURM_JOB_ID:-local}.err}"
@@ -258,6 +262,35 @@ print(f'[preflight] subset {sj.name}: {len(eps)} episodes present in {root}')
 " "${SUBSET_JSON}" "${LIBERO_DATA_DIR}" || fatal "LIBERO subset preflight failed"
 fi
 
+# 4b. LIBERO config on node-local /tmp, one per installation (`libero` reads LIBERO_CONFIG_PATH/config.yaml and
+#     otherwise prompts + writes ~/.libero on full /home, or reuses one static suite path for both cells).
+#     Copy Orchard's read-only cfg/{libero,plus}/config.yaml; generate one pointing at the cell root if absent.
+prepare_libero_cfg() {
+  local kind="$1" cell_root="$2" src="$3" dest="${WORK_ROOT}/libero_cfg_$1"
+  mkdir -p "${dest}"
+  if [ -r "${src}" ]; then
+    cp "${src}" "${dest}/config.yaml"
+  elif [ -n "${cell_root}" ] && [ -d "${cell_root}/libero/libero" ]; then
+    local br="${cell_root}/libero/libero"
+    printf 'benchmark_root: %s\nbddl_files: %s\ninit_states: %s\ndatasets: %s\nassets: %s\n' \
+      "${br}" "${br}/bddl_files" "${br}/init_files" "${cell_root}/libero/datasets" "${br}/assets" >"${dest}/config.yaml"
+  else
+    : >"${dest}/config.yaml"
+    echo "[$(date -u +%FT%TZ)] WARN: no LIBERO ${kind} config source (${src}) or cell root; ${dest}/config.yaml is empty" >&2
+    return 0
+  fi
+  grep -q '^bddl_files:' "${dest}/config.yaml" && grep -q '^init_states:' "${dest}/config.yaml" \
+    || fatal "LIBERO ${kind} config ${dest}/config.yaml lacks bddl_files/init_states"
+  echo "[$(date -u +%FT%TZ)] LIBERO ${kind} config -> ${dest}/config.yaml (from ${src})"
+  sed 's/^/    /' "${dest}/config.yaml"
+}
+LIBERO_CFG_MASTER_SRC="${LIBERO_CFG_MASTER_SRC:-${ORCHARD_LIBERO_ROOT}/cfg/libero/config.yaml}"
+LIBERO_CFG_PLUS_SRC="${LIBERO_CFG_PLUS_SRC:-${ORCHARD_LIBERO_ROOT}/cfg/plus/config.yaml}"
+prepare_libero_cfg master "${LIBERO_MASTER_ROOT:-}" "${LIBERO_CFG_MASTER_SRC}"
+prepare_libero_cfg plus "${LIBERO_PLUS_ROOT:-}" "${LIBERO_CFG_PLUS_SRC}"
+export LIBERO_CONFIG_PATH="${WORK_ROOT}/libero_cfg_master"  # per-cell override below; never ~/.libero
+echo "[$(date -u +%FT%TZ)] EVAL_PYTHON_BIN=${EVAL_PYTHON_BIN} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH}"
+
 # 5. Build fail-closed training arguments
 TRAIN_ARGS=(
   --out-dir "${OUT_DIR}"
@@ -346,16 +379,21 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
       [ -z "${cell}" ] && continue
       if [[ "${cell}" == plus_camera:* ]]; then
         CELL_ROOT="${LIBERO_PLUS_ROOT:-}"
+        CELL_CFG="${WORK_ROOT}/libero_cfg_plus"
       else
         CELL_ROOT="${LIBERO_MASTER_ROOT:-}"
+        CELL_CFG="${WORK_ROOT}/libero_cfg_master"
       fi
+      [ -s "${CELL_CFG}/config.yaml" ] || fatal "No LIBERO config for cell ${cell} at ${CELL_CFG}/config.yaml"
       CELL_ARGS=("${COMMON_EVAL_ARGS[@]}" --cells "${cell}")
       if [ -n "${CELL_ROOT}" ]; then
         CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}")
         CUDA_VISIBLE_DEVICES=0 PYTHONPATH="${CELL_ROOT}:${PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
-          "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+          LIBERO_CONFIG_PATH="${CELL_CFG}" \
+          "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       else
-        CUDA_VISIBLE_DEVICES=0 "${EVAL_PYTHON_BIN}" "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
+        CUDA_VISIBLE_DEVICES=0 LIBERO_CONFIG_PATH="${CELL_CFG}" \
+          "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
       fi
     done
   else
@@ -364,7 +402,8 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   fi
 
   if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ] && command -v gcloud >/dev/null 2>&1; then
-    gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/eval" || true
+    gcloud storage cp -r "${EVAL_DIR}" "${GCS_OUT_PREFIX}/eval" || fatal "Eval upload to ${GCS_OUT_PREFIX}/eval failed"
+    gcloud storage ls "${GCS_OUT_PREFIX}/eval/" >/dev/null || fatal "Eval upload verification failed"
   fi
 fi
 

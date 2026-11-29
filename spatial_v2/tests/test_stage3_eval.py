@@ -641,6 +641,101 @@ def test_media_preflight_and_adapter_forward_real_builder(tmp_path):
     assert rows[0]["media_kind"] == "frames" and rows[0]["applied_transforms"] == []
 
 
+_EGO_ASSETS = Path("/scratch/jjyeung/stage3_eval_assets")
+
+
+def _egoexo_row(take: str = "minnesota_rockclimbing_022_10") -> Dict[str, Any]:
+    """Real `egoexo4d_2ab` row schema (first row of the staged JSONL): 5 synced cameras x 6 times."""
+    cams = ["aria03", "cam01", "cam02", "cam03", "cam04"]
+    idx_t = [(1746, 58.2), (2094, 69.8), (2442, 81.4), (2790, 93.0), (3138, 104.6), (3486, 116.2)]
+    return {"answer_type": "mcq", "benchmark": "egoexo4d_2ab", "category": "2A-4", "gold": "A", "label_set": None,
+            "media": {"cameras": ["aria03", "cam01", "cam04", "cam02", "cam03"], "dataset": "egoexo4d",
+                      "frame_name_fmt": "{camera_id}/f{frame_idx:06d}.jpg",
+                      "frames": [[c, i, t] for c in cams for i, t in idx_t], "frames_dir": f"frames/{take}",
+                      "suite": "2A", "take_name": take, "video_until_s": 116.2},
+            "options": ["A. front-left", "B. front-right", "C. rear-left", "D. rear-right"],
+            "qid": "egoexo4d_2ab:t2a_01ce2f684047", "question": "Facing as the wearer faces at 01:56.2, in which "
+            "horizontal direction is static camera cam04?", "scene_id": "a9898443-2f7f-45f6-ab60-7b1831b71dcf"}
+
+
+def test_egoexo4d_2ab_frame_list_resolves_under_media_root(tmp_path):
+    from PIL import Image
+
+    from spatial_v2.stage3_data import EvalMediaNotFound, build_zero_tool_eval_inputs, resolve_eval_media
+
+    row = _egoexo_row()
+    root = tmp_path / "media"
+    for c, i, _ in row["media"]["frames"]:
+        fp = root / row["media"]["frames_dir"] / c / f"f{i:06d}.jpg"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.full((12, 20, 3), i % 251, dtype=np.uint8)).save(fp)
+    mi = _model_input(row, tmp_path)
+    res = resolve_eval_media(mi, f"{tmp_path / 'other_root'},{root}")
+    assert res["kind"] == "frames" and len(res["paths"]) == 30 and res["source"].startswith("frame_list:")
+    assert res["paths"][0] == str(root / "frames/minnesota_rockclimbing_022_10/aria03/f001746.jpg")
+    assert res["paths"][-1].endswith("/cam04/f003486.jpg") and res["timestamps"][:2] == [58.2, 69.8]
+    assert res["timestamps_are_sec"] and res["frame_cameras"][6] == "cam01" and not res["pre_transformed"]
+    assert E.preflight_media(E.load_items(write_jsonl(tmp_path / "ego.jsonl", [row])), str(root))["kinds"] == {
+        "egoexo4d_2ab:frames": 1}
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=_tok(), media_root=str(root), num_views=16, grid_hw=(4, 4),
+                                     return_meta=True)
+    assert kw["rgb_qwen"].shape == (1, 16, 3, 64, 64) and max(kw["frame_indices"][0].tolist()) < 30
+    # One missing listed frame fails closed (never a partial or text-only item).
+    (root / row["media"]["frames_dir"] / "cam02" / "f002442.jpg").rename(tmp_path / "moved.jpg")
+    with pytest.raises(EvalMediaNotFound, match="1/30 listed frames missing"):
+        resolve_eval_media(mi, str(root))
+    with pytest.raises(EvalMediaNotFound, match="Listed frames missing"):
+        resolve_eval_media(mi, str(tmp_path / "empty"))
+
+
+def test_egoexo4d_2ab_causal_exo_refs_survive_anchor_and_view_subsampling(tmp_path):
+    """`2B-4` causal items: 73 dense Aria frames + 2 exo refs; both refs stay in the 32 anchors and the 16 views."""
+    from PIL import Image
+
+    from spatial_v2.stage3_data import build_zero_tool_eval_inputs, resolve_eval_media
+
+    take = "synthetic_causal_take"
+    frames = [["aria02", 30 * t, float(t)] for t in range(73)] + [["cam02", 1260, 42.0], ["cam05", 1260, 42.0]]
+    row = {**_egoexo_row(take), "qid": "egoexo4d_2ab:t2b_synthetic", "category": "2B-4"}
+    row["media"] = {**row["media"], "frames": frames, "cameras": ["aria02", "cam02", "cam05"],
+                    "frame_packet": {"mode": "causal_video", "streams": ["aria02"], "uniform_frames": 32,
+                                     "exo_refs": [{"stream": "cam05", "time_s": 42.0}, {"stream": "cam02", "time_s": 42.0}]}}
+    root = tmp_path / "media"
+    for c, i, _ in frames:
+        fp = root / f"frames/{take}" / c / f"f{i:06d}.jpg"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.full((12, 20, 3), i % 251, dtype=np.uint8)).save(fp)
+    mi = _model_input(row, tmp_path)
+    res = resolve_eval_media(mi, str(root))
+    assert len(res["paths"]) == 75 and res["pinned_indices"] == [73, 74]
+    kw = build_zero_tool_eval_inputs(mi, tokenizer=_tok(), media_root=str(root), num_views=16, grid_hw=(4, 4),
+                                     return_meta=True)
+    fi = kw["frame_indices"][0].tolist()
+    assert kw["eval_media_meta"]["n_anchor"] == 32 and {30, 31} <= set(fi) and len(fi) == 16 and fi == sorted(fi)
+
+
+def test_egoexo4d_2ab_all_staged_items_match_frames_tar_listing():
+    import tarfile
+
+    from spatial_v2.stage3_data import _frame_list_rels
+
+    jl, tar = _EGO_ASSETS / "egoexo4d_2ab.jsonl", _EGO_ASSETS / "egoexo4d_2ab_frames.tar"
+    _need(jl, tar)
+    with tarfile.open(tar) as tf:
+        names = {n.lstrip("./") for n in tf.getnames()}
+    items = E.load_items(jl)
+    assert len(items) == 205
+    n_frames = 0
+    for it in items:
+        media = it.model_input["media"]
+        rels, times, cams = _frame_list_rels(media)
+        missing = [r for r in rels if f"{media['frames_dir'].strip('/')}/{r}" not in names]
+        assert not missing, (it.qid, missing[:3])
+        assert times is not None and len(times) == len(rels) and None not in cams
+        n_frames += len(rels)
+    assert n_frames > 0
+
+
 def test_load_eval_tokenizer_fails_closed(tmp_path):
     with pytest.raises(E.BundleVerificationError, match="tokenizer"):
         E.load_eval_tokenizer(tmp_path / "bundle_without_tokenizer")

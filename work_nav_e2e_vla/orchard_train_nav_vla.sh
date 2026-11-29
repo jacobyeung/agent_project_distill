@@ -30,13 +30,17 @@
 #   sbatch -J a15_cot_apnav02 orchard_train_nav_vla.sh N1 2500 17
 #   # Legacy DeepSpeed ZeRO-3 opt-in:
 #   SHARDING=deepspeed sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
+#   # Env form (positional args win; otherwise exported ARM / STEPS / SEED; defaults N0 / 2500 / 17):
+#   ARM=N1 STEPS=20 spatial_v2/orchard_submit_gcs.sh train_nav
 # ==============================================================================
 
 set -euo pipefail
 
-ARM="${1:-N0}"
-STEPS="${2:-2500}"
-SEED="${3:-17}"
+ARM="${1:-${ARM:-N0}}"
+STEPS="${2:-${STEPS:-2500}}"
+SEED="${3:-${SEED:-17}}"
+case "${STEPS}" in ''|*[!0-9]*) echo "FATAL: STEPS must be an integer, got '${STEPS}'" >&2; exit 2 ;; esac
+case "${SEED}" in ''|*[!0-9]*) echo "FATAL: SEED must be an integer, got '${SEED}'" >&2; exit 2 ;; esac
 
 NGPUS="${NGPUS:-4}"
 SHARDING="${SHARDING:-fsdp2}"
@@ -225,6 +229,33 @@ if [ "${SHARDING}" = "fsdp2" ] || [ "${ARM}" = "V2" ]; then
   fi
 fi
 
+# Spatial-V2 backbone (ARM=V2 or SPATIAL_V2_BUNDLE set): stage DA3 source (`depth_anything_3`) + deps (`addict`)
+# onto PYTHONPATH; every real bundle builds `ArmCPretrainedTrunk`, which lazily imports both and `e_sv` ships neither.
+NEED_DA3=0
+if [ "${ARM}" = "V2" ] || [ -n "${SPATIAL_V2_BUNDLE:-}" ]; then
+  NEED_DA3=1
+  GCS_DATA_BASE="${GCS_DATA_BASE:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1}"
+  GCS_DA3_SRC_TAR="${GCS_DA3_SRC_TAR:-${GCS_DATA_BASE}/da3_src.tar.zst}"
+  GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
+  if [ -z "${DA3_SRC_DIR:-}" ]; then
+    echo "[$(date -u +%FT%TZ)] Staging DA3 source ${GCS_DA3_SRC_TAR}"
+    gcloud storage cp "${GCS_DA3_SRC_TAR}" "${STAGE_ROOT}/da3_src.tar.zst"
+    extract_zst_tar "${STAGE_ROOT}/da3_src.tar.zst" "${STAGE_ROOT}/da3_src"
+    FOUND_DA3=$(find "${STAGE_ROOT}/da3_src" -maxdepth 4 -type d -name 'depth_anything_3' | head -n 1 || true)
+    [ -n "${FOUND_DA3}" ] || { echo "FATAL: depth_anything_3 package not inside ${GCS_DA3_SRC_TAR}" >&2; exit 1; }
+    DA3_SRC_DIR="$(dirname "${FOUND_DA3}")"
+  fi
+  if [ -z "${DA3_DEPS_DIR:-}" ]; then
+    echo "[$(date -u +%FT%TZ)] Staging DA3 deps ${GCS_DA3_DEPS_TAR}"
+    gcloud storage cp "${GCS_DA3_DEPS_TAR}" "${STAGE_ROOT}/da3_deps.tar.zst"
+    extract_zst_tar "${STAGE_ROOT}/da3_deps.tar.zst" "${STAGE_ROOT}/da3_deps"
+    FOUND_ADDICT=$(find "${STAGE_ROOT}/da3_deps" -maxdepth 3 -type d -name 'addict' | head -n 1 || true)
+    [ -n "${FOUND_ADDICT}" ] || { echo "FATAL: addict package not inside ${GCS_DA3_DEPS_TAR}" >&2; exit 1; }
+    DA3_DEPS_DIR="$(dirname "${FOUND_ADDICT}")"
+  fi
+  export PYTHONPATH="${DA3_SRC_DIR}:${DA3_DEPS_DIR}:${PYTHONPATH:-}"
+fi
+
 export PYTHONPATH="${CODE_DIR}:${S2_CODE_ROOT:+${S2_CODE_ROOT}:}$(dirname "${CODE_DIR}"):${PYTHONPATH:-}"
 echo "[$(date -u +%FT%TZ)] Resolved CODE_DIR=${CODE_DIR} S2_CODE_ROOT=${S2_CODE_ROOT:-<none>} PYTHON_BIN=${PYTHON_BIN}"
 
@@ -242,6 +273,10 @@ else
 import torch, transformers, train_nav_vla
 print(f"[preflight] OK torch={torch.__version__} transformers={transformers.__version__} sharding=deepspeed", flush=True)
 '
+fi
+if [ "${NEED_DA3}" = "1" ]; then
+  "${PYTHON_BIN}" -B -c "import addict, depth_anything_3.cfg; print('[preflight] OK da3+addict', depth_anything_3.cfg.__file__, flush=True)" \
+    || { echo "FATAL: preflight 'import addict, depth_anything_3.cfg' failed under ${PYTHON_BIN}" >&2; exit 1; }
 fi
 
 # 3. Stage R2R-CE 10% causal trajectory shards on node-local /tmp

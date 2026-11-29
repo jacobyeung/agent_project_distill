@@ -732,6 +732,74 @@ def _resolve_k1_capture(canonical: str, roots: Sequence[str]) -> Optional[Dict[s
     return None
 
 
+def _frame_list_rels(media: Dict[str, Any]) -> Tuple[List[str], Optional[List[float]], List[Optional[str]]]:
+    """`media.frames` -> (relative names under `frames_dir`, per-frame seconds or None, per-frame camera ids)."""
+    fmt = str(media.get("frame_name_fmt") or "{camera_id}/f{frame_idx:06d}.jpg")
+    rels: List[str] = []
+    ts: List[Optional[float]] = []
+    cams: List[Optional[str]] = []
+    for e in media["frames"]:
+        if isinstance(e, str):
+            rels.append(e)
+            ts.append(None)
+            cams.append(None)
+            continue
+        if isinstance(e, dict):
+            cam, idx, t = e.get("camera_id", e.get("camera")), e.get("frame_idx", e.get("idx")), e.get("time_s")
+        elif isinstance(e, (list, tuple)) and len(e) >= 2:
+            cam, idx, t = e[0], e[1], (e[2] if len(e) > 2 else None)
+        else:
+            raise EvalMediaNotFound(f"Unrecognized media.frames entry {e!r}")
+        if cam is None or idx is None:
+            raise EvalMediaNotFound(f"media.frames entry lacks camera_id/frame_idx: {e!r}")
+        rels.append(fmt.format(camera_id=str(cam), frame_idx=int(idx)))
+        ts.append(None if t is None else float(t))
+        cams.append(str(cam))
+    times = [float(t) for t in ts] if ts and all(t is not None for t in ts) else None  # type: ignore[arg-type]
+    return rels, times, cams
+
+
+def _frame_list_pins(media: Dict[str, Any], cams: Sequence[Optional[str]], times: Optional[Sequence[float]]) -> List[int]:
+    """Indices of `frame_packet.exo_refs` frames (`{stream, time_s}`), which anchor/view subsampling must keep."""
+    refs = (media.get("frame_packet") or {}).get("exo_refs") or []
+    pins: List[int] = []
+    for ref in refs:
+        if not isinstance(ref, dict) or ref.get("stream") is None:
+            continue
+        hits = [i for i, c in enumerate(cams) if c == str(ref["stream"])]
+        if times is not None and ref.get("time_s") is not None and hits:
+            hits = [min(hits, key=lambda i: abs(float(times[i]) - float(ref["time_s"])))]
+        pins.extend(h for h in hits if h not in pins)
+    return sorted(pins)
+
+
+def _resolve_frame_list(media: Dict[str, Any], roots: Sequence[str], tried: List[str]) -> Optional[Dict[str, Any]]:
+    """Resolve every `media.frames` entry under one media root; all frames must exist (fail closed)."""
+    import os
+
+    rels, times, cams = _frame_list_rels(media)
+    fdir = str(media.get("frames_dir") or "").strip().strip("/")
+    bench_dirs = [fdir] if fdir else [""]
+    if fdir:
+        ds = str(media.get("dataset") or "").strip()
+        bench_dirs += [f"{p}/{fdir}" for p in ("egoexo4d_2ab", "egoexo4d_2ab_frames", ds) if p]
+    for r in roots:
+        for d in bench_dirs:
+            base_dir = os.path.join(r, d) if d else r
+            first = os.path.join(base_dir, rels[0])
+            tried.append(first)
+            if not os.path.isfile(first):
+                continue
+            paths = [os.path.join(base_dir, rel) for rel in rels]
+            missing = [p for p in paths if not os.path.isfile(p)]
+            if missing:
+                raise EvalMediaNotFound(f"{len(missing)}/{len(paths)} listed frames missing under {base_dir}: {missing[:3]}")
+            return {"kind": "frames", "paths": paths, "timestamps": times, "timestamps_are_sec": times is not None,
+                    "frame_cameras": cams, "pinned_indices": _frame_list_pins(media, cams, times),
+                    "source": f"frame_list:{base_dir}"}
+    return None
+
+
 def resolve_eval_media(model_input: Dict[str, Any], media_root: Optional[str]) -> Dict[str, Any]:
     """Gold-free `(benchmark, dataset, scene_id, canonical_scene, media)` -> real frames or video on disk.
 
@@ -770,6 +838,17 @@ def resolve_eval_media(model_input: Dict[str, Any], media_root: Optional[str]) -
                 "source": "explicit:video_path"}
 
     tried: List[str] = []
+
+    # 1b. Per-frame lists (`egoexo4d_2ab`): `media.frames` = `[[camera_id, frame_idx, time_s], ...]` (or relative
+    #     path strings / dicts) under `media.frames_dir`, named by `media.frame_name_fmt`.
+    if isinstance(media.get("frames"), (list, tuple)) and media.get("frames"):
+        listed = _resolve_frame_list(media, roots, tried)
+        if listed is not None:
+            return {**base, **listed}
+        raise EvalMediaNotFound(
+            f"Listed frames missing for qid={model_input.get('qid')!r} benchmark={bench!r} "
+            f"frames_dir={media.get('frames_dir')!r}; tried {tried[:12]}{' ...' if len(tried) > 12 else ''}"
+        )
 
     def _first_video(rels: Sequence[str]) -> Optional[str]:
         for r in roots:
@@ -1093,13 +1172,16 @@ def build_zero_tool_eval_inputs(
 
     # Anchor grid (paths or decoded frames) + per-anchor raw timestamps.
     ts_sec: Optional[List[float]] = None
+    pinned_anchor_pos: List[int] = []
     anchor_paths: Optional[List[str]] = None
     anchor_frames: Optional[List[np.ndarray]] = None
     if res["kind"] == "frames":
         dense = list(res["paths"])
         if not dense:
             raise EvalMediaNotFound(f"Empty frame list for {model_input.get('qid')!r}")
-        a_idx = _uniform_indices(len(dense), n_anchor_max)
+        pins = [int(i) for i in (res.get("pinned_indices") or []) if 0 <= int(i) < len(dense)]
+        a_idx = select_anchor_views(len(dense), n_anchor_max, required=pins) if len(dense) > n_anchor_max else list(range(len(dense)))
+        pinned_anchor_pos = [a_idx.index(i) for i in pins if i in a_idx]
         anchor_paths = [dense[i] for i in a_idx]
         raw_ts = res.get("timestamps")
         fps = res.get("fps")
@@ -1123,6 +1205,7 @@ def build_zero_tool_eval_inputs(
     n_anchor = len(anchor_paths) if anchor_paths is not None else len(anchor_frames)  # type: ignore[arg-type]
 
     if "reverse" in applied:
+        pinned_anchor_pos = [n_anchor - 1 - p for p in pinned_anchor_pos]
         if anchor_paths is not None:
             anchor_paths = anchor_paths[::-1]
         if anchor_frames is not None:
@@ -1138,7 +1221,7 @@ def build_zero_tool_eval_inputs(
     media = model_input.get("media") or {}
     contact = [int(x) for x in (media.get("contact_frames_0idx") or []) if 0 <= int(x) < n_anchor]
     refs = referenced_anchor_frames(question, n_anchor=K1_NUM_ANCHORS) if n_anchor == K1_NUM_ANCHORS else []
-    sel = select_anchor_views(n_anchor, int(num_views), required=contact + refs)
+    sel = select_anchor_views(n_anchor, int(num_views), required=contact + refs + pinned_anchor_pos)
     if sel and max(sel) >= n_anchor_max:
         raise AssertionError(f"frame_indices {sel} exceed the {n_anchor_max}-anchor grid")
 

@@ -72,20 +72,6 @@ fatal() { echo "FATAL: $*" >&2; exit 1; }
 log() { echo "[$(date -u +%FT%TZ)] $*"; }
 has_bench() { [[ ",${BENCHMARKS}," == *",$1,"* ]]; }
 
-[ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
-[[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
-[[ "${NUM_SHARDS}" =~ ^[1-9][0-9]*$ ]] || fatal "NUM_SHARDS must be a positive integer"
-[ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
-for b in ${BENCHMARKS//,/ }; do
-  case "${b}" in
-    vsi5130|revsi999|vsti450|dsi) ;;
-    resti_clean) [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ] || fatal "resti_clean needs GCS_LINEAGE_EXCLUSIONS_URI (fail-closed lineage)" ;;
-    hd_epic|egoexo4d_2ab) log "WARNING: ${b} needs ${b}.jsonl with gold under ${GCS_MANIFESTS_URI} and media under ${GCS_MEDIA_URI}" ;;
-    *) fatal "Unknown benchmark ${b}" ;;
-  esac
-done
-[ -x "${PYTHON_BIN}" ] || fatal "Pinned Python not executable: ${PYTHON_BIN}"
-command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH"
 
 mkdir -p "${STAGE_ROOT}" "${CACHE_ROOT}" "${OUT_DIR}" "${LOG_DIR}"
 export TMPDIR="${CACHE_ROOT}/tmp"
@@ -167,6 +153,21 @@ if [ -n "${GCS_LIVE_LOG_URI:-}" ] && [ "${ORCH_LOG_MIRROR:-1}" != "0" ]; then
 fi
 trap orch_log_exit EXIT
 trap 'exit 143' TERM INT
+# Fail-closed argument guards run after the EXIT trap so every FATAL reaches GCS_LIVE_LOG_URI.
+[ -n "${GCS_BUNDLE_URI}" ] || fatal "GCS_BUNDLE_URI is required (sealed consolidated bundle prefix)"
+[[ "${EXPECTED_BUNDLE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || fatal "EXPECTED_BUNDLE_SHA256 must be a 64-hex SHA-256"
+[[ "${NUM_SHARDS}" =~ ^[1-9][0-9]*$ ]] || fatal "NUM_SHARDS must be a positive integer"
+[ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
+for b in ${BENCHMARKS//,/ }; do
+  case "${b}" in
+    vsi5130|revsi999|vsti450|dsi) ;;
+    resti_clean) [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ] || fatal "resti_clean needs GCS_LINEAGE_EXCLUSIONS_URI (fail-closed lineage)" ;;
+    hd_epic|egoexo4d_2ab) log "WARNING: ${b} needs ${b}.jsonl with gold under ${GCS_MANIFESTS_URI} and media under ${GCS_MEDIA_URI}" ;;
+    *) fatal "Unknown benchmark ${b}" ;;
+  esac
+done
+[ -x "${PYTHON_BIN}" ] || fatal "Pinned Python not executable: ${PYTHON_BIN}"
+command -v gcloud >/dev/null 2>&1 || fatal "gcloud not on PATH"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false

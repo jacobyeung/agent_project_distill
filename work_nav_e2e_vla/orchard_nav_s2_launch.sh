@@ -19,15 +19,18 @@
 # FactorizedNavActionHead + 4g+4r causal history + 1/3/2/2 balanced quota +
 # train-only wall-recovery v3 mix + --proprio-mode none).
 #
-# Usage:
+# Usage (positional args win; otherwise exported STEPS / SEED; defaults 2500 / 17):
 #   GCS_S2_BUNDLE_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/<RUN>/final_bundle \
-#     sbatch orchard_nav_s2_launch.sh [STEPS=2500] [SEED=17]
+#     sbatch orchard_nav_s2_launch.sh [STEPS] [SEED]
+#   GCS_S2_BUNDLE_URI=... STEPS=20 SEED=17 spatial_v2/orchard_submit_gcs.sh nav_s2
 # ==============================================================================
 
 set -euo pipefail
 
-STEPS="${1:-2500}"
-SEED="${2:-17}"
+STEPS="${1:-${STEPS:-2500}}"
+SEED="${2:-${SEED:-17}}"
+case "${STEPS}" in ''|*[!0-9]*) echo "FATAL: STEPS must be an integer, got '${STEPS}'" >&2; exit 2 ;; esac
+case "${SEED}" in ''|*[!0-9]*) echo "FATAL: SEED must be an integer, got '${SEED}'" >&2; exit 2 ;; esac
 
 NGPUS="${NGPUS:-4}"
 EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
@@ -87,6 +90,7 @@ fi
 # Cap glibc arenas (bounds per-thread retained heap) and flush stdout per line for crash forensics.
 export MALLOC_ARENA_MAX=2
 export PYTHONUNBUFFERED=1
+export PYTHONDONTWRITEBYTECODE=1  # never write __pycache__ next to code (may sit on full /project)
 # Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
 ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_cot_apnav2_${SLURM_JOB_ID:-local}.out}"
 ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_cot_apnav2_${SLURM_JOB_ID:-local}.err}"
@@ -158,6 +162,41 @@ extract_zst_tar() {
   fi
 }
 
+# 2b. Upfront preflight BEFORE staging ~50 GB: interpreter + DA3 source (`depth_anything_3`) + deps (`addict`).
+#     Every real Spatial-V2 bundle builds `ArmCPretrainedTrunk`, which lazily imports both; `e_sv` ships neither.
+CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+REPO_ROOT="$(dirname "${CODE_DIR}")"
+ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
+if [ -d "${ENV_BIN}" ]; then
+  export PATH="${ENV_BIN}:${PATH}"
+fi
+PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
+if [ ! -x "${PYTHON_BIN}" ]; then
+  PYTHON_BIN="$(command -v python3)"
+fi
+GCS_DATA_BASE="${GCS_DATA_BASE:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1}"
+GCS_DA3_SRC_TAR="${GCS_DA3_SRC_TAR:-${GCS_DATA_BASE}/da3_src.tar.zst}"
+GCS_DA3_DEPS_TAR="${GCS_DA3_DEPS_TAR:-${GCS_DATA_BASE}/da3_deps.tar.zst}"
+if [ -z "${DA3_SRC_DIR:-}" ]; then
+  echo "[$(date -u +%FT%TZ)] Staging DA3 source ${GCS_DA3_SRC_TAR}"
+  gcloud storage cp "${GCS_DA3_SRC_TAR}" "${STAGE_ROOT}/da3_src.tar.zst"
+  extract_zst_tar "${STAGE_ROOT}/da3_src.tar.zst" "${STAGE_ROOT}/da3_src"
+  FOUND_DA3=$(find "${STAGE_ROOT}/da3_src" -maxdepth 4 -type d -name 'depth_anything_3' | head -n 1 || true)
+  [ -n "${FOUND_DA3}" ] || { echo "FATAL: depth_anything_3 package not inside ${GCS_DA3_SRC_TAR}" >&2; exit 4; }
+  DA3_SRC_DIR="$(dirname "${FOUND_DA3}")"
+fi
+if [ -z "${DA3_DEPS_DIR:-}" ]; then
+  echo "[$(date -u +%FT%TZ)] Staging DA3 deps ${GCS_DA3_DEPS_TAR}"
+  gcloud storage cp "${GCS_DA3_DEPS_TAR}" "${STAGE_ROOT}/da3_deps.tar.zst"
+  extract_zst_tar "${STAGE_ROOT}/da3_deps.tar.zst" "${STAGE_ROOT}/da3_deps"
+  FOUND_ADDICT=$(find "${STAGE_ROOT}/da3_deps" -maxdepth 3 -type d -name 'addict' | head -n 1 || true)
+  [ -n "${FOUND_ADDICT}" ] || { echo "FATAL: addict package not inside ${GCS_DA3_DEPS_TAR}" >&2; exit 4; }
+  DA3_DEPS_DIR="$(dirname "${FOUND_ADDICT}")"
+fi
+export PYTHONPATH="${CODE_DIR}:${REPO_ROOT}:${DA3_SRC_DIR}:${DA3_DEPS_DIR}:${PYTHONPATH:-}"
+"${PYTHON_BIN}" -B -c "import addict, depth_anything_3.cfg, torch, transformers; print('PREFLIGHT_OK da3+addict', depth_anything_3.cfg.__file__, 'transformers', transformers.__version__)" \
+  || { echo "FATAL: preflight 'import addict, depth_anything_3.cfg' failed under ${PYTHON_BIN}" >&2; exit 4; }
+
 # 3. Stage R2R-CE 10% causal trajectory shards on node-local /tmp
 SHARD_DIR="${STAGE_ROOT}/r2rce_train_10pct_s0"
 if [ -n "${LOCAL_SHARD_DIR:-}" ] && [ -f "${LOCAL_SHARD_DIR}/DONE.json" ]; then
@@ -205,19 +244,7 @@ if [ ! -f "${S2_BUNDLE_DIR}/model_config.json" ] && [ ! -f "${S2_BUNDLE_DIR}/bun
   exit 3
 fi
 
-# 5. Launch 4x H100 FSDP2 training via torchrun
-CODE_DIR="${CODE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
-REPO_ROOT="$(dirname "${CODE_DIR}")"
-export PYTHONPATH="${CODE_DIR}:${REPO_ROOT}:${PYTHONPATH:-}"
-
-ENV_BIN="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}"
-if [ -d "${ENV_BIN}" ]; then
-  export PATH="${ENV_BIN}:${PATH}"
-fi
-PYTHON_BIN="${PYTHON_BIN:-${ENV_BIN}/python}"
-if [ ! -x "${PYTHON_BIN}" ]; then
-  PYTHON_BIN="$(command -v python3)"
-fi
+# 5. Launch 4x H100 FSDP2 training via torchrun (CODE_DIR / PYTHONPATH / PYTHON_BIN set by the 2b preflight)
 TORCHRUN_BIN="${TORCHRUN_BIN:-${ENV_BIN}/torchrun}"
 if [ -x "${TORCHRUN_BIN}" ]; then
   LAUNCH_CMD=("${TORCHRUN_BIN}" --standalone --nproc_per_node="${NGPUS}" --master_port=29531)
@@ -238,6 +265,7 @@ if [ "${FREEZE_QWEN_VISION}" = "1" ]; then
   EXTRA_FLAGS+=(--freeze-qwen-vision)
 fi
 
+set +e
 "${LAUNCH_CMD[@]}" \
   "${CODE_DIR}/train_nav_vla.py" \
   --arm V2 \
@@ -272,14 +300,29 @@ fi
   --warmup-steps "${WARMUP_STEPS}" \
   --verify-cold-reload \
   --seed "${SEED}"
-
 rc=$?
+set -e
 
-# 6. Upload consolidated offline Spatial-V2 Nav-VLA bundle + logs to GCS before /tmp teardown
-if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
-  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
-  gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
-  gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
-  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST}"
+# 6. Upload consolidated offline Spatial-V2 Nav-VLA bundle + logs to GCS before /tmp teardown (fail closed)
+if [ "${rc}" -ne 0 ]; then
+  echo "FATAL: train_nav_vla.py exited rc=${rc}" >&2
+  exit "${rc}"
 fi
-exit "${rc}"
+if [ ! -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
+  echo "FATAL: rc=0 but ${OUT_DIR}/TRAIN_COMPLETE is missing; refusing to report success" >&2
+  exit 5
+fi
+echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
+gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
+gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
+for obj in TRAIN_COMPLETE run_summary.json metrics.jsonl; do
+  gcloud storage ls "${GCS_DST}/${obj}" >/dev/null || { echo "FATAL: post-upload check missing ${GCS_DST}/${obj}" >&2; exit 6; }
+done
+N_LOCAL=$(find "${OUT_DIR}/final_bundle" -type f | wc -l)
+N_REMOTE=$(gcloud storage ls "${GCS_DST}/final_bundle/**" 2>/dev/null | grep -c -v '/$' || true)
+if [ "${N_REMOTE:-0}" -lt "${N_LOCAL}" ]; then
+  echo "FATAL: post-upload check: ${N_REMOTE} remote vs ${N_LOCAL} local final_bundle files under ${GCS_DST}/final_bundle" >&2
+  exit 6
+fi
+echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST} (verified ${N_REMOTE}/${N_LOCAL} bundle files)"
+exit 0

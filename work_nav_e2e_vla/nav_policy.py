@@ -23,7 +23,7 @@ import math
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -426,6 +426,15 @@ class NavActionHead(nn.Module):
         }
 
 
+def resolve_spatial_v2_tokenizer_dir(bundle_dir: Any) -> Path:
+    """Tokenizer dir of a consolidated Spatial-V2 bundle: `<bundle>/tokenizer/` (export layout), else `<bundle>/`."""
+    root = Path(bundle_dir)
+    for cand in (root / "tokenizer", root):
+        if (cand / "tokenizer.json").is_file() or (cand / "tokenizer_config.json").is_file():
+            return cand
+    raise FileNotFoundError(f"Spatial-V2 bundle missing tokenizer files under {root / 'tokenizer'} and {root}")
+
+
 class _SurrogateHashTokenizer:
     """Deterministic fallback tokenizer strictly for tiny unit tests when no HF tokenizer dir is provided."""
 
@@ -518,21 +527,19 @@ class Qwen35NavPolicy(nn.Module):
             tokenizer = _SurrogateHashTokenizer(vocab_size=int(qcfg.text_config.vocab_size))
         elif cfg.backbone_type == "spatial_v2":
             # Clean tap adapter for consolidated Spatial-V2 bundle (optional, offline)
-            from spatial_v2.train_stage2 import load_consolidated_spatial_v2
+            from spatial_v2.train_stage2 import cold_load_consolidated_bundle
 
-            s2_model, _meta = load_consolidated_spatial_v2(
+            s2_model, _meta = cold_load_consolidated_bundle(
                 cfg.init_ckpt,
                 device="cpu",
-                param_dtype=param_dtype,
+                dtype=param_dtype,
             )
             lm = s2_model.lm
             spatial_v2_frontend = getattr(s2_model, "frontend", None)
             spatial_v2_slot_cross_attns = getattr(s2_model, "slot_cross_attns", None)
-            tok_dir = Path(cfg.init_ckpt)
-            if (tok_dir / "tokenizer.json").is_file() or (tok_dir / "tokenizer_config.json").is_file():
-                tokenizer = AutoTokenizer.from_pretrained(str(tok_dir), local_files_only=True)
-            else:
-                raise FileNotFoundError(f"Spatial-V2 bundle missing tokenizer files: {tok_dir}")
+            tokenizer = AutoTokenizer.from_pretrained(
+                str(resolve_spatial_v2_tokenizer_dir(cfg.init_ckpt)), local_files_only=True
+            )
         elif cfg.backbone_type == "qwen35":
             ckpt_dir = Path(cfg.init_ckpt)
             if not ckpt_dir.is_dir():
@@ -565,8 +572,21 @@ class Qwen35NavPolicy(nn.Module):
         self.lm.model.language_model.config.use_cache = False
         self.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    def _snapshot_fp32_protected(self) -> List[Tuple[nn.Module, str, torch.Tensor]]:
-        saved: List[Tuple[nn.Module, str, torch.Tensor]] = []
+    def _rotary_modules(self) -> List[nn.Module]:
+        """Text and vision rotary modules whose `inv_freq` / `original_inv_freq` buffers stay FP32."""
+        mods: List[nn.Module] = []
+        for owner in (self.lm.model.language_model, getattr(self.lm.model, "visual", None)):
+            if owner is None:
+                continue
+            for rot_attr in ("rotary_emb", "rotary_pos_emb"):
+                rot = getattr(owner, rot_attr, None)
+                if isinstance(rot, nn.Module) and rot not in mods:
+                    mods.append(rot)
+        return mods
+
+    def _snapshot_fp32_protected(self) -> List[Tuple[nn.Module, str, torch.Tensor, bool]]:
+        """Exact FP32 copies of GatedDeltaNet params (`is_param=True`) and rotary buffers (`is_param=False`)."""
+        saved: List[Tuple[nn.Module, str, torch.Tensor, bool]] = []
         text_model = self.lm.model.language_model
         for layer in text_model.layers:
             lin = getattr(layer, "linear_attn", None)
@@ -574,11 +594,36 @@ class Qwen35NavPolicy(nn.Module):
                 continue
             for attr in ("A_log", "dt_bias"):
                 if hasattr(lin, attr) and isinstance(getattr(lin, attr), nn.Parameter):
-                    saved.append((lin, attr, getattr(lin, attr).data.float().clone()))
+                    saved.append((lin, attr, getattr(lin, attr).data.float().clone(), True))
             if hasattr(lin, "norm") and hasattr(lin.norm, "weight"):
                 if isinstance(lin.norm.weight, nn.Parameter):
-                    saved.append((lin.norm, "weight", lin.norm.weight.data.float().clone()))
+                    saved.append((lin.norm, "weight", lin.norm.weight.data.float().clone(), True))
+        for rot in self._rotary_modules():
+            for buf_attr in ("inv_freq", "original_inv_freq"):
+                buf = getattr(rot, buf_attr, None)
+                if torch.is_tensor(buf) and buf.is_floating_point():
+                    saved.append((rot, buf_attr, buf.detach().float().clone(), False))
         return saved
+
+    def _restore_fp32_protected(self, saved: List[Tuple[nn.Module, str, torch.Tensor, bool]]) -> None:
+        for mod, attr, val, is_param in saved:
+            cur = getattr(mod, attr)
+            restored = val.to(device=cur.device, dtype=torch.float32)
+            if is_param:
+                cur.data = restored
+            else:
+                setattr(mod, attr, restored)
+
+    def _snapshot_frontend_geometry(self) -> List[Any]:
+        front = getattr(self, "spatial_v2_frontend", None)
+        if front is not None and hasattr(front, "_snapshot_fp32_geometry"):
+            return front._snapshot_fp32_geometry()
+        return []
+
+    def _restore_frontend_geometry(self, geo_saved: List[Any]) -> None:
+        front = getattr(self, "spatial_v2_frontend", None)
+        if geo_saved and front is not None and hasattr(front, "_restore_fp32_geometry"):
+            front._restore_fp32_geometry(geo_saved)
 
     def enforce_gated_deltanet_fp32(self) -> int:
         """Keep all 72 Qwen3.5 `linear_attn.{A_log, dt_bias, norm.weight}` parameters strictly in float32."""
@@ -598,26 +643,37 @@ class Qwen35NavPolicy(nn.Module):
                 if lin.norm.weight.dtype != torch.float32:
                     lin.norm.weight.data = lin.norm.weight.data.float()
                 count += 1
+        for rot in self._rotary_modules():
+            for buf_attr in ("inv_freq", "original_inv_freq"):
+                buf = getattr(rot, buf_attr, None)
+                if torch.is_tensor(buf) and buf.is_floating_point() and buf.dtype != torch.float32:
+                    setattr(rot, buf_attr, buf.to(dtype=torch.float32))
         return count
 
     def verify_fp32_deltanet(self, expected_count: Optional[int] = EXPECTED_DELTANET_FP32_COUNT) -> Tuple[int, List[str]]:
         return verify_gated_deltanet_fp32(self, expected_count=expected_count)
 
     def to(self, *args, **kwargs):  # type: ignore[override]
-        saved = self._snapshot_fp32_protected()
+        saved, geo = self._snapshot_fp32_protected(), self._snapshot_frontend_geometry()
         out = super().to(*args, **kwargs)
-        for mod, attr, val in saved:
-            p = getattr(mod, attr)
-            p.data = val.to(device=p.device, dtype=torch.float32)
+        self._restore_fp32_protected(saved)
+        self._restore_frontend_geometry(geo)
         self.enforce_gated_deltanet_fp32()
         return out
 
     def bfloat16(self):  # type: ignore[override]
-        saved = self._snapshot_fp32_protected()
+        saved, geo = self._snapshot_fp32_protected(), self._snapshot_frontend_geometry()
         out = super().bfloat16()
-        for mod, attr, val in saved:
-            p = getattr(mod, attr)
-            p.data = val.to(device=p.device, dtype=torch.float32)
+        self._restore_fp32_protected(saved)
+        self._restore_frontend_geometry(geo)
+        self.enforce_gated_deltanet_fp32()
+        return out
+
+    def half(self):  # type: ignore[override]
+        saved, geo = self._snapshot_fp32_protected(), self._snapshot_frontend_geometry()
+        out = super().half()
+        self._restore_fp32_protected(saved)
+        self._restore_frontend_geometry(geo)
         self.enforce_gated_deltanet_fp32()
         return out
 
