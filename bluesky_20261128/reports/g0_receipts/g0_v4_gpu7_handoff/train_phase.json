@@ -1,0 +1,130 @@
+{
+  "schema": "g0_v4_spatial_v2_v1_gpu7_receipt",
+  "host": "trinity-2-28",
+  "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+  "cuda_visible_devices": "7",
+  "torch_version": "2.10.0+cu128",
+  "total_params": 10827674216,
+  "total_params_billions": 10.828,
+  "param_counts": {
+    "qwen35_total": 9410670832,
+    "qwen35_trainable": 219264192,
+    "qwen35_visual_total": 456867568,
+    "qwen35_text_total": 7936684544,
+    "qwen35_lm_head_total": 1017118720,
+    "frontend_total": 1225264333,
+    "frontend_trainable": 152010895,
+    "micro_grounder_total": 8653115,
+    "micro_grounder_trainable": 8653115,
+    "slot_cross_attn_total": 71311874,
+    "geo_heads_total": 84464992,
+    "sf2_probes_total": 18624512,
+    "vla_expert_total": 8684558,
+    "scale_donor_trainable": 0,
+    "total_params": 10827674216,
+    "total_trainable": 563004908
+  },
+  "weights_sources": {
+    "qwen35_ckpt": "/scratch/jjyeung/orch_home_distill/work_vla_where_cache/m544_full_weights",
+    "da3_dir": "/scratch/jjyeung/geo_bakeoff_kit/assets/da3",
+    "stage1b_geom_v3_ckpt": "/scratch/jjyeung/orch_home_distill/spatial_v2/runs/stage1b_geom_v1/v3/ckpt_best.pt",
+    "arm_c_delta_loaded_keys": 143,
+    "da3_metric_exported": false
+  },
+  "real_e05_v2_batch": {
+    "source_jsonl": "/scratch/jjyeung/orch_home_distill/e05_api_factory/runs/e05_v2_all_verified.jsonl",
+    "join_stats": {
+      "total_e05_rows": 5476,
+      "matched": 5476,
+      "matched_captures": 213,
+      "rejected": 0,
+      "geometry_only": 20,
+      "rejection_reasons": {}
+    },
+    "capture_id": "arkitscenes/41069076",
+    "has_lm_target": true,
+    "supervised_label_tokens": 9,
+    "contact_frames_0idx": [
+      0,
+      5,
+      10,
+      19,
+      20,
+      23
+    ],
+    "sampled_frame_ids": [
+      0,
+      1,
+      5,
+      10,
+      19,
+      20,
+      23,
+      31
+    ],
+    "all_contact_frames_present": true,
+    "frame_index_prompt_present": true,
+    "crop_k_hash": "3b9f0777847065aa",
+    "tool_telemetry_leaks": 0
+  },
+  "fsdp2_real_weights_step": {
+    "backend": "nccl",
+    "fsdp2_group_counts": {
+      "bf16_groups": 222,
+      "fp32_groups": 53
+    },
+    "conv1d_is_separate_fsdp_child": false,
+    "conv30_forward_probe": {
+      "is_dtensor_in_forward": false,
+      "weight_dtype_in_forward": "torch.float32"
+    },
+    "hooked_deltanet_fp32_count": 72,
+    "lr_groups": {
+      "lm_lr": 1e-05,
+      "frontend_lr": 5e-05,
+      "head_lr": 0.0002
+    },
+    "loss": 8.611418,
+    "l_lm": 3.242866,
+    "l_geo": 4.581856,
+    "l_vla_aux": 1.573394,
+    "grad_norm_pre_clip": 185.391083,
+    "subsystem_max_grads": {
+      "qmg_max_grad": 0.00726318359375,
+      "vision_lora_max_grad": 0.248046875,
+      "se3_slots_max_grad": 6.071916580200195,
+      "arm_c_trunk_max_grad": 3.9825098514556885,
+      "depth_head_max_grad": 0.4082518219947815,
+      "qwen_layer30_max_grad": 5.59375,
+      "qwen_oft_max_grad": 2.859375
+    },
+    "fp32_master_param_deltas": {
+      "vision_lora_blk26_b_max_abs_delta": 9.999805115512572e-06,
+      "qmg_hm_head_max_abs_delta": 0.0001993626356124878,
+      "se3_bridge_slot_enc_max_abs_delta": 5.001947283744812e-05,
+      "frontend_depth_head_max_abs_delta": 4.999968223273754e-05,
+      "arm_c_trunk_max_abs_delta": 5.0067901611328125e-05,
+      "layer30_mlp_down_proj_max_abs_delta": 1.0028481483459473e-05,
+      "layer30_deltanet_a_log_max_abs_delta": 1.0013580322265625e-05,
+      "layer30_deltanet_conv1d_max_abs_delta": 1.0073184967041016e-05,
+      "qwen_oft_action_head_max_abs_delta": 0.000244140625
+    },
+    "trained_subsystems": {
+      "lm": true,
+      "geometry": true,
+      "slots": true,
+      "vla": true
+    },
+    "nan_or_inf_count": 0,
+    "step_sec": 4.604,
+    "peak_vram_gib": 28.704
+  },
+  "export_info": {
+    "bundle_dir": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/g0_receipts/g0_v4_gpu7_bundle",
+    "export_sec": 45.85,
+    "weights_sha256": "d5d560dc499c57e52f8ed3e6a5b365da54826bd23a8f0b60a79ea5b62ff2a1b3",
+    "total_tensors": 2213,
+    "tokenizer_saved": true
+  },
+  "train_phase_elapsed_sec": 67.52
+}

@@ -91,7 +91,45 @@ export HUGGINGFACE_HUB_CACHE="${CACHE_ROOT}/hf/hub"
 export TORCH_HOME="${CACHE_ROOT}/torch"
 export TRITON_CACHE_DIR="${CACHE_ROOT}/triton"
 export PIP_CACHE_DIR="${CACHE_ROOT}/pip"
-export CLOUDSDK_CONFIG="${CLOUDSDK_CONFIG:-/project/community/jjyeung/gcloud}"
+# --- Zero /project and /home writes: node-local gcloud config, config/cache dirs, live GCS log mirror ---
+export XDG_CONFIG_HOME="${WORK_ROOT}/xdg_config"
+export MPLCONFIGDIR="${WORK_ROOT}/mplconfig"
+mkdir -p "${WORK_ROOT}" "${XDG_CONFIG_HOME}" "${MPLCONFIGDIR}"
+# Read-only copy of the gcloud config onto node-local /tmp (the /project original cannot be written when full).
+if [ -n "${CLOUDSDK_CONFIG:-}" ] && [[ "${CLOUDSDK_CONFIG}" == /tmp/* ]] && [ -d "${CLOUDSDK_CONFIG}" ]; then
+  : # submit helper already staged a node-local copy
+else
+  ORCH_GCLOUD_SRC="${ORCH_GCLOUD_SRC:-/project/community/jjyeung/gcloud}"
+  export CLOUDSDK_CONFIG="${WORK_ROOT}/gcloud_cfg"
+  mkdir -p "${CLOUDSDK_CONFIG}"
+  cp -r "${ORCH_GCLOUD_SRC}/." "${CLOUDSDK_CONFIG}/" || { echo "FATAL: cannot copy gcloud config from ${ORCH_GCLOUD_SRC}" >&2; exit 1; }
+fi
+# Cap glibc arenas (bounds per-thread retained heap) and flush stdout per line for crash forensics.
+export MALLOC_ARENA_MAX=2
+export PYTHONUNBUFFERED=1
+# Live log mirror: every 60 s plus one final flush on EXIT/TERM/INT (default-on when GCS_LIVE_LOG_URI is set).
+ORCH_LOG_OUT="${ORCH_LOG_OUT:-/tmp/a15_s3_eval7_${SLURM_JOB_ID:-local}.out}"
+ORCH_LOG_ERR="${ORCH_LOG_ERR:-/tmp/a15_s3_eval7_${SLURM_JOB_ID:-local}.err}"
+orch_log_flush() {
+  [ -n "${GCS_LIVE_LOG_URI:-}" ] || return 0
+  local base="${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID:-local}"
+  if [ -f "${ORCH_LOG_OUT}" ]; then gcloud storage cp "${ORCH_LOG_OUT}" "${base}.out" >/dev/null 2>&1 || true; fi
+  if [ -f "${ORCH_LOG_ERR}" ]; then gcloud storage cp "${ORCH_LOG_ERR}" "${base}.err" >/dev/null 2>&1 || true; fi
+}
+orch_log_exit() {
+  local rc=$?
+  trap - EXIT
+  if [ -n "${ORCH_MIRROR_PID:-}" ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; fi
+  orch_log_flush
+  exit "${rc}"
+}
+if [ -n "${GCS_LIVE_LOG_URI:-}" ] && [ "${ORCH_LOG_MIRROR:-1}" != "0" ]; then
+  if [ -n "${ORCH_MIRROR_PID:-}" ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; fi  # replace the submit helper's loop
+  ( while true; do sleep 60; orch_log_flush; done ) >/dev/null 2>&1 &
+  ORCH_MIRROR_PID=$!
+  trap orch_log_exit EXIT
+  trap 'exit 143' TERM INT
+fi
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export TOKENIZERS_PARALLELISM=false
