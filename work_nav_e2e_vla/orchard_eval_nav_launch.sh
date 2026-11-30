@@ -23,8 +23,9 @@
 #   - DA3 src/deps                          (Spatial-V2 bundles only: nav_bridge_config.json, model_config.json
 #                                            or bundle_config.json; `.tar.zst` bundles are classified after extraction)
 # Preflights (Habitat + navrun import, EGL render probe, policy-worker import) run BEFORE the bundle pull.
-# Runs EVAL_WORKERS shards (`--worker-idx w --num-workers N`, one GPU each, CUDA_VISIBLE_DEVICES=<gpu w> for
-# Habitat EGL and the policy worker). Worker w+1 starts only after worker w writes its ready marker
+# Runs EVAL_WORKERS shards (`--worker-idx w --num-workers N`, one GPU each). The policy worker always runs with
+# CUDA_VISIBLE_DEVICES=<gpu w> (`--worker-cuda-visible-devices`); Habitat EGL gets the device mapping the probe picked
+# (HABITAT_GPU_MODE, see step 3b; egl_probe.log dumps every EGL device). Worker w+1 starts only after worker w writes its ready marker
 # (serialized cold loads bound host RSS). Any shard failure aborts all shards (fail-closed). Then
 # `--merge-only` checks completeness + zero duplicates and pools CIs/latency into `summary.json`, and
 # `summary.json`, `episodes.jsonl`, `eval_meta.json` are uploaded and checked on GCS (fail-closed).
@@ -36,8 +37,12 @@
 #
 # Env: EVAL_WORKERS (1), SPLIT (val_unseen_600_s0), MAX_EPISODES (0 = all), MAX_STEPS (200), IMAGE_SIZE (256),
 #      HFOV_DEG (90), TEMPERATURE (0), FAST_DELTANET_BACKEND / ACTION_EXIT_LAYER (Spatial-V2 inference overrides,
-#      unset = bundle defaults), HABITAT_GPU_MODE (auto|index|cvd), READY_TIMEOUT_S (1800), RUN_ID, GCS_DST,
-#      GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
+#      unset = bundle defaults), HABITAT_GPU_MODE (auto|index|cvd|scan|default|mesa), HABITAT_GPU_IDS (scan-mode
+#      gpu_device_id list, skips the scan), HABITAT_EGL_SCAN_MAX (8), PROBE_IMAGE_SIZE (128), PROBE_TIMEOUT_S (300),
+#      MESA_EGL_VENDOR_JSON (50_mesa.json override), MESA_LLVMPIPE_DIR (pre-staged shipped Mesa: <dir>/lib/libEGL_mesa.so.0),
+#      MESA_LLVMPIPE_TAR (shipped Mesa, fetched only when mesa mode is reached; default
+#      ${GCS_EVAL_ASSETS}/nav_mesa_llvmpipe_26.3.1.tar.zst; a missing object falls back to host Mesa), READY_TIMEOUT_S (1800),
+#      RUN_ID, GCS_DST, GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
 # ==============================================================================
 
 set -euo pipefail
@@ -52,9 +57,13 @@ TEMPERATURE="${TEMPERATURE:-0}"
 FAST_DELTANET_BACKEND="${FAST_DELTANET_BACKEND:-}"
 ACTION_EXIT_LAYER="${ACTION_EXIT_LAYER:-}"
 HABITAT_GPU_MODE="${HABITAT_GPU_MODE:-auto}"
+HABITAT_GPU_IDS="${HABITAT_GPU_IDS:-}"
+HABITAT_EGL_SCAN_MAX="${HABITAT_EGL_SCAN_MAX:-}"
+PROBE_IMAGE_SIZE="${PROBE_IMAGE_SIZE:-128}"
+PROBE_TIMEOUT_S="${PROBE_TIMEOUT_S:-300}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-1800}"
 MIN_TMP_GIB="${MIN_TMP_GIB:-90}"  # 40.35 GiB Spatial-V2 bundle: ~45 GiB dir pull, ~76 GiB .tar.zst (archive + extract)
-for _v in EVAL_WORKERS MAX_EPISODES MAX_STEPS IMAGE_SIZE READY_TIMEOUT_S MIN_TMP_GIB; do
+for _v in EVAL_WORKERS MAX_EPISODES MAX_STEPS IMAGE_SIZE READY_TIMEOUT_S MIN_TMP_GIB PROBE_IMAGE_SIZE PROBE_TIMEOUT_S; do
   case "${!_v}" in ''|*[!0-9]*) echo "FATAL: ${_v} must be a non-negative integer, got '${!_v}'" >&2; exit 2 ;; esac
 done
 if [ -n "${ACTION_EXIT_LAYER}" ]; then
@@ -62,7 +71,9 @@ if [ -n "${ACTION_EXIT_LAYER}" ]; then
 fi
 [ "${EVAL_WORKERS}" -ge 1 ] && [ "${EVAL_WORKERS}" -le 8 ] || { echo "FATAL: EVAL_WORKERS must be 1..8" >&2; exit 2; }
 case "${SPLIT}" in val_unseen_600_s0|rand100) ;; *) echo "FATAL: SPLIT must be val_unseen_600_s0 or rand100, got '${SPLIT}'" >&2; exit 2 ;; esac
-case "${HABITAT_GPU_MODE}" in auto|index|cvd) ;; *) echo "FATAL: HABITAT_GPU_MODE must be auto|index|cvd" >&2; exit 2 ;; esac
+case "${HABITAT_GPU_MODE}" in auto|index|cvd|scan|default|mesa) ;; *) echo "FATAL: HABITAT_GPU_MODE must be auto|index|cvd|scan|default|mesa" >&2; exit 2 ;; esac
+case "${HABITAT_EGL_SCAN_MAX}" in *[!0-9]*) echo "FATAL: HABITAT_EGL_SCAN_MAX must be a non-negative integer" >&2; exit 2 ;; esac
+case ",${HABITAT_GPU_IDS}," in ,,) ;; *,,*|*[!0-9,]*) echo "FATAL: HABITAT_GPU_IDS must be a comma list of integers >= 0" >&2; exit 2 ;; esac
 
 BUCKET="${ORCH_BUCKET:-gs://cmu-gpucloud-jjyeung}"
 GCS_EVAL_ASSETS="${GCS_EVAL_ASSETS:-${BUCKET}/nav_e2e_vla/eval_assets}"
@@ -329,7 +340,19 @@ assert str(p.INPUTS).startswith('${ASSETS_DIR}'), p.INPUTS
 print('PREFLIGHT_OK habitat_sim', habitat_sim.__version__, 'navrun', p.ROOT, 'inputs', p.INPUTS)
 " || { echo "FATAL: nav_habitat024 preflight (habitat_sim/navrun/eval_nav_closed_loop import) failed" >&2; exit 4; }
 
-# 3b. Preflight B: EGL render probe; picks how Habitat's gpu_device_id maps onto GPU_LIST[w].
+# 3b. Preflight B: EGL device dump + render probe. HABITAT_GPU_MODE fixes how each shard's Habitat process
+# (its CUDA_VISIBLE_DEVICES, sim_cfg.gpu_device_id, optional MAGNUM_DEVICE / Mesa vendor file) reaches an EGL device.
+# The PyTorch policy worker always gets --worker-cuda-visible-devices=GPU_LIST[w], so it stays on its own GPU:
+#   index    Habitat CVD=GPU_LIST[w], gpu_device_id=GPU_IDX[w]            (EGL enumerates every GPU)
+#   cvd      Habitat CVD=GPU_LIST[w], gpu_device_id=0                     (EGL honours CUDA_VISIBLE_DEVICES)
+#   scan     Habitat CVD unset, gpu_device_id=HAB_SCAN_IDS[w % n]         (EGL_CUDA_DEVICE_NV ids, e.g. physical 4..7)
+#   default  Habitat CVD unset, gpu_device_id=-1 [MAGNUM_DEVICE=HAB_EGL_DEVS[w % n]] (no EGL device matches a CUDA id)
+#   mesa     default + __EGL_VENDOR_LIBRARY_FILENAMES=50_mesa.json LIBGL_ALWAYS_SOFTWARE=1 (software EGL, last resort)
+# auto tries index/cvd, then scan, then default, then mesa, and keeps the first mode that renders a real
+# PROBE_IMAGE_SIZE^2 non-blank RGB frame of the split's first MP3D scene.
+EGL_PROBE_LOG="${LOG_DIR}/egl_probe.log"
+PROBE_TIMEOUT=()
+command -v timeout >/dev/null 2>&1 && PROBE_TIMEOUT=(timeout -k 10 "${PROBE_TIMEOUT_S}")
 cat >"${WORK_ROOT}/egl_probe.py" <<'PROBE_EOF'
 import sys
 from pathlib import Path
@@ -340,37 +363,208 @@ from navrun.sim import Environment
 manifest, split, image_size = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 try:
     gpu_id = int(sys.argv[4])
+    if gpu_id < -1:
+        raise ValueError(gpu_id)
 except ValueError:
-    print(f"EGL_PROBE_BAD_GPU_ID {sys.argv[4]!r}: gpu_device_id must be an integer EGL device index", file=sys.stderr)
+    print(f"EGL_PROBE_BAD_GPU_ID {sys.argv[4]!r}: gpu_device_id must be an integer >= -1", file=sys.stderr)
     sys.exit(3)
 episodes, _ = load_eval_episodes(manifest, split, max_episodes=1)
 env = Environment(config=Config(render=True, rgb_px=image_size, hfov_deg=90.0, step_cap=5))
 env.hs = _HabitatGpuProxy(env.hs, gpu_id)
 rgb = env.reset(episodes[0])
 env.close()
-assert rgb is not None and rgb.shape == (image_size, image_size, 3), getattr(rgb, "shape", None)
-assert float(np.asarray(rgb, dtype=np.float32).std()) > 0.0, "blank EGL frame"
-print(f"EGL_PROBE_OK gpu_device_id={gpu_id} mean={float(rgb.mean()):.2f}")
+assert rgb is not None and tuple(rgb.shape) == (image_size, image_size, 3), getattr(rgb, "shape", None)
+frame = np.asarray(rgb, dtype=np.float32)
+assert float(frame.max()) > 0.0 and float(frame.std()) > 0.0, "blank EGL frame"
+print(f"EGL_PROBE_OK gpu_device_id={gpu_id} scene={episodes[0].scene} shape={tuple(rgb.shape)} mean={float(frame.mean()):.2f}")
 PROBE_EOF
-egl_probe() {  # <cuda_visible_devices> <gpu_device_id>
-  echo "[egl_probe] CUDA_VISIBLE_DEVICES=$1 gpu_device_id=$2" >>"${LOG_DIR}/egl_probe.log"
-  is_uint "$2" || { echo "[egl_probe] skip: non-integer gpu_device_id '$2'" >>"${LOG_DIR}/egl_probe.log"; return 1; }
-  CUDA_VISIBLE_DEVICES="$1" hab_py "${WORK_ROOT}/egl_probe.py" "${SPLIT_MANIFEST}" "${SPLIT}" "${IMAGE_SIZE}" "$2" \
-    >>"${LOG_DIR}/egl_probe.log" 2>&1
+cat >"${WORK_ROOT}/egl_enum.py" <<'ENUM_EOF'
+"""Best-effort EGL device dump (diagnostic only; never raises): count, extensions, CUDA id, DRM file per device."""
+import ctypes
+import os
+import sys
+
+EGL_EXTENSIONS, EGL_VENDOR, EGL_DRM_DEVICE_FILE_EXT = 0x3055, 0x3053, 0x3233
+EGL_CUDA_DEVICE_NV, EGL_RENDERER_EXT, EGL_DRM_RENDER_NODE_FILE_EXT = 0x323A, 0x335F, 0x3377
+
+
+def _s(b):
+    return None if not b else b.decode("utf-8", "replace")
+
+
+def main():
+    tag = sys.argv[1] if len(sys.argv) > 1 else ""
+    print(f"[egl_enum] {tag} CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>')} "
+          f"__EGL_VENDOR_LIBRARY_FILENAMES={os.environ.get('__EGL_VENDOR_LIBRARY_FILENAMES', '<unset>')}")
+    try:
+        egl = ctypes.CDLL("libEGL.so.1")
+    except OSError as e:
+        print(f"EGL_ENUM_UNAVAILABLE libEGL.so.1: {e}")
+        return
+    egl.eglGetProcAddress.restype = ctypes.c_void_p
+    egl.eglGetProcAddress.argtypes = [ctypes.c_char_p]
+    egl.eglQueryString.restype = ctypes.c_char_p
+    egl.eglQueryString.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    egl.eglGetError.restype = ctypes.c_int
+    print(f"EGL_CLIENT_EXTENSIONS {_s(egl.eglQueryString(None, EGL_EXTENSIONS))}")
+
+    def fn(name, restype, *argtypes):
+        addr = egl.eglGetProcAddress(name.encode())
+        return ctypes.CFUNCTYPE(restype, *argtypes)(addr) if addr else None
+
+    vp = ctypes.c_void_p
+    query_devices = fn("eglQueryDevicesEXT", ctypes.c_uint, ctypes.c_int, ctypes.POINTER(vp), ctypes.POINTER(ctypes.c_int))
+    query_string = fn("eglQueryDeviceStringEXT", ctypes.c_char_p, vp, ctypes.c_int)
+    query_attrib = fn("eglQueryDeviceAttribEXT", ctypes.c_uint, vp, ctypes.c_int, ctypes.POINTER(ctypes.c_ssize_t))
+    if query_devices is None:
+        print("EGL_ENUM_UNAVAILABLE eglQueryDevicesEXT missing")
+        return
+    n = ctypes.c_int(0)
+    if not query_devices(0, None, ctypes.byref(n)):
+        print(f"EGL_ENUM_UNAVAILABLE eglQueryDevicesEXT failed err=0x{egl.eglGetError():04x}")
+        return
+    devs = (vp * max(n.value, 1))()
+    query_devices(n.value, devs, ctypes.byref(n))
+    print(f"EGL_DEVICE_COUNT={n.value}")
+    for i in range(n.value):
+        d = devs[i]
+
+        def qs(name):
+            return _s(query_string(d, name)) if query_string is not None else None
+
+        cuda = None
+        if query_attrib is not None:
+            v = ctypes.c_ssize_t(-1)
+            ok = query_attrib(d, EGL_CUDA_DEVICE_NV, ctypes.byref(v))
+            cuda = int(v.value) if ok else f"none(err=0x{egl.eglGetError():04x})"
+        print(f"EGL_DEVICE {i} cuda_device={cuda} drm={qs(EGL_DRM_DEVICE_FILE_EXT)} "
+              f"render_node={qs(EGL_DRM_RENDER_NODE_FILE_EXT)} vendor={qs(EGL_VENDOR)} renderer={qs(EGL_RENDERER_EXT)} "
+              f"extensions={qs(EGL_EXTENSIONS)}")
+
+
+try:
+    main()
+except BaseException as e:  # diagnostics only
+    print(f"EGL_ENUM_ERROR {type(e).__name__}: {e}")
+sys.stdout.flush()
+ENUM_EOF
+is_egl_id() { [ "$1" = "-1" ] || is_uint "$1"; }
+egl_enum() {  # <tag> <cuda_visible_devices|->   ('-' = CUDA_VISIBLE_DEVICES unset); diagnostic only, never fails
+  local -a cvd_env
+  if [ "$2" = "-" ]; then cvd_env=(-u CUDA_VISIBLE_DEVICES); else cvd_env=("CUDA_VISIBLE_DEVICES=$2"); fi
+  ${PROBE_TIMEOUT[@]+"${PROBE_TIMEOUT[@]}"} env "${cvd_env[@]}" LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -B -I \
+    "${WORK_ROOT}/egl_enum.py" "$1" >>"${EGL_PROBE_LOG}" 2>&1 \
+    || echo "[egl_enum] $1 exited rc=$? (diagnostic only)" >>"${EGL_PROBE_LOG}"
 }
-# Probe on a worker GPU with a NON-ZERO integer index: rendering at gpu_device_id=<that index> under
-# CUDA_VISIBLE_DEVICES=<that GPU> succeeds only if EGL enumerates every GPU (index mode); otherwise EGL honours
-# CUDA_VISIBLE_DEVICES and exposes one device at 0 (cvd mode). gpu_device_id=0 alone cannot tell the two apart.
+egl_probe() {  # <cuda_visible_devices|-> <gpu_device_id> [VAR=value ...]   ('-' = CUDA_VISIBLE_DEVICES unset)
+  local cvd="$1" gid="$2" shown="$1"
+  shift 2
+  local -a cvd_env
+  if [ "${cvd}" = "-" ]; then cvd_env=(-u CUDA_VISIBLE_DEVICES); shown="<unset>"; else cvd_env=("CUDA_VISIBLE_DEVICES=${cvd}"); fi
+  echo "[egl_probe] CUDA_VISIBLE_DEVICES=${shown} gpu_device_id=${gid}${*:+ $*}" >>"${EGL_PROBE_LOG}"
+  is_egl_id "${gid}" || { echo "[egl_probe] skip: gpu_device_id '${gid}' is not an integer >= -1" >>"${EGL_PROBE_LOG}"; return 1; }
+  ${PROBE_TIMEOUT[@]+"${PROBE_TIMEOUT[@]}"} env "${cvd_env[@]}" "$@" LD_LIBRARY_PATH="${HAB_LD}" NAVRUN_ROOT="${NAVRUN_ROOT}" \
+    PYTHONPATH="${PROBE_PP_PREFIX:+${PROBE_PP_PREFIX}:}${NAVRUN_ROOT}:${CODE_DIR}" "${HAB_PY}" -B "${WORK_ROOT}/egl_probe.py" \
+    "${SPLIT_MANIFEST}" "${SPLIT}" "${PROBE_IMAGE_SIZE}" "${gid}" >>"${EGL_PROBE_LOG}" 2>&1
+}
+# Host + EGL visibility first (diagnostic only): device nodes, vendor files, EGL libs, every EGL device's CUDA id.
 PROBE_W=""
 for w in $(seq 0 $((EVAL_WORKERS - 1))); do
   if is_uint "${GPU_IDX[$w]:-}" && [ "${GPU_IDX[$w]}" -ne 0 ]; then PROBE_W="${w}"; break; fi
 done
+{
+  echo "[egl_host] $(date -u +%FT%TZ) host=$(hostname) GPU_LIST=${GPU_LIST[*]} GPU_IDX=${GPU_IDX[*]:-}"
+  echo "[egl_host] /dev/nvidia*: $(ls /dev/nvidia* 2>/dev/null | tr '\n' ' ')"
+  echo "[egl_host] /dev/dri: $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+  echo "[egl_host] egl_vendor.d: $(ls /usr/share/glvnd/egl_vendor.d /etc/glvnd/egl_vendor.d 2>/dev/null | tr '\n' ' ')"
+  echo "[egl_host] __EGL_VENDOR_LIBRARY_FILENAMES=${__EGL_VENDOR_LIBRARY_FILENAMES:-<unset>}"
+  echo "[egl_host] ldconfig EGL: $(printf '%s\n' "${LDCONFIG_CACHE}" | awk '/libEGL/ {print $1 " -> " $NF}' | tr '\n' ' ')"
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=index,uuid,pci.bus_id,driver_version --format=csv,noheader 2>&1 | sed 's/^/[egl_host] nvidia-smi /'
+  fi
+} >>"${EGL_PROBE_LOG}" 2>&1 || true
+egl_enum "cvd_unset" -
+egl_enum "cvd=${GPU_LIST[${PROBE_W:-0}]}" "${GPU_LIST[${PROBE_W:-0}]}"
+EGL_N="$(awk -F= '/^EGL_DEVICE_COUNT=/ {print $2; exit}' "${EGL_PROBE_LOG}")"
+is_uint "${EGL_N}" || EGL_N=0
+echo "[egl] ${EGL_N} EGL device(s) enumerated with CUDA_VISIBLE_DEVICES unset (details: ${EGL_PROBE_LOG})"
+grep -h '^EGL_DEVICE ' "${EGL_PROBE_LOG}" 2>/dev/null | head -n 32 || true
+# Scan ranges: CUDA ids 0..max(8, EGL_N-1) for `scan`; EGL device indices 0..EGL_N-1 (0..8 if unknown) for MAGNUM_DEVICE.
+if [ -z "${HABITAT_EGL_SCAN_MAX}" ]; then
+  HABITAT_EGL_SCAN_MAX=8
+  [ "${EGL_N}" -gt 9 ] && HABITAT_EGL_SCAN_MAX=$((EGL_N - 1))
+fi
+[ "${HABITAT_EGL_SCAN_MAX}" -le 31 ] || HABITAT_EGL_SCAN_MAX=31
+EGL_DEV_MAX=8
+[ "${EGL_N}" -gt 0 ] && EGL_DEV_MAX=$((EGL_N - 1))
+[ "${EGL_DEV_MAX}" -le 31 ] || EGL_DEV_MAX=31
+
+HAB_SCAN_IDS=()
+HAB_EGL_DEVS=()
+MESA_JSON=""
+# Mesa software EGL needs numba's llvmlite (libLLVM-14) kept out of the Habitat process: its STB_GNU_UNIQUE statics
+# hijack llvmpipe's own LLVM and segfault the first shader JIT. habitat_numba_stub/ shadows numba for Habitat only.
+NUMBA_STUB_DIR="${CODE_DIR}/habitat_numba_stub"
+MESA_LLVMPIPE_TAR="${MESA_LLVMPIPE_TAR:-${GCS_EVAL_ASSETS}/nav_mesa_llvmpipe_26.3.1.tar.zst}"
+SHIPPED_MESA_JSON=""
+stage_shipped_mesa() {  # sets SHIPPED_MESA_JSON to a vendor file naming the shipped libEGL_mesa by absolute path
+  local d="${MESA_LLVMPIPE_DIR:-}"
+  [ -z "${SHIPPED_MESA_JSON}" ] && [ -z "${MESA_EGL_VENDOR_JSON:-}" ] || return 0   # explicit vendor file wins
+  if [ -z "${d}" ] && [ -n "${MESA_LLVMPIPE_TAR}" ]; then
+    if gcloud storage ls "${MESA_LLVMPIPE_TAR}" >/dev/null 2>&1; then
+      fetch_verified "${MESA_LLVMPIPE_TAR}" "${STAGE_ROOT}/dl"
+      extract_zst_tar "${STAGE_ROOT}/dl/$(basename "${MESA_LLVMPIPE_TAR}")" "${STAGE_ROOT}"
+      d="${STAGE_ROOT}/nav_mesa_llvmpipe"
+    else
+      echo "[egl] shipped Mesa ${MESA_LLVMPIPE_TAR} not found; mesa mode uses the host Mesa" | tee -a "${EGL_PROBE_LOG}"
+    fi
+  fi
+  [ -n "${d}" ] || return 0
+  [ -f "${d}/lib/libEGL_mesa.so.0" ] || { echo "FATAL: shipped Mesa ${d} lacks lib/libEGL_mesa.so.0" >&2; exit 4; }
+  d="$(cd "${d}" && pwd -P)"
+  mkdir -p "${WORK_ROOT}/mesa_llvmpipe"
+  printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' "${d}/lib/libEGL_mesa.so.0" \
+    >"${WORK_ROOT}/mesa_llvmpipe/50_mesa.json"
+  SHIPPED_MESA_JSON="${WORK_ROOT}/mesa_llvmpipe/50_mesa.json"
+  echo "[egl] shipped Mesa llvmpipe at ${d} (vendor file ${SHIPPED_MESA_JSON})" | tee -a "${EGL_PROBE_LOG}"
+}
+find_mesa_json() {
+  local f
+  for f in "${MESA_EGL_VENDOR_JSON:-}" "${SHIPPED_MESA_JSON}" "${HAB_ENV}/share/glvnd/egl_vendor.d/50_mesa.json" \
+    /usr/share/glvnd/egl_vendor.d/50_mesa.json /etc/glvnd/egl_vendor.d/50_mesa.json; do
+    if [ -n "${f}" ] && [ -f "${f}" ]; then printf '%s' "${f}"; return 0; fi
+  done
+  return 0
+}
+probe_scan() {  # Habitat CVD unset: every CUDA gpu_device_id that renders
+  local id
+  for id in $(seq 0 "${HABITAT_EGL_SCAN_MAX}"); do
+    if egl_probe - "${id}"; then HAB_SCAN_IDS+=("${id}"); fi
+  done
+  [ "${#HAB_SCAN_IDS[@]}" -gt 0 ]
+}
+probe_default() {  # gpu_device_id=-1: every MAGNUM_DEVICE EGL index that renders, else Magnum's own default device
+  local k
+  for k in $(seq 0 "${EGL_DEV_MAX}"); do
+    if egl_probe - -1 "MAGNUM_DEVICE=${k}"; then HAB_EGL_DEVS+=("${k}"); fi
+  done
+  [ "${#HAB_EGL_DEVS[@]}" -gt 0 ] && return 0
+  egl_probe - -1
+}
+probe_mesa() {  # software EGL: only after every NVIDIA / default EGL device failed
+  stage_shipped_mesa
+  MESA_JSON="$(find_mesa_json)"
+  [ -n "${MESA_JSON}" ] || { echo "[egl_probe] mesa: no 50_mesa.json vendor file found" >>"${EGL_PROBE_LOG}"; return 1; }
+  PROBE_PP_PREFIX="${NUMBA_STUB_DIR}" egl_probe - -1 "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1
+}
 if [ "${HABITAT_GPU_MODE}" = "auto" ]; then
   if [ -n "${PROBE_W}" ]; then
+    # Rendering at gpu_device_id=<non-zero index> under CUDA_VISIBLE_DEVICES=<that GPU> succeeds only if EGL
+    # enumerates every GPU (index mode); otherwise EGL honours CUDA_VISIBLE_DEVICES with one device at 0 (cvd mode).
     if egl_probe "${GPU_LIST[$PROBE_W]}" "${GPU_IDX[$PROBE_W]}"; then
-      HABITAT_GPU_MODE="index"   # EGL enumerates every GPU regardless of CUDA_VISIBLE_DEVICES
+      HABITAT_GPU_MODE="index"
     elif egl_probe "${GPU_LIST[$PROBE_W]}" 0; then
-      HABITAT_GPU_MODE="cvd"     # EGL honours CUDA_VISIBLE_DEVICES: one device, index 0
+      HABITAT_GPU_MODE="cvd"
     fi
   elif [ "${EVAL_WORKERS}" -eq 1 ] && [ "${GPU_IDX[0]:-}" = "0" ]; then
     if egl_probe "${GPU_LIST[0]}" 0; then HABITAT_GPU_MODE="cvd"; fi   # GPU 0: both modes give device 0
@@ -379,19 +573,41 @@ if [ "${HABITAT_GPU_MODE}" = "auto" ]; then
       "set HABITAT_GPU_MODE=cvd only if EGL is known to honour CUDA_VISIBLE_DEVICES" >&2
     exit 4
   fi
+  if [ "${HABITAT_GPU_MODE}" = "auto" ] && probe_scan; then HABITAT_GPU_MODE="scan"; fi
+  if [ "${HABITAT_GPU_MODE}" = "auto" ] && probe_default; then HABITAT_GPU_MODE="default"; fi
+  if [ "${HABITAT_GPU_MODE}" = "auto" ] && probe_mesa; then HABITAT_GPU_MODE="mesa"; fi
   if [ "${HABITAT_GPU_MODE}" = "auto" ]; then
-    echo "FATAL: Habitat EGL render probe failed (see ${LOG_DIR}/egl_probe.log)" >&2
-    tail -n 40 "${LOG_DIR}/egl_probe.log" >&2 || true
+    echo "FATAL: Habitat EGL render probe failed in every mode (index/cvd, scan, default, mesa); see ${EGL_PROBE_LOG}" >&2
+    tail -n 60 "${EGL_PROBE_LOG}" >&2 || true
     exit 4
   fi
+elif [ "${HABITAT_GPU_MODE}" = "scan" ]; then
+  if [ -n "${HABITAT_GPU_IDS}" ]; then
+    IFS=',' read -r -a HAB_SCAN_IDS <<<"${HABITAT_GPU_IDS}"
+  elif ! probe_scan; then
+    echo "FATAL: HABITAT_GPU_MODE=scan found no rendering gpu_device_id in 0..${HABITAT_EGL_SCAN_MAX}" >&2
+    tail -n 60 "${EGL_PROBE_LOG}" >&2 || true
+    exit 4
+  fi
+elif [ "${HABITAT_GPU_MODE}" = "mesa" ]; then
+  stage_shipped_mesa
+  MESA_JSON="$(find_mesa_json)"
+  [ -n "${MESA_JSON}" ] || { echo "FATAL: HABITAT_GPU_MODE=mesa but no 50_mesa.json vendor file found" >&2; exit 4; }
 fi
 if [ "${HABITAT_GPU_MODE}" = "index" ]; then
   for w in $(seq 0 $((EVAL_WORKERS - 1))); do
     is_uint "${GPU_IDX[$w]:-}" || { echo "FATAL: HABITAT_GPU_MODE=index but GPU_LIST[$w]=${GPU_LIST[$w]} has no integer index" >&2; exit 4; }
   done
 fi
-echo "[egl] HABITAT_GPU_MODE=${HABITAT_GPU_MODE}"
-grep -h EGL_PROBE_OK "${LOG_DIR}/egl_probe.log" 2>/dev/null || true
+echo "[egl] HABITAT_GPU_MODE=${HABITAT_GPU_MODE} scan_ids=${HAB_SCAN_IDS[*]:-} magnum_devices=${HAB_EGL_DEVS[*]:-}" \
+  "mesa_json=${MESA_JSON:-}"
+case "${HABITAT_GPU_MODE}" in
+  scan) [ "${#HAB_SCAN_IDS[@]}" -ge "${EVAL_WORKERS}" ] \
+          || echo "WARNING: ${#HAB_SCAN_IDS[@]} rendering EGL id(s) for ${EVAL_WORKERS} workers; shards share EGL devices" >&2 ;;
+  default|mesa) echo "WARNING: Habitat renders on the ${HABITAT_GPU_MODE} EGL device (gpu_device_id=-1), not a CUDA-matched" \
+                  "GPU; the policy workers still run on ${GPU_LIST[*]}" >&2 ;;
+esac
+grep -h EGL_PROBE_OK "${EGL_PROBE_LOG}" 2>/dev/null || true
 
 # 4. Bundle type before the big pull + DA3 staging for Spatial-V2 bundles.
 # A Spatial-V2 bundle carries nav_bridge_config.json, model_config.json or bundle_config.json (N0/N1 bundles carry
@@ -564,13 +780,26 @@ check_workers() {  # aborts on any non-zero exit; records clean exits
 T_LAUNCH=$(date +%s)
 for w in $(seq 0 $((EVAL_WORKERS - 1))); do
   GPU="${GPU_LIST[$w]}"
-  if [ "${HABITAT_GPU_MODE}" = "index" ]; then HAB_GPU_ID="${GPU_IDX[$w]}"; else HAB_GPU_ID=0; fi
+  # Habitat process env per HABITAT_GPU_MODE (step 3b); the policy worker always gets CUDA_VISIBLE_DEVICES=${GPU}.
+  HAB_PP_PREFIX=""
+  case "${HABITAT_GPU_MODE}" in
+    index) HAB_GPU_ID="${GPU_IDX[$w]}"; HAB_ENV_ARGS=("CUDA_VISIBLE_DEVICES=${GPU}") ;;
+    cvd) HAB_GPU_ID=0; HAB_ENV_ARGS=("CUDA_VISIBLE_DEVICES=${GPU}") ;;
+    scan) HAB_GPU_ID="${HAB_SCAN_IDS[$((w % ${#HAB_SCAN_IDS[@]}))]}"; HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES) ;;
+    default)
+      HAB_GPU_ID=-1; HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES)
+      if [ "${#HAB_EGL_DEVS[@]}" -gt 0 ]; then HAB_ENV_ARGS+=("MAGNUM_DEVICE=${HAB_EGL_DEVS[$((w % ${#HAB_EGL_DEVS[@]}))]}"); fi ;;
+    mesa) HAB_GPU_ID=-1; HAB_PP_PREFIX="${NUMBA_STUB_DIR}"
+          HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1) ;;
+  esac
   READY="${OUT_DIR}/w${w}.ready"
-  echo "[$(date -u +%FT%TZ)] [launch] w${w} CUDA_VISIBLE_DEVICES=${GPU} habitat_gpu_device_id=${HAB_GPU_ID}"
+  echo "[$(date -u +%FT%TZ)] [launch] w${w} CUDA_VISIBLE_DEVICES=${GPU} habitat_gpu_device_id=${HAB_GPU_ID}" \
+    "habitat_mode=${HABITAT_GPU_MODE} habitat_env=[${HAB_ENV_ARGS[*]}] worker_cuda_visible_devices=${GPU}" \
+    "habitat_pythonpath_prefix=${HAB_PP_PREFIX:-<none>}"
   # `exec` inside the subshell: $! is the eval_nav_closed_loop.py PID itself, so stop_eval_workers' SIGTERM reaches
   # Python (SystemExit 143 -> closes Habitat and reaps nav_policy_worker.py) instead of an intermediate bash.
-  ( exec env CUDA_VISIBLE_DEVICES="${GPU}" LD_LIBRARY_PATH="${HAB_LD}" NAVRUN_ROOT="${NAVRUN_ROOT}" \
-      PYTHONPATH="${NAVRUN_ROOT}:${CODE_DIR}" "${HAB_PY}" -B "${CODE_DIR}/eval_nav_closed_loop.py" \
+  ( exec env "${HAB_ENV_ARGS[@]}" LD_LIBRARY_PATH="${HAB_LD}" NAVRUN_ROOT="${NAVRUN_ROOT}" \
+      PYTHONPATH="${HAB_PP_PREFIX:+${HAB_PP_PREFIX}:}${NAVRUN_ROOT}:${CODE_DIR}" "${HAB_PY}" -B "${CODE_DIR}/eval_nav_closed_loop.py" \
       "${BUNDLE_FLAG[@]}" "${EXTRA_FLAGS[@]}" \
       --split-key "${SPLIT}" --split-manifest "${SPLIT_MANIFEST}" --out-dir "${OUT_DIR}" \
       --max-episodes "${MAX_EPISODES}" --max-steps "${MAX_STEPS}" --image-size "${IMAGE_SIZE}" \
@@ -578,6 +807,7 @@ for w in $(seq 0 $((EVAL_WORKERS - 1))); do
       --worker-python "${PYTHON_BIN}" --worker-pythonpath "${WORKER_PP}" --navrun-root "${NAVRUN_ROOT}" \
       --shm-dir "${SHM_DIR}" --ready-marker-file "${READY}" \
       --worker-idx "${w}" --num-workers "${EVAL_WORKERS}" --habitat-gpu-device-id "${HAB_GPU_ID}" \
+      --worker-cuda-visible-devices "${GPU}" \
       >"${LOG_DIR}/w${w}.out" 2>"${LOG_DIR}/w${w}.err" ) &
   EVAL_PIDS[$w]=$!
   echo "[$(date -u +%FT%TZ)] [launch] w${w} eval pid=${EVAL_PIDS[$w]}"

@@ -259,6 +259,7 @@ class PolicyIPCClient:
         fast_deltanet_backend: str = "",
         action_exit_layer: Optional[int] = None,
         allow_untrained_nav_head: bool = False,
+        cuda_visible_devices: Optional[str] = None,
     ) -> None:
         if not tiny:
             validate_eval_bundle_for_closed_loop(
@@ -310,6 +311,10 @@ class PolicyIPCClient:
         # The Habitat env's LD_LIBRARY_PATH (conda libstdc++) must never leak into the PyTorch worker.
         if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
             env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
+        # Pins the PyTorch policy worker to its own GPU, independent of the Habitat process's CUDA_VISIBLE_DEVICES
+        # (which may be unset so EGL sees every device). None = inherit.
+        if cuda_visible_devices is not None:
+            env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
 
         self._stderr_fh = stderr_log.open("w", encoding="utf-8") if stderr_log is not None else None
         self.proc = subprocess.Popen(
@@ -399,14 +404,27 @@ class PolicyIPCClient:
             self._stderr_fh = None
 
 
+def _check_mesa_llvm_isolation(gpu_device_id: int) -> None:
+    """Fail fast instead of segfaulting: Mesa llvmpipe (LIBGL_ALWAYS_SOFTWARE=1) JITs shaders with its own LLVM, and
+    numba's llvmlite libLLVM-14 in the same process hijacks it through STB_GNU_UNIQUE statics. The launcher's mesa
+    mode puts habitat_numba_stub/ first on PYTHONPATH so habitat_sim -> quaternion never loads llvmlite."""
+    if int(gpu_device_id) == -1 and os.environ.get("LIBGL_ALWAYS_SOFTWARE") == "1" and "llvmlite" in sys.modules:
+        raise RuntimeError(
+            "Mesa software EGL with llvmlite loaded would segfault in llvmpipe's first shader JIT; "
+            "put habitat_numba_stub/ first on PYTHONPATH for the Habitat process"
+        )
+
+
 class _HabitatGpuProxy:
-    """Delegates to `habitat_sim` but pins `SimulatorConfiguration().gpu_device_id` (EGL device index)."""
+    """Delegates to `habitat_sim` but pins `SimulatorConfiguration().gpu_device_id` (CUDA device id matched against
+    each EGL device's EGL_CUDA_DEVICE_NV; -1 = Magnum's default EGL device, selectable with MAGNUM_DEVICE)."""
 
     def __init__(self, hs_module: object, gpu_device_id: int) -> None:
         self._hs = hs_module
         self._gpu_device_id = int(gpu_device_id)
 
     def SimulatorConfiguration(self, *args, **kwargs):  # noqa: N802 (mirror habitat_sim API)
+        _check_mesa_llvm_isolation(self._gpu_device_id)
         sc = self._hs.SimulatorConfiguration(*args, **kwargs)
         sc.gpu_device_id = self._gpu_device_id
         return sc
@@ -496,14 +514,15 @@ def build_summary(
     }
 
 
-def default_shm_path(shm_dir: Optional[Path], worker_idx: Optional[int]) -> Path:
+def default_shm_path(shm_dir: Optional[Path], worker_idx: Optional[int], gpu: Optional[str] = None) -> Path:
     """Unique per process: GPU tag + worker index + PID, so parallel workers never share a buffer."""
     if shm_dir is None:
         dev_shm = Path("/dev/shm")
         shm_dir = dev_shm if (dev_shm.is_dir() and os.access(str(dev_shm), os.W_OK)) else Path(
             os.environ.get("TMPDIR", "/tmp")
         )
-    gpu_tag = os.environ.get("CUDA_VISIBLE_DEVICES", "0").replace(",", "_") or "none"
+    gpu_src = gpu if gpu is not None else os.environ.get("CUDA_VISIBLE_DEVICES", "0")
+    gpu_tag = gpu_src.replace(",", "_").replace("/", "_") or "none"
     w_tag = "s" if worker_idx is None else str(int(worker_idx))
     return Path(shm_dir) / f"nav_e2e_vla_ipc_rgb_g{gpu_tag}_w{w_tag}_p{os.getpid()}.bin"
 
@@ -532,9 +551,12 @@ def evaluate_closed_loop(
     ready_marker_file: Optional[Path] = None,
     worker_idx: Optional[int] = None,
     num_workers: int = 1,
-    habitat_gpu_device_id: int = -1,
+    habitat_gpu_device_id: Optional[int] = None,
+    worker_cuda_visible_devices: Optional[str] = None,
 ) -> dict:
     sharded = worker_idx is not None
+    if habitat_gpu_device_id is not None and int(habitat_gpu_device_id) < -1:
+        raise ValueError(f"habitat_gpu_device_id must be >= -1 (-1 = default EGL device), got {habitat_gpu_device_id}")
     if not sharded and num_workers != 1:
         raise ValueError("--num-workers > 1 requires --worker-idx (or --merge-only)")
     if not tiny:
@@ -560,7 +582,7 @@ def evaluate_closed_loop(
     prefix = f"w{int(worker_idx)}_" if sharded else ""
 
     if shm_path is None:
-        shm_path = default_shm_path(shm_dir, worker_idx)
+        shm_path = default_shm_path(shm_dir, worker_idx, gpu=worker_cuda_visible_devices)
     manifest_sha = hashlib.sha256(split_manifest_path.read_bytes()).hexdigest()
 
     client: Optional[PolicyIPCClient] = None
@@ -592,6 +614,7 @@ def evaluate_closed_loop(
             fast_deltanet_backend=fast_deltanet_backend,
             action_exit_layer=action_exit_layer,
             allow_untrained_nav_head=allow_untrained_nav_head,
+            cuda_visible_devices=worker_cuda_visible_devices,
         )
         if ready_marker_file is not None:
             ready_marker_file.parent.mkdir(parents=True, exist_ok=True)
@@ -611,8 +634,8 @@ def evaluate_closed_loop(
 
         cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
         env = Environment(config=cfg)
-        if habitat_gpu_device_id >= 0:
-            env.hs = _HabitatGpuProxy(env.hs, habitat_gpu_device_id)
+        if habitat_gpu_device_id is not None:  # None = navrun default; -1 = Magnum default EGL device
+            env.hs = _HabitatGpuProxy(env.hs, int(habitat_gpu_device_id))
 
         with episodes_jsonl.open("w", encoding="utf-8") as jf:
             for idx, ep in enumerate(ordered_eps, start=1):
@@ -768,7 +791,16 @@ def evaluate_closed_loop(
             "worker_ready": client.ready_info if client is not None else None,
             "hostname": socket.gethostname(),
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
-            "habitat_gpu_device_id": int(habitat_gpu_device_id),
+            "habitat_gpu_device_id": None if habitat_gpu_device_id is None else int(habitat_gpu_device_id),
+            "worker_cuda_visible_devices": (
+                worker_cuda_visible_devices
+                if worker_cuda_visible_devices is not None
+                else os.environ.get("CUDA_VISIBLE_DEVICES")
+            ),
+            "magnum_device": os.environ.get("MAGNUM_DEVICE"),
+            "egl_vendor_files": os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES"),
+            "libgl_always_software": os.environ.get("LIBGL_ALWAYS_SOFTWARE"),
+            "habitat_numba": getattr(sys.modules.get("numba"), "__version__", None),
             "shm_path": str(shm_path),
             "action_counts": action_counts,
             "elapsed_s": elapsed_s,
@@ -992,9 +1024,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--merge-only", action="store_true", help="Merge w{i}_* shards into pooled summary.json")
     ap.add_argument(
         "--habitat-gpu-device-id",
+        "--gpu-id",
+        dest="habitat_gpu_device_id",
         type=int,
-        default=-1,
-        help="Habitat EGL gpu_device_id (-1 = navrun default 0)",
+        default=None,
+        help="Habitat sim_cfg.gpu_device_id: 0..N = CUDA device id matched against EGL_CUDA_DEVICE_NV, "
+        "-1 = Magnum default EGL device (MAGNUM_DEVICE / Mesa); unset = navrun default",
+    )
+    ap.add_argument(
+        "--worker-cuda-visible-devices",
+        type=str,
+        default=None,
+        help="CUDA_VISIBLE_DEVICES for the nav_policy_worker.py subprocess only (default $NAV_WORKER_CUDA_VISIBLE_DEVICES, "
+        "else inherit); the Habitat process keeps its own CUDA_VISIBLE_DEVICES",
     )
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument(
@@ -1003,6 +1045,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Unit tests only: allow evaluating an untrained Spatial-V2 nav head or QA-only bundle",
     )
     args = ap.parse_args(argv)
+    if args.habitat_gpu_device_id is not None and args.habitat_gpu_device_id < -1:
+        ap.error(f"--habitat-gpu-device-id must be >= -1, got {args.habitat_gpu_device_id}")
+    if args.worker_cuda_visible_devices is None:
+        args.worker_cuda_visible_devices = os.environ.get("NAV_WORKER_CUDA_VISIBLE_DEVICES")
     install_sigterm_handler()
 
     if args.merge_only:
@@ -1040,6 +1086,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         worker_idx=args.worker_idx,
         num_workers=args.num_workers,
         habitat_gpu_device_id=args.habitat_gpu_device_id,
+        worker_cuda_visible_devices=args.worker_cuda_visible_devices,
     )
 
 

@@ -122,6 +122,34 @@ class Environment:
         if not (self.scenes / scene / (scene + '.navmesh')).is_file():
             raise FileNotFoundError(scene)
         sc = self.hs.SimulatorConfiguration()
+        gid, raw_cvd, env = int(sc.gpu_device_id), os.environ.get('CUDA_VISIBLE_DEVICES'), os.environ
+        if env.get('FAKE_SIM_LOG'):
+            with open(env['FAKE_SIM_LOG'], 'a') as f:
+                f.write('SIM_LOAD gid=%d cvd=%s magnum=%s vendor=%s sw=%s\\n' % (
+                    gid, '<unset>' if raw_cvd is None else raw_cvd, env.get('MAGNUM_DEVICE', ''),
+                    env.get('__EGL_VENDOR_LIBRARY_FILENAMES', ''), env.get('LIBGL_ALWAYS_SOFTWARE', '')))
+        # FAKE_EGL_MODE: physical = EGL_CUDA_DEVICE_NV reports physical ids, reachable only with CVD unset;
+        # default = no CUDA id matches, gpu_device_id=-1 renders on MAGNUM_DEVICE in FAKE_EGL_MAGNUM_OK;
+        # mesa = only software Mesa EGL renders; off = nothing renders.
+        mode = env.get('FAKE_EGL_MODE', '')
+        ok = True
+        if mode == 'physical':
+            ok = not raw_cvd and str(gid) in env.get('FAKE_EGL_PHYS_IDS', '').split(',')
+        elif mode == 'default':
+            ok = gid == -1 and env.get('MAGNUM_DEVICE', '') in env.get('FAKE_EGL_MAGNUM_OK', '').split(',')
+        elif mode == 'mesa':
+            # Real llvmpipe segfaults if numba's llvmlite LLVM shares the process: numba must be habitat_numba_stub
+            try:
+                import numba as _nb
+                stub = str(getattr(_nb, '__version__', '')).endswith('+mesa_cpu_stub')
+            except ImportError:
+                stub = False
+            ok = (gid == -1 and env.get('LIBGL_ALWAYS_SOFTWARE') == '1' and stub
+                  and env.get('__EGL_VENDOR_LIBRARY_FILENAMES', '').endswith('50_mesa.json'))
+        elif mode == 'off':
+            ok = False
+        if not ok:
+            raise RuntimeError('fake EGL (%s): unable to find CUDA device %d among 9 EGL devices in total' % (mode, gid))
         cvd = [x for x in os.environ.get('CUDA_VISIBLE_DEVICES', '').split(',') if x]
         if os.environ.get('FAKE_EGL_HONORS_CVD') == '1' and sc.gpu_device_id >= max(len(cvd), 1):
             raise RuntimeError('fake EGL: no device %d among %s' % (sc.gpu_device_id, cvd))
@@ -364,6 +392,7 @@ def test_resolve_navrun_root_precedence(monkeypatch: pytest.MonkeyPatch, tmp_pat
         evm.shard_episodes([1, 2], 4, 4)
     p = evm.default_shm_path(tmp_path, 3)
     assert p.parent == tmp_path and f"_w3_p{os.getpid()}" in p.name
+    assert "_g5_w3_" in evm.default_shm_path(tmp_path, 3, gpu="5").name
 
 
 def test_aggregate_matches_navrun_and_paths_resolve_sibling_inputs(fake: Dict[str, Path]) -> None:
@@ -720,6 +749,9 @@ def _launcher_sandbox(fake: Dict[str, Path]) -> Dict[str, object]:
         "#!/usr/bin/env bash\n"
         'D="$(cd "$(dirname "$0")/.." && pwd)"\n'
         f'echo "HABPY $(date +%s.%N) PID=$$ CVD=${{CUDA_VISIBLE_DEVICES:-}} $*" >> {tmp / "hab_argv.log"}\n'
+        'case "$*" in *egl_enum.py*) if [ -n "${FAKE_EGL_ENUM_COUNT:-}" ]; then echo "[egl_enum] fake"; '
+        'echo "EGL_DEVICE_COUNT=${FAKE_EGL_ENUM_COUNT}"; for i in $(seq 0 $((FAKE_EGL_ENUM_COUNT - 1))); do '
+        'echo "EGL_DEVICE ${i} cuda_device=none(err=0x300c) drm=/dev/dri/card${i}"; done; exit 0; fi ;; esac\n'
         'export PYTHONPATH="$D/fake_site${PYTHONPATH:+:$PYTHONPATH}"\n'
         f'exec {sys.executable} "$@"\n',
         encoding="utf-8",
@@ -788,7 +820,7 @@ def test_launcher_bash_syntax_and_zero_home_writes_static() -> None:
     assert 'cd "${WORK_ROOT}" && ulimit -c 0' in src
     assert 'MIN_TMP_GIB="${MIN_TMP_GIB:-90}"' in src
     assert "/sbin:/usr/sbin" in src and "libEGL_nvidia.so.0" in src
-    assert "( exec env CUDA_VISIBLE_DEVICES=" in src
+    assert '( exec env "${HAB_ENV_ARGS[@]}"' in src and '--worker-cuda-visible-devices "${GPU}"' in src
 
 
 def test_launcher_two_workers_stagger_merge_and_upload(fake: Dict[str, Path]) -> None:
@@ -1062,6 +1094,136 @@ def test_launcher_egl_probe_uses_nonzero_index_and_maps_uuids(fake: Dict[str, Pa
     rp = subprocess.run([sys.executable, "-B", str(probe), str(fake["manifest"]), SPLIT, "32", "GPU-fake0002"],
                         env=penv, capture_output=True, text=True, timeout=120)
     assert rp.returncode == 3 and "EGL_PROBE_BAD_GPU_ID" in rp.stderr and "Traceback" not in rp.stderr, rp.stderr
+    rp2 = subprocess.run([sys.executable, "-B", str(probe), str(fake["manifest"]), SPLIT, "32", "-2"],
+                         env=penv, capture_output=True, text=True, timeout=120)
+    assert rp2.returncode == 3 and "EGL_PROBE_BAD_GPU_ID" in rp2.stderr, rp2.stderr
+
+
+def _worker_cvds(log: Path) -> List[str]:
+    return [ln.split("cvd=")[1].split()[0] for ln in log.read_text().splitlines() if ln.startswith("WORKER_START")]
+
+
+def _local_out(work_root: Path) -> Path:
+    outs = [d for d in (work_root / "out").iterdir() if d.is_dir()]
+    assert len(outs) == 1, outs
+    return outs[0]
+
+
+def test_worker_cuda_visible_devices_pins_only_the_policy_worker(fake: Dict[str, Path]) -> None:
+    """--worker-cuda-visible-devices sets CUDA_VISIBLE_DEVICES on nav_policy_worker.py only; Habitat keeps its own."""
+    simlog = fake["tmp"] / "sim_wcvd.log"
+    out = fake["tmp"] / "wcvd"
+    _run_eval(fake, out, "--worker-idx", "0", "--num-workers", "1", "--gpu-id", "-1",
+              "--worker-cuda-visible-devices", "3", CUDA_VISIBLE_DEVICES="0,1,2,3", FAKE_SIM_LOG=str(simlog))
+    assert _worker_cvds(fake["log"]) == ["3"]
+    loads = simlog.read_text().splitlines()
+    assert loads and all(ln.startswith("SIM_LOAD gid=-1 cvd=0,1,2,3 ") for ln in loads), loads
+    meta = json.loads((out / "w0_meta.json").read_text())
+    assert meta["cuda_visible_devices"] == "0,1,2,3" and meta["worker_cuda_visible_devices"] == "3"
+    assert meta["habitat_gpu_device_id"] == -1 and "_g3_w0_" in meta["shm_path"]
+
+    # $NAV_WORKER_CUDA_VISIBLE_DEVICES is the flag's default; --habitat-gpu-device-id 5 pins Habitat to CUDA id 5
+    out2 = fake["tmp"] / "wcvd_env"
+    _run_eval(fake, out2, "--worker-idx", "0", "--num-workers", "1", "--habitat-gpu-device-id", "5",
+              CUDA_VISIBLE_DEVICES="", NAV_WORKER_CUDA_VISIBLE_DEVICES="2", FAKE_SIM_LOG=str(simlog))
+    assert _worker_cvds(fake["log"]) == ["3", "2"]
+    assert simlog.read_text().splitlines()[-1].startswith("SIM_LOAD gid=5 cvd= ")
+    assert json.loads((out2 / "w0_meta.json").read_text())["worker_cuda_visible_devices"] == "2"
+
+    # Neither flag nor env: the worker inherits the evaluator's CUDA_VISIBLE_DEVICES; no gpu id = navrun default
+    out3 = fake["tmp"] / "wcvd_inherit"
+    _run_eval(fake, out3, "--worker-idx", "0", "--num-workers", "1", CUDA_VISIBLE_DEVICES="1",
+              FAKE_SIM_LOG=str(simlog))
+    assert _worker_cvds(fake["log"]) == ["3", "2", "1"]
+    assert simlog.read_text().splitlines()[-1].startswith("SIM_LOAD gid=0 cvd=1 ")
+    assert json.loads((out3 / "w0_meta.json").read_text())["habitat_gpu_device_id"] is None
+
+    r = _run_eval(fake, fake["tmp"] / "wcvd_bad", "--gpu-id", "-2", check=False)
+    assert r.returncode == 2 and "must be >= -1" in r.stderr, r.stderr
+
+
+def test_launcher_egl_scan_finds_physical_ids_with_habitat_cvd_unset(fake: Dict[str, Path]) -> None:
+    """index/cvd fail; with Habitat CUDA_VISIBLE_DEVICES unset the scan finds EGL CUDA ids 4..7 for GPUs 0..3."""
+    sb = _launcher_sandbox(fake)
+    simlog = fake["tmp"] / "sim_scan.log"
+    r = _run_launcher(sb, EVAL_WORKERS="4", CUDA_VISIBLE_DEVICES="0,1,2,3", MAX_EPISODES="4", FAKE_EGL_HONORS_CVD="0",
+                      FAKE_EGL_MODE="physical", FAKE_EGL_PHYS_IDS="4,5,6,7", FAKE_SIM_LOG=str(simlog))
+    assert r.returncode == 0, _launcher_out(r)
+    out = r.stdout
+    assert "HABITAT_GPU_MODE=scan scan_ids=4 5 6 7 magnum_devices= " in out
+    for w in range(4):
+        assert (f"[launch] w{w} CUDA_VISIBLE_DEVICES={w} habitat_gpu_device_id={4 + w} habitat_mode=scan "
+                f"habitat_env=[-u CUDA_VISIBLE_DEVICES] worker_cuda_visible_devices={w}") in out
+    assert _worker_cvds(fake["log"]) == ["0", "1", "2", "3"]
+    local = _local_out(sb["tmp"] / "work")  # type: ignore[operator]
+    for w in range(4):
+        m = json.loads((local / f"w{w}_meta.json").read_text())
+        assert m["habitat_gpu_device_id"] == 4 + w and m["cuda_visible_devices"] is None, m
+        assert m["worker_cuda_visible_devices"] == str(w)
+    assert "GCS_UPLOAD_DONE" in out
+    plog = (local / "logs" / "egl_probe.log").read_text()
+    i_idx = plog.index("[egl_probe] CUDA_VISIBLE_DEVICES=1 gpu_device_id=1\n")
+    i_cvd = plog.index("[egl_probe] CUDA_VISIBLE_DEVICES=1 gpu_device_id=0\n")
+    i_scan = plog.index("[egl_probe] CUDA_VISIBLE_DEVICES=<unset> gpu_device_id=0\n")
+    assert i_idx < i_cvd < i_scan and "[egl_probe] CUDA_VISIBLE_DEVICES=<unset> gpu_device_id=8" in plog
+    assert plog.count("EGL_PROBE_OK") == 4 and "MAGNUM_DEVICE" not in plog and "LIBGL_ALWAYS_SOFTWARE" not in plog
+    assert "[egl_host]" in plog and "[egl_enum] cvd_unset" in plog and "[egl_enum] cvd=1" in plog
+    # The real ctypes EGL dump never fails, with or without a usable libEGL on this host
+    enum = next((sb["tmp"] / "work").glob("egl_enum.py"))  # type: ignore[operator]
+    re_ = subprocess.run([sys.executable, "-B", "-I", str(enum), "unit"], capture_output=True, text=True, timeout=120)
+    assert re_.returncode == 0 and "[egl_enum] unit" in re_.stdout, re_.stdout + re_.stderr
+    assert any(k in re_.stdout for k in ("EGL_DEVICE_COUNT=", "EGL_ENUM_UNAVAILABLE", "EGL_ENUM_ERROR")), re_.stdout
+
+
+def test_launcher_egl_falls_back_to_gpu_id_minus1_default_then_mesa(fake: Dict[str, Path]) -> None:
+    """No EGL device answers a CUDA id: gpu_device_id=-1 on the default EGL devices, then Mesa, then fail closed."""
+    common = dict(EVAL_WORKERS="2", CUDA_VISIBLE_DEVICES="0,1", MAX_EPISODES="2", FAKE_EGL_HONORS_CVD="0",
+                  FAKE_EGL_ENUM_COUNT="9")
+    sb = _launcher_sandbox(fake)
+    r = _run_launcher(sb, FAKE_EGL_MODE="default", FAKE_EGL_MAGNUM_OK="2,3", **common)
+    assert r.returncode == 0, _launcher_out(r)
+    assert "9 EGL device(s) enumerated" in r.stdout and "HABITAT_GPU_MODE=default scan_ids= magnum_devices=2 3 " in r.stdout
+    for w in range(2):
+        assert (f"[launch] w{w} CUDA_VISIBLE_DEVICES={w} habitat_gpu_device_id=-1 habitat_mode=default "
+                f"habitat_env=[-u CUDA_VISIBLE_DEVICES MAGNUM_DEVICE={2 + w}] worker_cuda_visible_devices={w}") in r.stdout
+    assert "WARNING: Habitat renders on the default EGL device" in r.stderr
+    assert _worker_cvds(fake["log"]) == ["0", "1"]
+    local = _local_out(sb["tmp"] / "work")  # type: ignore[operator]
+    for w in range(2):
+        m = json.loads((local / f"w{w}_meta.json").read_text())
+        assert m["habitat_gpu_device_id"] == -1 and m["magnum_device"] == str(2 + w) and m["cuda_visible_devices"] is None
+        assert m["worker_cuda_visible_devices"] == str(w)
+    plog = (local / "logs" / "egl_probe.log").read_text()
+    assert plog.index("CUDA_VISIBLE_DEVICES=<unset> gpu_device_id=8\n") < plog.index("gpu_device_id=-1 MAGNUM_DEVICE=0")
+    assert "gpu_device_id=-1 MAGNUM_DEVICE=8" in plog and "LIBGL_ALWAYS_SOFTWARE" not in plog
+
+    # Only software Mesa EGL renders -> mesa mode; the policy workers still get GPUs 0 and 1
+    mesa_json = fake["tmp"] / "vendor" / "50_mesa.json"
+    mesa_json.parent.mkdir(parents=True, exist_ok=True)
+    mesa_json.write_text('{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}\n', encoding="utf-8")
+    wr2 = fake["tmp"] / "work_mesa"
+    r2 = _run_launcher(sb, FAKE_EGL_MODE="mesa", MESA_EGL_VENDOR_JSON=str(mesa_json), WORK_ROOT=str(wr2), **common)
+    assert r2.returncode == 0, _launcher_out(r2)
+    assert f"HABITAT_GPU_MODE=mesa scan_ids= magnum_devices= mesa_json={mesa_json}" in r2.stdout
+    for w in range(2):
+        assert (f"[launch] w{w} CUDA_VISIBLE_DEVICES={w} habitat_gpu_device_id=-1 habitat_mode=mesa habitat_env=[-u "
+                f"CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={mesa_json} LIBGL_ALWAYS_SOFTWARE=1] "
+                f"worker_cuda_visible_devices={w}") in r2.stdout
+    assert _worker_cvds(fake["log"]) == ["0", "1", "0", "1"]
+    stub_dir = LAUNCHER.parent / "habitat_numba_stub"
+    for w in range(2):
+        assert f"worker_cuda_visible_devices={w} habitat_pythonpath_prefix={stub_dir}" in r2.stdout
+    m0 = json.loads((_local_out(wr2) / "w0_meta.json").read_text())
+    assert m0["habitat_gpu_device_id"] == -1 and m0["egl_vendor_files"] == str(mesa_json)
+    assert m0["libgl_always_software"] == "1" and m0["habitat_numba"] == "0.0.0+mesa_cpu_stub"
+    assert "nav_mesa_llvmpipe" not in (sb["tmp"] / "gcloud.log").read_text()  # explicit vendor file: no shipped-Mesa pull
+
+    # Nothing renders in any mode -> exit 4 before any bundle access
+    (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+    r3 = _run_launcher(sb, FAKE_EGL_MODE="off", MESA_EGL_VENDOR_JSON=str(mesa_json),
+                       WORK_ROOT=str(fake["tmp"] / "work_off"), **common)
+    assert r3.returncode == 4 and "render probe failed in every mode" in r3.stderr, _launcher_out(r3)
+    assert "final_bundle" not in (sb["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
 
 
 NOISY_WORKER_WRAPPER = r'''
@@ -1150,3 +1312,94 @@ def test_merge_fails_closed_on_cross_worker_config_mismatch(fake: Dict[str, Path
     _run_eval(fake, out2, "--merge-only", "--num-workers", "2")
     summ = json.loads((out2 / "summary.json").read_text())
     assert summ["num_episodes"] == N_EPISODES and summ["temperature"] == 0.0 and summ["min_stop_steps"] == 0
+
+
+def test_habitat_numba_stub_contract(tmp_path: Path) -> None:
+    """The Mesa-mode numba stand-in: identity jit/njit, prange=range, and NO vectorize so quaternion falls back."""
+    stub = LAUNCHER.parent / "habitat_numba_stub"
+    code = (
+        "import numba\n"
+        "f = lambda x: x + 1\n"
+        "assert numba.__version__.endswith('+mesa_cpu_stub'), numba.__file__\n"
+        "assert numba.jit(f) is f and numba.njit(f) is f\n"
+        "assert numba.jit(nopython=True, parallel=True, fastmath=True)(f) is f and numba.prange is range\n"
+        "try:\n"
+        "    from numba import njit, jit, vectorize, int64, float64, complex128  # quaternion's import line\n"
+        "except ImportError:\n"
+        "    print('QUATERNION_FALLBACK_OK')\n"
+        "import sys; assert 'llvmlite' not in sys.modules\n"
+    )
+    r = subprocess.run([sys.executable, "-B", "-c", code], env={**os.environ, "PYTHONPATH": str(stub)},
+                       capture_output=True, text=True, timeout=120, cwd=str(tmp_path))
+    assert r.returncode == 0 and "QUATERNION_FALLBACK_OK" in r.stdout, r.stdout + r.stderr
+
+
+def test_mesa_guard_refuses_llvmlite_in_habitat_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import eval_nav_closed_loop as e
+
+    class _HS:
+        class SimulatorConfiguration:
+            gpu_device_id = 0
+
+    monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+    monkeypatch.setitem(sys.modules, "llvmlite", types.ModuleType("llvmlite"))
+    with pytest.raises(RuntimeError, match="habitat_numba_stub"):
+        e._HabitatGpuProxy(_HS, -1).SimulatorConfiguration()
+    assert e._HabitatGpuProxy(_HS, 0).SimulatorConfiguration().gpu_device_id == 0  # NVIDIA EGL: no Mesa JIT
+    monkeypatch.delenv("LIBGL_ALWAYS_SOFTWARE")
+    assert e._HabitatGpuProxy(_HS, -1).SimulatorConfiguration().gpu_device_id == -1
+    monkeypatch.setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+    monkeypatch.delitem(sys.modules, "llvmlite")
+    assert e._HabitatGpuProxy(_HS, -1).SimulatorConfiguration().gpu_device_id == -1
+
+
+def test_launcher_mesa_uses_shipped_llvmpipe_from_gcs_dir_or_host(fake: Dict[str, Path]) -> None:
+    """Mesa mode prefers the shipped llvmpipe (sha-verified GCS tar or MESA_LLVMPIPE_DIR) via an absolute-path vendor
+    file; a missing shipped tar falls back to the host Mesa; every Habitat process gets habitat_numba_stub first."""
+    common = dict(EVAL_WORKERS="2", CUDA_VISIBLE_DEVICES="0,1", MAX_EPISODES="2", FAKE_EGL_HONORS_CVD="0",
+                  FAKE_EGL_ENUM_COUNT="9", FAKE_EGL_MODE="mesa")
+    sb = _launcher_sandbox(fake)
+    stub_dir = LAUNCHER.parent / "habitat_numba_stub"
+    src = fake["tmp"] / "mesasrc"
+    (src / "nav_mesa_llvmpipe" / "lib").mkdir(parents=True, exist_ok=True)
+    (src / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").write_bytes(b"fake")
+    _tar_zst(src, ["nav_mesa_llvmpipe"], sb["assets_dir"] / "nav_mesa_llvmpipe_26.3.1.tar.zst")  # type: ignore[operator]
+
+    # (1) auto falls through to mesa; the shipped tar is fetched, sha-checked and named by absolute path
+    wr = fake["tmp"] / "work_shipped"
+    r = _run_launcher(sb, WORK_ROOT=str(wr), **common)
+    assert r.returncode == 0, _launcher_out(r)
+    vjson = wr / "mesa_llvmpipe" / "50_mesa.json"
+    lib = json.loads(vjson.read_text())["ICD"]["library_path"]
+    assert lib.endswith("/stage/nav_mesa_llvmpipe/lib/libEGL_mesa.so.0") and Path(lib).is_file(), lib
+    assert f"HABITAT_GPU_MODE=mesa scan_ids= magnum_devices= mesa_json={vjson}" in r.stdout
+    assert "[stage] sha256 OK nav_mesa_llvmpipe_26.3.1.tar.zst" in r.stdout
+    for w in range(2):
+        assert (f"habitat_env=[-u CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={vjson} LIBGL_ALWAYS_SOFTWARE=1] "
+                f"worker_cuda_visible_devices={w} habitat_pythonpath_prefix={stub_dir}") in r.stdout
+    assert _worker_cvds(fake["log"]) == ["0", "1"]
+    m1 = json.loads((_local_out(wr) / "w1_meta.json").read_text())
+    assert m1["egl_vendor_files"] == str(vjson) and m1["habitat_numba"] == "0.0.0+mesa_cpu_stub"
+    plog = (_local_out(wr) / "logs" / "egl_probe.log").read_text()
+    assert "LIBGL_ALWAYS_SOFTWARE=1" in plog and "EGL_PROBE_OK gpu_device_id=-1" in plog
+
+    # (2) explicit mesa mode + pre-staged MESA_LLVMPIPE_DIR: no GCS pull of the Mesa tar
+    (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+    wr2 = fake["tmp"] / "work_localmesa"
+    r2 = _run_launcher(sb, WORK_ROOT=str(wr2), HABITAT_GPU_MODE="mesa", MESA_LLVMPIPE_DIR=str(src / "nav_mesa_llvmpipe"),
+                       **common)
+    assert r2.returncode == 0, _launcher_out(r2)
+    lib2 = json.loads((wr2 / "mesa_llvmpipe" / "50_mesa.json").read_text())["ICD"]["library_path"]
+    assert lib2 == str((src / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").resolve())
+    assert "nav_mesa_llvmpipe" not in (sb["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
+
+    # (3) no shipped tar on GCS: say so and fall back to the host / env 50_mesa.json (never fatal by itself)
+    (sb["assets_dir"] / "nav_mesa_llvmpipe_26.3.1.tar.zst").rename(  # type: ignore[operator]
+        sb["assets_dir"] / "nav_mesa_llvmpipe_26.3.1.tar.zst.hidden")  # type: ignore[operator]
+    wr3 = fake["tmp"] / "work_hostmesa"
+    r3 = _run_launcher(sb, WORK_ROOT=str(wr3), HABITAT_GPU_MODE="mesa", **common)
+    assert "not found; mesa mode uses the host Mesa" in r3.stdout, _launcher_out(r3)
+    assert not (wr3 / "mesa_llvmpipe" / "50_mesa.json").exists()
+
