@@ -664,7 +664,12 @@ case "${cmd}" in
     if [[ "${dst}" == */ ]]; then mkdir -p "${d}"; cp "${s}" "${d}"; else mkdir -p "$(dirname "${d}")"; cp "${s}" "${d}"; fi
     ;;
   ls)
+    [ "${FAKE_GCLOUD_LS_FAIL:-0}" = 1 ] && { echo "ERROR: (gcloud.storage.ls) injected transient failure" >&2; exit 1; }
     p="$(map "${args[0]}")"; [ -e "${p}" ] || { echo "One or more URLs matched no objects." >&2; exit 1; }
+    if [ -d "${p}" ]; then
+      for e in "${p%/}"/*; do n="${e##*/}"; if [ -d "${e}" ]; then echo "${args[0]%/}/${n}/"; else echo "${args[0]%/}/${n}"; fi; done
+      exit 0
+    fi
     if [ "${long}" = 1 ]; then printf '%10d  2026-11-29T00:00:00Z  %s\n' "$(stat -c %s "${p}")" "${args[0]}"; else echo "${args[0]}"; fi
     ;;
   du)
@@ -672,6 +677,17 @@ case "${cmd}" in
     printf '%d  %s\n' "$(find "${p}" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')" "${args[0]}"
     ;;
   *) echo "fake gcloud: unsupported ${cmd}" >&2; exit 2 ;;
+esac
+'''
+
+
+FAKE_NVIDIA_SMI = r'''#!/usr/bin/env bash
+# Fake nvidia-smi: 4 GPUs, index i <-> GPU-fake000i.
+case "$*" in
+  *index,uuid*) for i in 0 1 2 3; do echo "${i}, GPU-fake000${i}"; done ;;
+  *index,name,memory.total*) echo "index, name, memory.total [MiB]"; for i in 0 1 2 3; do echo "${i}, FAKE H100, 81559 MiB"; done ;;
+  *index*) for i in 0 1 2 3; do echo "${i}"; done ;;
+  *) echo "fake nvidia-smi" ;;
 esac
 '''
 
@@ -703,7 +719,7 @@ def _launcher_sandbox(fake: Dict[str, Path]) -> Dict[str, object]:
     (hab_bin / "python").write_text(
         "#!/usr/bin/env bash\n"
         'D="$(cd "$(dirname "$0")/.." && pwd)"\n'
-        f'echo "HABPY $(date +%s.%N) CVD=${{CUDA_VISIBLE_DEVICES:-}} $*" >> {tmp / "hab_argv.log"}\n'
+        f'echo "HABPY $(date +%s.%N) PID=$$ CVD=${{CUDA_VISIBLE_DEVICES:-}} $*" >> {tmp / "hab_argv.log"}\n'
         'export PYTHONPATH="$D/fake_site${PYTHONPATH:+:$PYTHONPATH}"\n'
         f'exec {sys.executable} "$@"\n',
         encoding="utf-8",
@@ -720,6 +736,8 @@ def _launcher_sandbox(fake: Dict[str, Path]) -> Dict[str, object]:
     fakebin.mkdir(exist_ok=True)
     (fakebin / "gcloud").write_text(FAKE_GCLOUD, encoding="utf-8")
     (fakebin / "gcloud").chmod(0o755)
+    (fakebin / "nvidia-smi").write_text(FAKE_NVIDIA_SMI, encoding="utf-8")
+    (fakebin / "nvidia-smi").chmod(0o755)
     gcfg = tmp / "gcfg_src"
     gcfg.mkdir(exist_ok=True)
     (gcfg / "credentials.db").write_text("fake", encoding="utf-8")
@@ -766,6 +784,11 @@ def test_launcher_bash_syntax_and_zero_home_writes_static() -> None:
         assert f'export {var}="${{' in src or f'export {var}="' in src, var
     assert "PYTHONDONTWRITEBYTECODE=1" in src and "/proc/${ORCH_MAIN_PID}/fd/${fd}" in src
     assert "2>&1 | zstd" not in src and "2>&1 | tar" not in src
+    assert 'printf "%d"' not in src and "printf '%d'" not in src, "32-bit awk %d byte sums clamp on mawk"
+    assert 'cd "${WORK_ROOT}" && ulimit -c 0' in src
+    assert 'MIN_TMP_GIB="${MIN_TMP_GIB:-90}"' in src
+    assert "/sbin:/usr/sbin" in src and "libEGL_nvidia.so.0" in src
+    assert "( exec env CUDA_VISIBLE_DEVICES=" in src
 
 
 def test_launcher_two_workers_stagger_merge_and_upload(fake: Dict[str, Path]) -> None:
@@ -829,7 +852,7 @@ def test_submit_helper_dry_run_eval_nav() -> None:
     r = subprocess.run(["bash", str(SUBMIT), "eval_nav"], env=env, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert "--gpus-per-node=4" in r.stdout and "--cpus-per-task=32" in r.stdout and "--time=04:00:00" in r.stdout
-    assert "--job-name=a15_nav_evalhab" in r.stdout
+    assert "--job-name=a15_nav_evalhab" in r.stdout and "--no-requeue" in r.stdout
     env2 = dict(env)
     env2["ORCH_SUBMIT_DRY_RUN"] = "1"
     code = (
@@ -842,3 +865,288 @@ def test_submit_helper_dry_run_eval_nav() -> None:
     assert "REL=work_nav_e2e_vla/orchard_eval_nav_launch.sh" in r2.stdout
     assert "TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst" in r2.stdout
     assert "EXTRA=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst" in r2.stdout
+
+
+# ----------------------------------------------------------------------------- audit #5 regressions
+
+def _launcher_out(r: subprocess.CompletedProcess) -> str:
+    return f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-4000:]}\nSTDERR:\n{r.stderr[-4000:]}"
+
+
+def test_launcher_bundle_byte_sum_is_exact_above_4gib(fake: Dict[str, Path]) -> None:
+    """A >4 GiB directory bundle (sparse file) passes the byte check with the exact total (no 32-bit clamp)."""
+    sb = _launcher_sandbox(fake)
+    bundle = sb["gcs"] / "bkt" / "nav_e2e_vla" / "nav_e2e_N0_fake_k2500_j1" / "final_bundle"  # type: ignore[operator]
+    big = bundle / "big_shard.bin"
+    big_size = 5 * 1024**3 + 12345  # > 2**32 and > 2**31 - 1
+    with big.open("wb") as f:  # sparse: zero disk blocks
+        f.seek(big_size - 1)
+        f.write(b"\0")
+    want = sum(q.stat().st_size for q in bundle.rglob("*") if q.is_file())
+    assert want > 2**32
+    r = _run_launcher(sb, EVAL_WORKERS="1", CUDA_VISIBLE_DEVICES="0", MAX_EPISODES="2")
+    assert r.returncode == 0, _launcher_out(r)
+    assert f"[stage] bundle bytes OK {want}\n" in r.stdout
+    assert "GCS_UPLOAD_DONE" in r.stdout
+
+
+def _fake_s2_bundle(dst: Path, with_bridge: bool = True) -> Path:
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst / "model_config.json").write_text(json.dumps(
+        {"vla_head_mode": "nav_head", "trained_subsystems": {"vla": True}, "da3_metric_exported": False}), encoding="utf-8")
+    (dst / "dtype_manifest.json").write_text("{}", encoding="utf-8")
+    (dst / "model_consolidated.safetensors").write_bytes(b"\0" * 2048)
+    if with_bridge:
+        (dst / "nav_bridge_config.json").write_text(json.dumps({"nav_head_trained": True}), encoding="utf-8")
+    return dst
+
+
+def _fake_da3_tars(sb: Dict[str, object]) -> None:
+    src = sb["tmp"] / "da3_build"  # type: ignore[operator]
+    (src / "src" / "depth_anything_3").mkdir(parents=True, exist_ok=True)
+    (src / "src" / "depth_anything_3" / "__init__.py").write_text("", encoding="utf-8")
+    (src / "src" / "depth_anything_3" / "cfg.py").write_text("FAKE_DA3 = True\n", encoding="utf-8")
+    (src / "deps" / "addict").mkdir(parents=True, exist_ok=True)
+    (src / "deps" / "addict" / "__init__.py").write_text("FAKE_ADDICT = True\n", encoding="utf-8")
+    base = sb["gcs"] / "bkt" / "spatial_v2" / "stage2_data_v1"  # type: ignore[operator]
+    base.mkdir(parents=True, exist_ok=True)
+    _tar_zst(src, ["src"], base / "da3_src.tar.zst")
+    _tar_zst(src, ["deps"], base / "da3_deps.tar.zst")
+
+
+def _hab_eval_lines(sb: Dict[str, object]) -> List[str]:
+    log = (sb["tmp"] / "hab_argv.log").read_text().splitlines()  # type: ignore[operator]
+    return [ln for ln in log if "eval_nav_closed_loop.py" in ln and "--worker-idx" in ln]
+
+
+def test_launcher_tar_zst_spatial_v2_single_top_dir_stages_da3(fake: Dict[str, Path]) -> None:
+    """`.tar.zst` Spatial-V2 bundle wrapped in `final_bundle/`: unwrapped, classified post-extraction, DA3 staged."""
+    sb = _launcher_sandbox(fake)
+    _fake_da3_tars(sb)
+    build = sb["tmp"] / "s2_build"  # type: ignore[operator]
+    _fake_s2_bundle(build / "final_bundle")
+    tar_dir = sb["gcs"] / "bkt" / "nav_e2e_vla" / "nav_s2_fake_j9"  # type: ignore[operator]
+    tar_dir.mkdir(parents=True, exist_ok=True)
+    _tar_zst(build, ["final_bundle"], tar_dir / "final_bundle_s2.tar.zst")
+    r = _run_launcher(sb, EVAL_WORKERS="2", GCS_BUNDLE_URI="gs://bkt/nav_e2e_vla/nav_s2_fake_j9/final_bundle_s2.tar.zst")
+    out = r.stdout
+    assert r.returncode == 0, _launcher_out(r)
+    assert "[bundle] IS_SPATIAL_V2=0 (pre-pull)" in out
+    assert "[stage] unwrapped single top-level archive dir" in out
+    assert "[bundle] IS_SPATIAL_V2=1 (staged" in out and "[da3] staging" in out
+    pre = [ln for ln in out.splitlines() if ln.startswith("PREFLIGHT_OK policy worker")]
+    assert len(pre) == 2 and pre[0].endswith("spatial_v2 0") and pre[1].endswith("spatial_v2 1"), pre
+    glog = (sb["tmp"] / "gcloud.log").read_text().splitlines()  # type: ignore[operator]
+    i_bundle = next(i for i, ln in enumerate(glog) if "final_bundle_s2.tar.zst" in ln and "storage cp" in ln)
+    i_da3 = next(i for i, ln in enumerate(glog) if "da3_src.tar.zst" in ln)
+    assert i_bundle < i_da3
+    evals = _hab_eval_lines(sb)
+    assert len(evals) == 2
+    for ln in evals:
+        assert "--spatial-v2-bundle " in ln and "/stage/bundle/final_bundle " in ln
+        pp = ln.split("--worker-pythonpath ")[1].split()[0].split(":")
+        assert any(x.endswith("/stage/da3_src/src") for x in pp) and any(x.endswith("/stage/da3_deps/deps") for x in pp), pp
+    runs = list((sb["gcs"] / "bkt" / "nav_e2e_vla" / "eval").iterdir())  # type: ignore[operator]
+    assert len(runs) == 1 and json.loads((runs[0] / "summary.json").read_text())["num_episodes"] == N_EPISODES
+
+
+def test_launcher_dir_spatial_v2_without_bridge_and_ls_failure(fake: Dict[str, Path]) -> None:
+    """Directory URI: model_config.json alone marks Spatial-V2 pre-pull; a gcloud ls error fails closed pre-pull."""
+    sb = _launcher_sandbox(fake)
+    _fake_da3_tars(sb)
+    _fake_s2_bundle(sb["gcs"] / "bkt" / "nav_e2e_vla" / "nav_s2_nobridge_j3" / "final_bundle", with_bridge=False)  # type: ignore[operator]
+    uri = "gs://bkt/nav_e2e_vla/nav_s2_nobridge_j3/final_bundle"
+    r = _run_launcher(sb, EVAL_WORKERS="1", CUDA_VISIBLE_DEVICES="0", MAX_EPISODES="2", GCS_BUNDLE_URI=uri)
+    assert r.returncode == 0, _launcher_out(r)
+    assert "[bundle] IS_SPATIAL_V2=1 (pre-pull)" in r.stdout
+    assert r.stdout.index("[da3] staging") < r.stdout.index("[stage] bundle bytes OK")
+    assert r.stdout.count("[da3] staging") == 1
+
+    sb2 = _launcher_sandbox(fake)
+    (sb2["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+    r2 = _run_launcher(sb2, EVAL_WORKERS="1", CUDA_VISIBLE_DEVICES="0", GCS_BUNDLE_URI=uri,
+                       WORK_ROOT=str(sb2["tmp"] / "work_lsfail"), FAKE_GCLOUD_LS_FAIL="1")  # type: ignore[operator]
+    assert r2.returncode == 4, _launcher_out(r2)
+    assert "injected transient failure" in r2.stderr and "refusing to guess its type" in r2.stderr
+    glog2 = (sb2["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
+    assert "final_bundle/*" not in glog2 and "storage du" not in glog2
+
+
+def _proc_gone(pid: int) -> bool:
+    try:
+        st = Path(f"/proc/{pid}/status").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return "\nState:\tZ" in st
+
+
+def test_launcher_eval_pid_is_python_and_sigterm_reaches_it(fake: Dict[str, Path]) -> None:
+    """EVAL_PIDS[w] is the eval_nav_closed_loop.py PID; SIGTERM to the launcher stops it and the policy worker."""
+    sb = _launcher_sandbox(fake)
+    env = dict(sb["env"])  # type: ignore[arg-type]
+    env.update({"EVAL_WORKERS": "1", "CUDA_VISIBLE_DEVICES": "0", "FAKE_WORKER_STEP_SLEEP": "120"})
+    out_f = sb["tmp"] / "launcher_sigterm.out"  # type: ignore[operator]
+    with out_f.open("w") as fo:
+        proc = subprocess.Popen(["bash", str(LAUNCHER)], env=env, stdout=fo, stderr=subprocess.STDOUT, text=True)
+    ready = None
+    try:
+        t0 = time.time()
+        while ready is None:
+            assert proc.poll() is None, out_f.read_text()[-4000:]
+            assert time.time() - t0 < 120, "launcher never reported w0 ready\n" + out_f.read_text()[-4000:]
+            if "[ready] w0" in out_f.read_text():
+                ready = next((sb["tmp"] / "work").rglob("w0.ready"))  # type: ignore[operator]
+            time.sleep(0.2)
+        problems: List[str] = []
+        marker = json.loads(ready.read_text())
+        eval_pid, worker_pid = int(marker["pid"]), int(marker["policy_worker_pid"])
+        ppid = int(next(ln for ln in Path(f"/proc/{eval_pid}/status").read_text().splitlines()
+                        if ln.startswith("PPid:")).split()[1])
+        if ppid != proc.pid:
+            problems.append(f"eval_nav_closed_loop.py pid {eval_pid} has parent {ppid}, not the launcher {proc.pid}")
+        txt = out_f.read_text()
+        tracked = txt.split("[launch] w0 eval pid=")[1].split()[0] if "[launch] w0 eval pid=" in txt else "?"
+        if tracked != str(eval_pid):
+            problems.append(f"launcher tracks EVAL_PIDS[0]={tracked}, not the Python eval pid {eval_pid}")
+        if not [ln for ln in _hab_eval_lines(sb) if f"PID={eval_pid} " in ln]:
+            problems.append("eval pid is not the exec'd nav_habitat024 python")
+        time.sleep(1.0)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=90)
+        if rc != 143:
+            problems.append(f"launcher rc={rc} (want 143)")
+        t_end = time.time() + 20
+        while time.time() < t_end and not (_proc_gone(eval_pid) and _proc_gone(worker_pid)):
+            time.sleep(0.2)
+        if not _proc_gone(eval_pid):
+            problems.append("eval_nav_closed_loop.py survived the launcher SIGTERM (orphan)")
+            os.kill(eval_pid, signal.SIGKILL)
+        if not _proc_gone(worker_pid):
+            problems.append("nav_policy_worker.py survived the launcher SIGTERM (orphan)")
+            os.kill(worker_pid, signal.SIGKILL)
+        assert not problems, "\n".join(problems) + "\n" + out_f.read_text()[-3000:]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_launcher_egl_probe_uses_nonzero_index_and_maps_uuids(fake: Dict[str, Path]) -> None:
+    """EVAL_WORKERS=1 on GPU 2 and UUID CUDA_VISIBLE_DEVICES both probe a non-zero integer EGL index."""
+    sb = _launcher_sandbox(fake)
+    env_ign = {"FAKE_EGL_HONORS_CVD": "0", "MAX_EPISODES": "2"}  # EGL enumerates every GPU
+    r = _run_launcher(sb, EVAL_WORKERS="1", CUDA_VISIBLE_DEVICES="2", **env_ign)
+    assert r.returncode == 0, _launcher_out(r)
+    assert "HABITAT_GPU_MODE=index" in r.stdout
+    assert "[launch] w0 CUDA_VISIBLE_DEVICES=2 habitat_gpu_device_id=2" in r.stdout
+
+    sb2 = _launcher_sandbox(fake)
+    r2 = _run_launcher(sb2, EVAL_WORKERS="2", CUDA_VISIBLE_DEVICES="GPU-fake0002,GPU-fake0003",
+                       WORK_ROOT=str(sb2["tmp"] / "work_uuid"), **env_ign)  # type: ignore[operator]
+    assert r2.returncode == 0, _launcher_out(r2)
+    assert "GPU_IDX=2 3" in r2.stdout and "HABITAT_GPU_MODE=index" in r2.stdout
+    assert "[launch] w0 CUDA_VISIBLE_DEVICES=GPU-fake0002 habitat_gpu_device_id=2" in r2.stdout
+    assert "[launch] w1 CUDA_VISIBLE_DEVICES=GPU-fake0003 habitat_gpu_device_id=3" in r2.stdout
+
+    # Unmappable UUIDs with 2 workers fail closed before any bundle access
+    sb3 = _launcher_sandbox(fake)
+    (sb3["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+    r3 = _run_launcher(sb3, EVAL_WORKERS="2", CUDA_VISIBLE_DEVICES="GPU-unknown1,GPU-unknown2",
+                       WORK_ROOT=str(sb3["tmp"] / "work_badid"), **env_ign)  # type: ignore[operator]
+    assert r3.returncode == 4 and "cannot map CUDA_VISIBLE_DEVICES" in r3.stderr, _launcher_out(r3)
+    assert "final_bundle" not in (sb3["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
+
+    # The probe script itself rejects a non-integer gpu_device_id cleanly (rc 3, no int() traceback)
+    probe = next((sb2["tmp"] / "work_uuid").glob("egl_probe.py"))  # type: ignore[operator]
+    penv = _eval_env(fake)
+    penv["PYTHONPATH"] = os.pathsep.join([str(fake["navrun"]), penv["PYTHONPATH"]])
+    rp = subprocess.run([sys.executable, "-B", str(probe), str(fake["manifest"]), SPLIT, "32", "GPU-fake0002"],
+                        env=penv, capture_output=True, text=True, timeout=120)
+    assert rp.returncode == 3 and "EGL_PROBE_BAD_GPU_ID" in rp.stderr and "Traceback" not in rp.stderr, rp.stderr
+
+
+NOISY_WORKER_WRAPPER = r'''
+import os, runpy, sys
+import nav_policy
+
+_orig_from_backbone = nav_policy.Qwen35NavPolicy.from_backbone.__func__
+_orig_step = nav_policy.Qwen35NavPolicy.act_step_cached
+
+def _noisy_from_backbone(cls, *a, **k):
+    print("NOISE_COLD_LOAD_NO_NEWLINE", end="")          # Python-level, no newline
+    os.write(1, b"RAW_FD1_NOISE_COLD_LOAD")               # C-level write straight to fd 1
+    return _orig_from_backbone(cls, *a, **k)
+
+def _noisy_step(self, *a, **k):
+    print("NOISE_STEP_NO_NEWLINE", end="", flush=True)
+    sys.__stdout__.write("DUNDER_STDOUT_NOISE"); sys.__stdout__.flush()
+    os.write(1, b"RAW_FD1_NOISE_STEP")
+    return _orig_step(self, *a, **k)
+
+nav_policy.Qwen35NavPolicy.from_backbone = classmethod(_noisy_from_backbone)
+nav_policy.Qwen35NavPolicy.act_step_cached = _noisy_step
+worker = sys.argv.pop(1)
+sys.argv[0] = worker
+runpy.run_path(worker, run_name="__main__")
+'''
+
+
+def test_nav_policy_worker_fd1_carries_only_ipc_json(tmp_path: Path) -> None:
+    """Library prints on stdout / fd 1 (no newline) during cold load and steps never corrupt `IPC_JSON:` lines."""
+    shm = tmp_path / "rgb.bin"
+    buf = np.memmap(str(shm), dtype=np.uint8, mode="w+", shape=(64, 64, 3))
+    buf[:] = 7
+    buf.flush()
+    wrapper = tmp_path / "noisy_wrapper.py"
+    wrapper.write_text(NOISY_WORKER_WRAPPER, encoding="utf-8")
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join([str(WORK_DIR), str(REPO_ROOT)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    cmd = [sys.executable, "-B", str(wrapper), str(WORK_DIR / "nav_policy_worker.py"), "--tiny", "--shm-path", str(shm),
+           "--image-size", "64", "--device", "cpu", "--warmup-steps", "1"]
+    reqs = [{"cmd": "reset", "episode_id": "1", "instruction": "go to the sofa"},
+            {"cmd": "step", "proprio": [0.0] * 8, "temperature": 0.0},
+            {"cmd": "step", "proprio": [0.0] * 8, "temperature": 0.0},
+            {"cmd": "quit"}]
+    r = subprocess.run(cmd, input="".join(json.dumps(q) + "\n" for q in reqs), env=env, capture_output=True,
+                       text=True, timeout=300)
+    assert r.returncode == 0, r.stderr[-3000:]
+    lines = r.stdout.splitlines()
+    assert lines and all(ln.startswith("IPC_JSON:") for ln in lines), lines
+    msgs = [json.loads(ln[len("IPC_JSON:"):]) for ln in lines]
+    assert msgs[0]["ready"] is True and msgs[1]["ok"] is True
+    assert [0 <= int(m["action_id"]) < 4 for m in msgs[2:4]] == [True, True]
+    assert msgs[-1]["event"] == "quit" and len(msgs) == 5
+    for noise in ("NOISE_COLD_LOAD_NO_NEWLINE", "RAW_FD1_NOISE_COLD_LOAD", "NOISE_STEP_NO_NEWLINE",
+                  "DUNDER_STDOUT_NOISE", "RAW_FD1_NOISE_STEP"):
+        assert noise not in r.stdout and noise in r.stderr, noise
+    # Importing the module (launcher preflight) must leave stdout alone
+    r2 = subprocess.run([sys.executable, "-B", "-c", "import nav_policy_worker; print('IMPORT_STDOUT_OK')"],
+                        env=env, capture_output=True, text=True, timeout=300)
+    assert r2.returncode == 0 and "IMPORT_STDOUT_OK" in r2.stdout, r2.stderr[-2000:]
+
+
+def test_merge_fails_closed_on_cross_worker_config_mismatch(fake: Dict[str, Path]) -> None:
+    out = fake["tmp"] / "cfgmix"
+    _run_eval(fake, out, "--worker-idx", "0", "--num-workers", "2")
+    _run_eval(fake, out, "--worker-idx", "1", "--num-workers", "2", "--max-steps", "11")
+    r = _run_eval(fake, out, "--merge-only", "--num-workers", "2", check=False)
+    assert r.returncode != 0 and "workers disagree on max_steps" in r.stderr, r.stderr[-2000:]
+    assert not (out / "summary.json").exists()
+
+    out2 = fake["tmp"] / "cfgok"
+    _shard_all(fake, out2, 2)
+    base = {w: json.loads((out2 / f"w{w}_meta.json").read_text()) for w in (0, 1)}
+    for key, val in (("image_size", 64), ("hfov_deg", 79.0), ("temperature", 0.7), ("min_stop_steps", 3),
+                     ("worker_ready.fast_deltanet_backend", "triton_fwdsub"), ("worker_ready.action_exit_layer", 24)):
+        m1 = json.loads(json.dumps(base[1]))
+        if key.startswith("worker_ready."):
+            m1["worker_ready"] = dict(m1.get("worker_ready") or {}, **{key.split(".", 1)[1]: val})
+        else:
+            m1[key] = val
+        (out2 / "w1_meta.json").write_text(json.dumps(m1) + "\n", encoding="utf-8")
+        r = _run_eval(fake, out2, "--merge-only", "--num-workers", "2", check=False)
+        assert r.returncode != 0 and f"workers disagree on {key}" in r.stderr, (key, r.stderr[-2000:])
+    (out2 / "w1_meta.json").write_text(json.dumps(base[1]) + "\n", encoding="utf-8")
+    _run_eval(fake, out2, "--merge-only", "--num-workers", "2")
+    summ = json.loads((out2 / "summary.json").read_text())
+    assert summ["num_episodes"] == N_EPISODES and summ["temperature"] == 0.0 and summ["min_stop_steps"] == 0

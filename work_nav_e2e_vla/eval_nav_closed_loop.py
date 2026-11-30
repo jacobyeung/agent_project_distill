@@ -798,6 +798,32 @@ def evaluate_closed_loop(
     return summary
 
 
+MERGE_EQUAL_META_KEYS = ("max_steps", "image_size", "hfov_deg", "temperature", "min_stop_steps")
+MERGE_EQUAL_READY_KEYS = ("fast_deltanet_backend", "action_exit_layer")
+
+
+def cross_worker_config_mismatches(worker_meta: Sequence[dict]) -> List[str]:
+    """Problems for every eval / policy-inference setting that differs across shards (pooling them is invalid)."""
+    problems: List[str] = []
+    if len(worker_meta) < 2:
+        return problems
+
+    def _ready(m: dict) -> dict:
+        r = m.get("worker_ready")
+        return r if isinstance(r, dict) else {}
+
+    for scope, keys, get in (
+        ("", MERGE_EQUAL_META_KEYS, lambda m, k: m.get(k)),
+        ("worker_ready.", MERGE_EQUAL_READY_KEYS, lambda m, k: _ready(m).get(k)),
+    ):
+        for key in keys:
+            vals = [get(m, key) for m in worker_meta]
+            if any(v != vals[0] for v in vals[1:]):
+                by_w = {f"w{m.get('worker_idx', i)}": v for i, (m, v) in enumerate(zip(worker_meta, vals))}
+                problems.append(f"workers disagree on {scope}{key}: {by_w}")
+    return problems
+
+
 def merge_worker_outputs(
     out_dir: Path,
     num_workers: int,
@@ -872,6 +898,7 @@ def merge_worker_outputs(
     bundle_dirs = sorted({str(m.get("bundle_dir")) for m in worker_meta})
     if len(bundle_dirs) > 1:
         problems.append(f"workers evaluated different bundles: {bundle_dirs}")
+    problems.extend(cross_worker_config_mismatches(worker_meta))
     if problems:
         raise RuntimeError("MERGE_FAILED (fail-closed): " + "; ".join(problems))
 
@@ -894,6 +921,8 @@ def merge_worker_outputs(
         "max_steps": worker_meta[0].get("max_steps"),
         "image_size": worker_meta[0].get("image_size"),
         "hfov_deg": worker_meta[0].get("hfov_deg"),
+        "temperature": worker_meta[0].get("temperature"),
+        "min_stop_steps": worker_meta[0].get("min_stop_steps"),
         "worker_ready": [m.get("worker_ready") for m in worker_meta],
         **build_summary(merged, policy_ms, e2e_ms, action_counts),
         "elapsed_s_max_worker": max(float(m.get("elapsed_s", 0.0)) for m in worker_meta),

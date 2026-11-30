@@ -3,7 +3,8 @@
 Runs inside `sam3_capretry_native_v1` (Python 3.12 + PyTorch 2.10 + transformers 5.12.1).
 Loads ONLY ONE self-contained offline `Qwen35NavPolicy` bundle via `load_nav_policy_bundle`
 and communicates with `eval_nav_closed_loop.py` (`nav_habitat024`) over a RAM-backed
-`/dev/shm` RGB buffer + stdin/stdout `IPC_JSON:` protocol.
+`/dev/shm` RGB buffer + stdin/stdout `IPC_JSON:` protocol. fd 1 carries `IPC_JSON:` replies only;
+every other print (Python or C level) is redirected to stderr before the heavy imports.
 
 Zero external depth, pose, geometry, SAM, DA3, or teacher processes.
 
@@ -17,27 +18,46 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional, TextIO
 
-import numpy as np
-import torch
+IPC_PREFIX = "IPC_JSON:"
+NONFINITE_EXIT_CODE = 3
+_PROTO: Optional[TextIO] = None  # private dup of the real fd 1; only `emit` writes to it
 
-from nav_policy import (
+
+def _claim_protocol_stdout() -> TextIO:
+    """Keep a private handle on the real stdout for IPC and point fd 1 (and `sys.stdout`) at stderr."""
+    proto = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+    sys.stdout.flush()
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    return proto
+
+
+# Run as the worker: claim fd 1 BEFORE the heavy imports, so no print from torch / transformers / Triton /
+# CUDA (Python or C level, with or without a newline) can reach the `IPC_JSON:` stream. Importing this module
+# (preflight, tests) leaves stdout alone.
+if __name__ == "__main__":
+    _PROTO = _claim_protocol_stdout()
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from nav_policy import (  # noqa: E402
     NavPolicyConfig,
     Qwen35NavPolicy,
     load_nav_policy_bundle,
 )
 
 
-NONFINITE_EXIT_CODE = 3
-
-
 def emit(payload: Dict[str, object]) -> None:
-    sys.stdout.write("IPC_JSON:" + json.dumps(payload) + "\n")
-    sys.stdout.flush()
+    stream = _PROTO if _PROTO is not None else sys.stdout
+    stream.write(IPC_PREFIX + json.dumps(payload) + "\n")
+    stream.flush()
 
 
 def nonfinite_fields(act_out: Dict[str, object]) -> List[str]:
