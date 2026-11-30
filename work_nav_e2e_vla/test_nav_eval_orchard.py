@@ -224,7 +224,17 @@ def emit(p):
 ap = argparse.ArgumentParser()
 ap.add_argument("--shm-path", required=True)
 ap.add_argument("--image-size", type=int, default=256)
+ap.add_argument("--stop-threshold", type=float, default=None)
+ap.add_argument("--stop-rem-dist-m", type=float, default=None)
+ap.add_argument("--stop-decision-mode", type=str, default=None)
+ap.add_argument("--suppress-stop", action="store_true")
 args, _ = ap.parse_known_args()
+# Effective STOP rule, reported like nav_policy_worker.apply_stop_overrides (v3 flat-head bundle defaults)
+_thr = None if args.suppress_stop else (0.5 if args.stop_threshold is None else args.stop_threshold)
+stop_settings = {"stop_threshold": _thr, "stop_suppressed": bool(args.suppress_stop), "suppress_stop": bool(args.suppress_stop),
+                 "uses_threshold_rule": bool(args.suppress_stop or args.stop_threshold is not None or (args.stop_decision_mode or "prob") != "prob"),
+                 "stop_decision_mode": args.stop_decision_mode or "prob",
+                 "stop_rem_dist_m": 1.0 if args.stop_rem_dist_m is None else args.stop_rem_dist_m}
 cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
 log = os.environ.get("FAKE_WORKER_LOG")
 if log:
@@ -235,7 +245,7 @@ if os.environ.get("FAKE_WORKER_FAIL_GPU", "") == cvd and cvd:
 time.sleep(float(os.environ.get("FAKE_WORKER_LOAD_SLEEP", "0")))
 buf = np.memmap(args.shm_path, dtype=np.uint8, mode="r", shape=(args.image_size, args.image_size, 3))
 emit({"ready": True, "arm": "FAKE", "backbone_type": "fake", "verified_fp32_count": 72, "image_size": args.image_size,
-      "bundle_format": "fake", "da3_metric_exported": None, "cvd": cvd, "load_s": 0.0})
+      "bundle_format": "fake", "da3_metric_exported": None, "cvd": cvd, "load_s": 0.0, **stop_settings})
 instr, step = "", 0
 for raw in sys.stdin:
     req = json.loads(raw)

@@ -888,21 +888,32 @@ from test_nav_eval_orchard import (  # noqa: E402
 
 FAKE_CAL_SCENE_MAP = {"sceneA": CAL_SCENES[0], "sceneB": CAL_SCENES[1], "sceneC": CAL_SCENES[2]}
 FAKE_R2R = Path("refs/r2r_vlnce/R2R_VLNCE_v1-3")
+# Fake episodes carry REAL frozen train_cal_dev ids (no test-only trace bypass): fake val_unseen episode k becomes
+# train_cal_dev id TRAIN_CAL_DEV_EPISODE_ID_ORDER[k] in a frozen scene, and its relabeled twin (a real frozen id whose
+# episode still lives in its val_unseen scene) gets TRAIN_CAL_DEV_EPISODE_ID_ORDER[k + 40].
+FAKE_RELABEL_OFFSET = 40
+
+
+def _fake_real_ids(fake: Dict[str, Path], relabeled: bool = False) -> List[str]:
+    n = len(json.loads(fake["manifest"].read_text())["splits"]["val_unseen_600_s0"]["episode_ids"])
+    off = FAKE_RELABEL_OFFSET if relabeled else 0
+    return list(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER[off : off + n])
 
 
 def _fake_train_split(fake: Dict[str, Path]) -> None:
-    """Fake raw `train` split: every fake episode re-homed into a frozen train_cal_dev scene (same id, same geometry),
-    plus a `v<id>` copy that keeps its val_unseen scene (what a relabeled val_unseen episode looks like)."""
+    """Fake raw `train` split: every fake episode re-homed into a frozen train_cal_dev scene under a real frozen id
+    (same geometry), plus a twin under another real frozen id that keeps its val_unseen scene (what a relabeled
+    val_unseen episode looks like)."""
     raw_train = fake["inputs"] / FAKE_R2R / "train" / "train.json.gz"
     if raw_train.is_file():
         return
     with gzip.open(str(fake["inputs"] / FAKE_R2R / "val_unseen" / "val_unseen.json.gz"), "rt", encoding="utf-8") as f:
         eps = json.load(f)["episodes"]
     out = []
-    for e in eps:
+    for e, rid, vid in zip(eps, _fake_real_ids(fake), _fake_real_ids(fake, relabeled=True)):
         cal_sc = FAKE_CAL_SCENE_MAP[Path(e["scene_id"]).stem]
-        out.append({**e, "scene_id": f"mp3d/{cal_sc}/{cal_sc}.glb"})
-        out.append({**e, "episode_id": "v" + str(e["episode_id"])})
+        out.append({**e, "episode_id": rid, "scene_id": f"mp3d/{cal_sc}/{cal_sc}.glb"})
+        out.append({**e, "episode_id": vid})
     raw_train.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(str(raw_train), "wt", encoding="utf-8") as f:
         json.dump({"episodes": out}, f)
@@ -917,9 +928,10 @@ _UNSET = object()
 
 
 def _calib_manifest(fake: Dict[str, Path], role: str = "TRAIN_CAL_DEV_CALIBRATION_ONLY", raw_split: Optional[str] = "train",
-                    id_prefix: str = "", scene_ids: object = _UNSET, key: str = "train_cal_dev") -> Path:
+                    relabeled: bool = False, scene_ids: object = _UNSET, key: str = "train_cal_dev",
+                    ids: Optional[List[str]] = None) -> Path:
     _fake_train_split(fake)
-    ids = [id_prefix + i for i in json.loads(fake["manifest"].read_text())["splits"]["val_unseen_600_s0"]["episode_ids"]]
+    ids = list(ids) if ids is not None else _fake_real_ids(fake, relabeled=relabeled)
     entry: Dict[str, object] = {"role": role, "episode_ids": ids, "ordered_id_sha256": evm.ordered_id_sha256(ids),
                                 "scene_ids": sorted(FAKE_CAL_SCENE_MAP.values()) if scene_ids is _UNSET else scene_ids}
     if raw_split is not None:
@@ -1053,9 +1065,9 @@ def test_training_launchers_bash_n_and_nav_recipe_v4_arg_wiring(tmp_path: Path) 
             assert bad not in src, (sh, bad)
     train_src = (WORK_DIR / "orchard_train_nav_vla.sh").read_text(encoding="utf-8")
     assert 'NAV_RECIPE="${NAV_RECIPE:-v3}"' in train_src and "nav_e2e_code_v4_fsdp2.tar.zst" in train_src
-    assert 'gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"' in train_src
+    assert 'publish_best_bundle "${OUT_DIR}/best_bundle" "${GCS_DST}/best_bundle"' in train_src
     s2_src = (WORK_DIR / "orchard_nav_s2_launch.sh").read_text(encoding="utf-8")
-    assert 'gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"' in s2_src
+    assert 'publish_best_bundle "${OUT_DIR}/best_bundle" "${GCS_DST}/best_bundle"' in s2_src
 
     # v3 default: byte-identical v3 flag set (no v4 flags), quota 1,3,2,2
     r3, a3 = _launcher_dry_run(tmp_path / "n0v3", "orchard_train_nav_vla.sh", {}, ["N0", "5", "17"])
@@ -1161,7 +1173,7 @@ def test_trace_admission_rejects_relabeled_val_unseen_and_non_train_raw_split(fa
         assert not out.exists(), "refusal must precede every output"
     # A forged manifest that passes the manifest gate (role, raw_split=train, frozen scene_ids) but lists episodes that
     # live in val_unseen scenes is refused on the LOADED episodes, still before any worker / simulator / output.
-    forged = _calib_manifest(fake, id_prefix="v")
+    forged = _calib_manifest(fake, relabeled=True)
     evm.assert_trace_allowed(json.loads(forged.read_text()), "train_cal_dev")
     out = fake["tmp"] / "refused_loaded"
     r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(forged), "--trace-stop-curve", check=False)
@@ -1439,7 +1451,8 @@ def test_best_bundle_ready_marker_detects_interrupted_or_mismatched_export(tmp_p
     for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
         src = (WORK_DIR / sh).read_text(encoding="utf-8")
         i_check = src.index('verify_best_bundle_ready "${OUT_DIR}/best_bundle"')
-        assert i_check < src.index('gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"'), sh
+        assert i_check < src.index('publish_best_bundle "${OUT_DIR}/best_bundle" "${GCS_DST}/best_bundle"'), sh
+        assert 'gcloud storage cp -r "${OUT_DIR}/best_bundle"' not in src, sh
 
 
 def test_non_finite_validation_never_selected_as_best() -> None:
@@ -1529,20 +1542,26 @@ pat = os.environ.get("FAKE_GCLOUD_FAIL_MATCH", "")
 if pat and any(pat in a for a in args):
     sys.exit(1)
 assert args[:2] == ["storage", "cp"], args
-rest = [a for a in args[2:] if a != "-r"]
+rest = [a for a in args[2:] if a not in ("-r", "--no-clobber")]
 recursive = "-r" in args[2:]
+no_clobber = "--no-clobber" in args[2:]
 root = Path(os.environ["FAKE_GCS_ROOT"])
 srcs, dst = rest[:-1], rest[-1]
 def loc(u):
-    assert u.startswith("gs://"), u
-    return root / u[5:].rstrip("/")
-for s in map(Path, srcs):
+    return root / u[5:].rstrip("/") if u.startswith("gs://") else Path(u)
+for s in map(loc, srcs):
+    assert s.exists(), f"No URLs matched: {s}"
     target = loc(dst) / s.name if dst.endswith("/") else loc(dst)
     target.parent.mkdir(parents=True, exist_ok=True)
     if s.is_dir():
         assert recursive, "directory without -r"
-        shutil.copytree(s, target, dirs_exist_ok=True)
-    else:
+        for f in sorted(x for x in s.rglob("*") if x.is_file()):
+            t = target / f.relative_to(s)
+            if no_clobber and t.exists():
+                continue
+            t.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(f, t)
+    elif not (no_clobber and target.exists()):
         shutil.copyfile(s, target)
 """
 
@@ -1571,83 +1590,164 @@ def _gcloud_calls(log: Path) -> List[List[str]]:
     return calls
 
 
-def _bundle_upload_order(calls: List[List[str]], dst: str) -> List[List[str]]:
-    return [c for c in calls if c[-1].startswith(dst)]
+def _snapshot_calls(calls: List[List[str]], snap: str) -> List[List[str]]:
+    return [c for c in calls if c[-1].startswith(snap + "/")]
 
 
-def _assert_ready_last_and_remote_matches(calls: List[List[str]], bdir: Path, dst: str, root: Path) -> None:
-    bcalls = _bundle_upload_order(calls, dst)
-    marker = json.loads((bdir / BEST_BUNDLE_READY_NAME).read_text(encoding="utf-8"))
-    # first: WRITING marker onto the remote READY name; last: the local READY marker itself
-    assert bcalls[0][-1] == f"{dst}/{BEST_BUNDLE_READY_NAME}" and bcalls[0][-2].endswith("_gcs_best_bundle_writing.json")
-    assert bcalls[-1][-2:] == [str(bdir / BEST_BUNDLE_READY_NAME), f"{dst}/{BEST_BUNDLE_READY_NAME}"]
-    uploaded_before = {Path(a).name for c in bcalls[1:-1] for a in c[2:-1] if a != "-r"}
-    listed = set(marker["files_sha256"]) | {marker["weights_file"]}
-    assert listed <= uploaded_before and BEST_BUNDLE_READY_NAME not in uploaded_before
-    remote = root / dst[len("gs://"):]
+def _assert_snapshot_ready_last_pointer_after(calls: List[List[str]], bdir: Path, run: str, step: int, root: Path) -> None:
+    """Immutable snapshot `<run>/best_snapshots/step_<step>/`: every listed file (recursive) uploaded --no-clobber, the READY
+    marker LAST inside it, then `<run>/best_bundle_pointer.json`; the remote snapshot verifies byte-for-byte."""
+    snap = f"{run}/best_snapshots/step_{step}"
+    scalls = _snapshot_calls(calls, snap)
+    assert scalls and all("--no-clobber" in c for c in scalls), scalls
+    assert scalls[-1][-2:] == [str(bdir / BEST_BUNDLE_READY_NAME), f"{snap}/{BEST_BUNDLE_READY_NAME}"]
+    i_ready = calls.index(scalls[-1])
+    i_ptr = max(i for i, c in enumerate(calls) if c[-1] == f"{run}/best_bundle_pointer.json")
+    assert i_ptr > i_ready and not any(c[-1].startswith(snap + "/") for c in calls[i_ready + 1 :])
+    remote = root / snap[len("gs://"):]
+    marker = verify_best_bundle_ready(remote)  # recursive hashes + exact file set, on the uploaded copy
+    assert marker["step"] == step
     for p in sorted(bdir.rglob("*")):
         if p.is_file() and not p.name.endswith(".tmp"):
             assert (remote / p.relative_to(bdir)).read_bytes() == p.read_bytes(), p
-    assert json.loads((remote / BEST_BUNDLE_READY_NAME).read_text())["status"] == "READY"
+
+
+def _remote_pointer(root: Path, run: str) -> Dict[str, object]:
+    return json.loads((root / run[len("gs://"):] / "best_bundle_pointer.json").read_text(encoding="utf-8"))
 
 
 def _tiny_ready_bundle(root: Path, step: int) -> Path:
     bdir = root / "best_bundle"
     (bdir / "tokenizer").mkdir(parents=True, exist_ok=True)
-    (bdir / "tokenizer" / "surrogate_vocab.json").write_text('{"vocab_size": 7}\n', encoding="utf-8")
+    (bdir / "lm_config").mkdir(parents=True, exist_ok=True)
+    (bdir / "tokenizer" / "surrogate_vocab.json").write_text(f'{{"vocab_size": 7, "step": {step}}}\n', encoding="utf-8")
+    (bdir / "lm_config" / "config.json").write_text(f'{{"layers": 2, "step": {step}}}\n', encoding="utf-8")
     (bdir / "policy_weights.safetensors").write_bytes(f"w{step}".encode() * 512)
     (bdir / "nav_policy_config.json").write_text('{"x": 1}\n', encoding="utf-8")
     (bdir / "bundle_manifest.json").write_text('{"m": 1}\n', encoding="utf-8")
     (bdir / "best_val.json").write_text(json.dumps({"best_val_step": step}) + "\n", encoding="utf-8")
-    write_best_bundle_ready(bdir, step, 0.5)
+    write_best_bundle_ready(bdir, step, 0.5 + step / 10000.0)
     return bdir
 
 
-def test_gcs_best_sync_ready_last_metrics_live_and_fail_soft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    dst = "gs://fakebkt/nav_run/best_bundle"
-    # 1. Success: every listed file + tokenizer/ before the READY marker; metrics_live.jsonl next to best_bundle/
-    fk = _fake_gcloud(tmp_path / "ok", monkeypatch)
-    out = tmp_path / "ok" / "out"
+def test_gcs_best_sync_immutable_snapshots_pointer_last_and_prior_best_survives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit-7b P0+P1: each best goes to an immutable best_snapshots/step_<N>/ (READY last), then the pointer; a failed
+    later sync never invalidates the previous recoverable best; recursive tokenizer/ + lm_config/ hashes."""
+    from train_nav_vla import BEST_BUNDLE_POINTER_NAME, check_gcs_best_dst
+
+    run = "gs://fakebkt/nav_run"
+    # 1. Success at step 250: snapshot + READY last + pointer after; metrics_live.jsonl at the run prefix
+    fk = _fake_gcloud(tmp_path / "gcs1", monkeypatch)
+    out = tmp_path / "out250"
     bdir = _tiny_ready_bundle(out, 250)
+    marker250 = json.loads((bdir / BEST_BUNDLE_READY_NAME).read_text())
+    assert marker250["hash_scope"] == "recursive" and {"tokenizer/surrogate_vocab.json", "lm_config/config.json"} <= set(marker250["files_sha256"])
     metrics = out / "metrics.jsonl"
     metrics.write_text('{"step": 250}\n', encoding="utf-8")
-    rec = gcs_sync_best_bundle(bdir, dst + "/", 250, metrics, timeout_s=120)
-    assert rec["ok"] is True and rec["metrics_live_ok"] is True and rec["dst"] == dst and rec["step"] == 250
-    assert rec["n_files"] == 4 and rec["n_subdirs"] == 1 and rec["elapsed_s"] >= 0
+    rec = gcs_sync_best_bundle(bdir, run + "/", 250, metrics, timeout_s=120)
+    assert rec["ok"] is True and rec["pointer_ok"] is True and rec["metrics_live_ok"] is True and rec["step"] == 250
+    assert rec["snapshot_uri"] == f"{run}/best_snapshots/step_250" and rec["n_files"] == 6 and rec["n_subdirs"] == 2
     calls = _gcloud_calls(fk["log"])
-    _assert_ready_last_and_remote_matches(calls, bdir, dst, fk["root"])
-    assert ["storage", "cp", "-r", str(bdir / "tokenizer"), f"{dst}/"] in calls
-    assert calls[-1][-1] == "gs://fakebkt/nav_run/metrics_live.jsonl"
-    live = (fk["root"] / "fakebkt/nav_run/metrics_live.jsonl").read_text().splitlines()
-    ev = json.loads(live[-1])
-    assert ev["event"] == "best_bundle_gcs_sync" and ev["ok"] is True and ev["step"] == 250 and ev["dst"] == dst
+    _assert_snapshot_ready_last_pointer_after(calls, bdir, run, 250, fk["root"])
+    assert ["storage", "cp", "-r", "--no-clobber", str(bdir / "tokenizer"), f"{run}/best_snapshots/step_250/"] in calls
+    assert not any(c[-1].startswith(f"{run}/best_bundle/") for c in calls), "the mutable best_bundle/ prefix is never written mid-run"
+    ptr = _remote_pointer(fk["root"], run)
+    assert ptr["step"] == 250 and ptr["gcs_uri"] == f"{run}/best_snapshots/step_250" and ptr["status"] == "READY"
+    assert ptr["weights_sha256"] == marker250["weights_sha256"]
+    assert ptr["ready_sha256"] == hashlib.sha256((bdir / BEST_BUNDLE_READY_NAME).read_bytes()).hexdigest()
+    assert calls[-1][-1] == f"{run}/metrics_live.jsonl"
+    ev = json.loads((fk["root"] / "fakebkt/nav_run/metrics_live.jsonl").read_text().splitlines()[-1])
+    assert ev["event"] == "best_bundle_gcs_sync" and ev["ok"] is True and ev["step"] == 250
 
-    # 2. Transient failure on the weights blob: fail soft, READY never published (remote marker stays WRITING)
-    fk2 = _fake_gcloud(tmp_path / "fail", monkeypatch, FAKE_GCLOUD_FAIL_MATCH="policy_weights")
-    out2 = tmp_path / "fail" / "out"
-    bdir2 = _tiny_ready_bundle(out2, 500)
-    rec2 = gcs_sync_best_bundle(bdir2, dst, 500, out2 / "metrics.jsonl", timeout_s=120)
-    assert rec2["ok"] is False and "rc=1" in str(rec2["error"]) and rec2["metrics_live_ok"] is True
-    calls2 = _gcloud_calls(fk2["log"])
-    assert not any(c[-2] == str(bdir2 / BEST_BUNDLE_READY_NAME) for c in calls2)
-    assert json.loads((fk2["root"] / "fakebkt/nav_run/best_bundle" / BEST_BUNDLE_READY_NAME).read_text())["status"] == "WRITING"
-    assert json.loads((out2 / "metrics.jsonl").read_text().splitlines()[-1])["ok"] is False
+    # 2. The NEXT best (step 500) fails on its weights blob: fail soft; the pointer still names step 250 and that
+    #    snapshot still verifies (the prior recoverable best is never invalidated); step_500 has no READY marker
+    snap250 = fk["root"] / "fakebkt/nav_run/best_snapshots/step_250"
+    before = {p.relative_to(snap250).as_posix(): p.read_bytes() for p in snap250.rglob("*") if p.is_file()}
+    monkeypatch.setenv("FAKE_GCLOUD_FAIL_MATCH", "policy_weights")
+    bdir500 = _tiny_ready_bundle(tmp_path / "out500", 500)
+    rec2 = gcs_sync_best_bundle(bdir500, run, 500, tmp_path / "out500" / "metrics.jsonl", timeout_s=120)
+    assert rec2["ok"] is False and rec2["pointer_ok"] is False and "rc=1" in str(rec2["error"]) and rec2["metrics_live_ok"] is True
+    assert _remote_pointer(fk["root"], run)["step"] == 250
+    assert verify_best_bundle_ready(snap250)["step"] == 250
+    assert {p.relative_to(snap250).as_posix(): p.read_bytes() for p in snap250.rglob("*") if p.is_file()} == before
+    assert not (fk["root"] / "fakebkt/nav_run/best_snapshots/step_500" / BEST_BUNDLE_READY_NAME).exists()
+    # 3. GCS recovers: step 750 lands, pointer moves; step_250 is still intact and immutable
+    monkeypatch.delenv("FAKE_GCLOUD_FAIL_MATCH")
+    bdir750 = _tiny_ready_bundle(tmp_path / "out750", 750)
+    rec3 = gcs_sync_best_bundle(bdir750, run, 750, None, timeout_s=120)
+    assert rec3["ok"] is True and _remote_pointer(fk["root"], run)["step"] == 750
+    _assert_snapshot_ready_last_pointer_after(_gcloud_calls(fk["log"]), bdir750, run, 750, fk["root"])
+    assert verify_best_bundle_ready(snap250)["step"] == 250
+    # 4. --no-clobber: a re-sync of an existing step (e.g. a requeued job) never overwrites a snapshot object, and the
+    #    READY read-back refuses to move the pointer onto a snapshot that holds different content
+    (bdir / "best_val.json").write_text('{"best_val_step": 999}\n', encoding="utf-8")
+    write_best_bundle_ready(bdir, 250, 0.1)
+    r4 = gcs_sync_best_bundle(bdir, run, 250, None, timeout_s=120)
+    assert r4["ok"] is False and r4["pointer_ok"] is False and "different READY marker" in str(r4["error"])
+    assert {p.relative_to(snap250).as_posix(): p.read_bytes() for p in snap250.rglob("*") if p.is_file()} == before
+    assert _remote_pointer(fk["root"], run)["step"] == 750
 
-    # 3. A hung gcloud is killed at the budget (training never stalls); a missing binary fails soft too
+    # 5. A hung gcloud is killed at the budget; a missing binary, a non-READY or non-recursive marker, a file set that
+    #    differs from the marker, and the old `<run>/best_bundle` destination all fail soft without any upload
     _fake_gcloud(tmp_path / "hang", monkeypatch, FAKE_GCLOUD_SLEEP="60")
-    bdir3 = _tiny_ready_bundle(tmp_path / "hang" / "out", 750)
+    b3 = _tiny_ready_bundle(tmp_path / "hang" / "out", 1000)
     t0 = __import__("time").time()
-    rec3 = gcs_sync_best_bundle(bdir3, dst, 750, None, timeout_s=2)
-    assert rec3["ok"] is False and "timeout" in str(rec3["error"]) and __import__("time").time() - t0 < 30
+    r3 = gcs_sync_best_bundle(b3, run, 1000, None, timeout_s=2)
+    assert r3["ok"] is False and "timeout" in str(r3["error"]) and __import__("time").time() - t0 < 30
     monkeypatch.setenv("GCLOUD_BIN", str(tmp_path / "no_such_gcloud"))
-    rec4 = gcs_sync_best_bundle(bdir3, dst, 750, None, timeout_s=10)
-    assert rec4["ok"] is False and "FileNotFoundError" in str(rec4["error"])
-    # 4. A non-READY local marker is never uploaded
-    mark_best_bundle_writing(bdir3, 1000)
-    _fake_gcloud(tmp_path / "writing", monkeypatch)
-    rec5 = gcs_sync_best_bundle(bdir3, dst, 1000, None, timeout_s=10)
-    assert rec5["ok"] is False and "WRITING" in str(rec5["error"])
-    assert not (tmp_path / "writing" / "gcloud_calls.jsonl").exists()
+    assert "FileNotFoundError" in str(gcs_sync_best_bundle(b3, run, 1000, None, timeout_s=10)["error"])
+    fk6 = _fake_gcloud(tmp_path / "refuse", monkeypatch)
+    (b3 / "tokenizer" / "extra_unlisted.json").write_text("{}\n", encoding="utf-8")
+    assert "unlisted" in str(gcs_sync_best_bundle(b3, run, 1000, None, timeout_s=10)["error"])
+    write_best_bundle_ready(b3, 1000, 0.5)
+    assert gcs_sync_best_bundle(b3, run + "/best_bundle", 1000, None, timeout_s=10)["ok"] is False
+    with pytest.raises(ValueError, match="run prefix"):
+        check_gcs_best_dst(run + "/best_bundle")
+    m = json.loads((b3 / BEST_BUNDLE_READY_NAME).read_text())
+    (b3 / BEST_BUNDLE_READY_NAME).write_text(json.dumps({**m, "hash_scope": None}), encoding="utf-8")
+    assert "hash_scope" in str(gcs_sync_best_bundle(b3, run, 1000, None, timeout_s=10)["error"])
+    mark_best_bundle_writing(b3, 1250)
+    assert "WRITING" in str(gcs_sync_best_bundle(b3, run, 1250, None, timeout_s=10)["error"])
+    assert not fk6["log"].exists()
+    assert BEST_BUNDLE_POINTER_NAME == "best_bundle_pointer.json"
+
+
+def test_best_bundle_ready_hashes_tokenizer_and_lm_config_recursively(tmp_path: Path) -> None:
+    """Audit-7b P1-2: a changed, lost or extra tokenizer/ or lm_config/ file fails the python and both launcher checks."""
+    bdir = _tiny_ready_bundle(tmp_path / "b", 250)
+    assert verify_best_bundle_ready(bdir)["n_files"] == 6
+
+    def _all_refuse(why: str) -> None:
+        with pytest.raises(RuntimeError, match=why):
+            verify_best_bundle_ready(bdir)
+        for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+            r = _launcher_verify_best(sh, bdir)
+            assert r.returncode != 0, (sh, r.stdout)
+
+    def _all_accept() -> None:
+        verify_best_bundle_ready(bdir)
+        for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+            assert _launcher_verify_best(sh, bdir).returncode == 0, sh
+
+    _all_accept()
+    tok = bdir / "tokenizer" / "surrogate_vocab.json"
+    good = tok.read_bytes()
+    tok.write_text('{"vocab_size": 8}\n', encoding="utf-8")  # changed tokenizer
+    _all_refuse("sha256")
+    tok.write_bytes(good)
+    _all_accept()
+    aside = tmp_path / "aside"
+    aside.mkdir()
+    os.replace(bdir / "lm_config" / "config.json", aside / "config.json")  # lost lm_config file (moved, not deleted)
+    _all_refuse("missing")
+    os.replace(aside / "config.json", bdir / "lm_config" / "config.json")
+    _all_accept()
+    (bdir / "tokenizer" / "added.json").write_text("{}\n", encoding="utf-8")  # unlisted extra file
+    _all_refuse("unlisted")
+    os.replace(bdir / "tokenizer" / "added.json", aside / "added.json")
+    _all_accept()
+    (bdir / "tokenizer" / "partial.json.tmp").write_text("x", encoding="utf-8")  # *.tmp leftovers are ignored
+    _all_accept()
 
 
 def _qwen_v4_cli_cmd(shards: Path, out_dir: Path, num_workers: int, extra: Sequence[str]) -> List[str]:
@@ -1666,25 +1766,31 @@ def _qwen_v4_cli_cmd(shards: Path, out_dir: Path, num_workers: int, extra: Seque
 
 def test_train_cli_fsdp2_2rank_gcs_best_sync_and_transient_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shards = _v4_cli_shards(tmp_path / "shards")
-    dst = "gs://fakebkt/nav_cli/best_bundle"
-    # 1. Healthy GCS, num_workers=0: one sync per new best, each READY-last, remote bundle == final local best_bundle
+    run = "gs://fakebkt/nav_cli"
+    # 1. Healthy GCS, num_workers=0: one immutable snapshot per new best (READY last, then the pointer); the pointer
+    #    names the final best and its snapshot equals the final local best_bundle byte-for-byte
     fk = _fake_gcloud(tmp_path / "ok", monkeypatch)
     out_dir = tmp_path / "ok" / "train_out"
-    res = _run_cli(_qwen_v4_cli_cmd(shards, out_dir, 0, ["--gcs-best-dst", dst]))
+    res = _run_cli(_qwen_v4_cli_cmd(shards, out_dir, 0, ["--gcs-best-dst", run]))
     assert res.returncode == 0, f"rc={res.returncode}\nSTDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
     summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
-    n_best = sum(1 for h in summary["val_history"] if h["is_best"])
+    best_steps = [h["step"] for h in summary["val_history"] if h["is_best"]]
     syncs = summary["gcs_best_syncs"]
-    assert n_best >= 1 and len(syncs) == n_best and all(s["ok"] and s["metrics_live_ok"] for s in syncs)
-    assert [s["step"] for s in syncs] == [h["step"] for h in summary["val_history"] if h["is_best"]]
+    assert best_steps and len(syncs) == len(best_steps) and all(s["ok"] and s["pointer_ok"] and s["metrics_live_ok"] for s in syncs)
+    assert [s["step"] for s in syncs] == best_steps
+    assert [s["snapshot_uri"] for s in syncs] == [f"{run}/best_snapshots/step_{st}" for st in best_steps]
     assert summary["crash_and_sharing"]["faulthandler"] is True and summary["crash_and_sharing"]["num_workers"] == 0
-    assert summary["gcs_best_dst"] == dst
+    assert summary["gcs_best_dst"] == run
     calls = _gcloud_calls(fk["log"])
-    starts = [i for i, c in enumerate(calls) if c[-1] == f"{dst}/{BEST_BUNDLE_READY_NAME}" and c[-2].endswith("_gcs_best_bundle_writing.json")]
-    assert len(starts) == n_best  # one WRITING-first / READY-last sequence per new best
-    _assert_ready_last_and_remote_matches(calls[starts[-1]:], out_dir / "best_bundle", dst, fk["root"])
+    _assert_snapshot_ready_last_pointer_after(calls, out_dir / "best_bundle", run, best_steps[-1], fk["root"])
+    for st in best_steps:  # every earlier snapshot stays complete and verifiable
+        assert verify_best_bundle_ready(fk["root"] / f"fakebkt/nav_cli/best_snapshots/step_{st}")["step"] == st
+    ptr = _remote_pointer(fk["root"], run)
+    assert ptr["step"] == summary["best_val_step"] == best_steps[-1]
+    assert ptr["weights_sha256"] == verify_best_bundle_ready(out_dir / "best_bundle")["weights_sha256"]
+    assert not any(c[-1].startswith(f"{run}/best_bundle/") for c in calls)
     ev = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text().splitlines() if "best_bundle_gcs_sync" in ln]
-    assert len(ev) == n_best and all(e["ok"] is True and e["dst"] == dst for e in ev)
+    assert len(ev) == len(best_steps) and all(e["ok"] is True and e["dst"] == run for e in ev)
     live = (fk["root"] / "fakebkt/nav_cli/metrics_live.jsonl").read_text()
     assert '"event": "best_bundle_gcs_sync"' in live
     start = json.loads(next(ln for ln in res.stdout.splitlines() if ln.startswith('{"event": "train_start"')))
@@ -1695,7 +1801,7 @@ def test_train_cli_fsdp2_2rank_gcs_best_sync_and_transient_failure(tmp_path: Pat
     #    workers use the file_system sharing strategy
     fk2 = _fake_gcloud(tmp_path / "flaky", monkeypatch, FAKE_GCLOUD_FAIL_FIRST="1")
     out2 = tmp_path / "flaky" / "train_out"
-    res2 = _run_cli(_qwen_v4_cli_cmd(shards, out2, 2, ["--gcs-best-dst", dst]))
+    res2 = _run_cli(_qwen_v4_cli_cmd(shards, out2, 2, ["--gcs-best-dst", run]))
     assert res2.returncode == 0, f"rc={res2.returncode}\nSTDOUT:\n{res2.stdout[-3000:]}\nSTDERR:\n{res2.stderr[-3000:]}"
     s2 = json.loads((out2 / "run_summary.json").read_text(encoding="utf-8"))
     assert (out2 / "TRAIN_COMPLETE").is_file() and s2["gcs_best_syncs"][0]["ok"] is False
@@ -1704,6 +1810,9 @@ def test_train_cli_fsdp2_2rank_gcs_best_sync_and_transient_failure(tmp_path: Pat
     assert "[WARN] best_bundle GCS sync failed" in res2.stdout
     verify_best_bundle_ready(out2 / "best_bundle")
     _gcloud_calls(fk2["log"])
+    # 3. The old mutable `<run>/best_bundle` destination is refused at argument parsing
+    res3 = _run_cli(_qwen_v4_cli_cmd(shards, tmp_path / "bad_dst", 0, ["--gcs-best-dst", run + "/best_bundle"]))
+    assert res3.returncode != 0 and "run prefix" in res3.stderr
 
 
 def test_training_launchers_v4_num_workers_zero_and_gcs_best_dst_wiring(tmp_path: Path) -> None:
@@ -1717,15 +1826,17 @@ def test_training_launchers_v4_num_workers_zero_and_gcs_best_dst_wiring(tmp_path
              ("orchard_nav_s2_launch.sh", s2env, ["5", "17"], 5, "nav_e2e_V2_s2bridge_v4_10pct_s17_k5_j777"))
     for sh, env0, argv, ok_rc, run_id in cases:
         src = (WORK_DIR / sh).read_text(encoding="utf-8")
-        assert "df -h /dev/shm /tmp" in src and 'V4_FLAGS+=(--gcs-best-dst "${GCS_DST}/best_bundle")' in src
+        assert "df -h /dev/shm /tmp" in src and 'V4_FLAGS+=(--gcs-best-dst "${GCS_DST}")' in src
         tag = sh.split("_")[1]
-        # v4 default: --num-workers 0 and --gcs-best-dst <GCS_DST>/best_bundle
+        # v4 default: --num-workers 0 and --gcs-best-dst <GCS_DST> (the run prefix; snapshots + pointer go under it)
         r, a = _launcher_dry_run(tmp_path / f"{tag}_v4", sh, {**env0, "NAV_RECIPE": "v4"}, argv)
         assert r.returncode == ok_rc, r.stderr[-3000:]
-        assert "--num-workers 0" in a and f"--gcs-best-dst gs://cmu-gpucloud-jjyeung/nav_e2e_vla/{run_id}/best_bundle" in a, a
+        tok = a.split()
+        assert "--num-workers 0" in a and tok[tok.index("--gcs-best-dst") + 1] == f"gs://cmu-gpucloud-jjyeung/nav_e2e_vla/{run_id}", a
         # explicit GCS_DST + NUM_WORKERS win
         r, a = _launcher_dry_run(tmp_path / f"{tag}_v4dst", sh, {**env0, "NAV_RECIPE": "v4", "GCS_DST": "gs://b/x", "NUM_WORKERS": "2"}, argv)
-        assert r.returncode == ok_rc and "--gcs-best-dst gs://b/x/best_bundle" in a and "--num-workers 2" in a, a
+        tok = a.split()
+        assert r.returncode == ok_rc and tok[tok.index("--gcs-best-dst") + 1] == "gs://b/x" and "--num-workers 2" in a, a
         # SKIP_GCS_UPLOAD=1: no mid-run sync flag; workers still 0
         r, a = _launcher_dry_run(tmp_path / f"{tag}_v4skip", sh, {**env0, "NAV_RECIPE": "v4", "SKIP_GCS_UPLOAD": "1"}, argv)
         assert r.returncode == ok_rc and "--gcs-best-dst" not in a and "--num-workers 0" in a, a
@@ -1735,3 +1846,378 @@ def test_training_launchers_v4_num_workers_zero_and_gcs_best_dst_wiring(tmp_path
         # bad NUM_WORKERS refuses
         r, _ = _launcher_dry_run(tmp_path / f"{tag}_bad", sh, {**env0, "NAV_RECIPE": "v4", "NUM_WORKERS": "two"}, argv)
         assert r.returncode == 2 and "NUM_WORKERS must be a non-negative integer" in r.stderr
+
+
+# ============================================================================ 13. Astra re-audit #7b fixes
+
+
+def test_trace_population_bound_to_frozen_84_ids_unique_and_unbypassable(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """P0-1: a trace needs unique ids from the frozen 84 train_cal_dev ids, in every mode (manifest gate, loaded
+    episodes, single worker, shards, merge), with no test-only bypass."""
+    cal_bytes = CAL_MANIFEST.read_bytes()
+    assert hashlib.sha256(cal_bytes).hexdigest() == evm.TRAIN_CAL_DEV_MANIFEST_SHA256
+    sp = json.loads(cal_bytes)["splits"]["train_cal_dev"]
+    assert list(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER) == sp["episode_ids"] and len(evm.TRAIN_CAL_DEV_EPISODE_IDS) == 84
+    assert evm.ordered_id_sha256(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER) == evm.TRAIN_CAL_DEV_ORDERED_ID_SHA256 == sp["ordered_id_sha256"]
+    cal = json.loads(cal_bytes)
+    evm.assert_trace_allowed(cal, "train_cal_dev")
+    entry = dict(cal["splits"]["train_cal_dev"])
+    for ids, why in ((entry["episode_ids"] + [entry["episode_ids"][0]], "duplicate episode_ids"),
+                     ([entry["episode_ids"][0]] * 3, "duplicate episode_ids"),
+                     (entry["episode_ids"][:83] + ["99999"], "outside the frozen 84"),
+                     (["1", "2", "3"], "outside the frozen 84"),
+                     ([], "episode_ids missing"), (None, "episode_ids missing")):
+        m = {"splits": {"train_cal_dev": {**entry, "episode_ids": ids}}}
+        with pytest.raises(ValueError, match="only allowed") as ei:
+            evm.assert_trace_allowed(m, "train_cal_dev")
+        assert why in str(ei.value), (ids, str(ei.value))
+    evm.assert_trace_episode_ids_allowed(list(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER[:5]))
+    with pytest.raises(ValueError, match="frozen train_cal_dev episodes"):
+        evm.assert_trace_episode_ids_allowed(["7430", "7430"])
+    info = evm.trace_population_info(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER)
+    assert info["is_full_frozen_train_cal_dev"] is True and info["n_episodes"] == 84
+    assert evm.trace_population_info(evm.TRAIN_CAL_DEV_EPISODE_ID_ORDER[:7])["is_full_frozen_train_cal_dev"] is False
+
+    # CLI: duplicate ids (single worker repeating one allowed id, or a repeated id across shards) and an id outside the
+    # frozen 84 are refused before any worker / simulator / output, in single, sharded and merge modes
+    _fake_train_split(fake)
+    real = _fake_real_ids(fake)
+    n_start = lambda: fake["log"].read_text().count("WORKER_START") if fake["log"].is_file() else 0  # noqa: E731
+    before = n_start()
+    for ids, why in (([real[0]] * 3, "duplicate episode_ids"), (real + [real[1]], "duplicate episode_ids"),
+                     (real[:-1] + ["99999"], "outside the frozen 84")):
+        man = _calib_manifest(fake, ids=ids)
+        out = fake["tmp"] / f"refused_ids_{len(ids)}_{why[:3]}"
+        for extra in ((), ("--worker-idx", "0", "--num-workers", "2"), ("--worker-idx", "1", "--num-workers", "2")):
+            r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--trace-stop-curve",
+                          *extra, check=False)
+            assert r.returncode != 0 and "only allowed" in r.stderr and why in r.stderr, (ids, extra, r.stderr[-1500:])
+        r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--merge-only",
+                      "--num-workers", "2", "--trace-stop-curve", check=False)
+        assert r.returncode != 0 and why in r.stderr, r.stderr[-1500:]
+        assert not out.exists()
+    assert n_start() == before, "no policy worker may start for a refused trace"
+    # The same refusals hold for an untraced merge of traced shards (the merge reads trace_stop_curve from the shards)
+    man = _calib_manifest(fake)
+    good = fake["tmp"] / "trace_ids_ok"
+    _run_eval(fake, good, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--trace-stop-curve")
+    s1 = json.loads((good / "eval_summary.json").read_text())
+    assert s1["trace_population"]["n_episodes"] == len(real) and s1["trace_population"]["is_full_frozen_train_cal_dev"] is False
+    assert s1["trace_population"]["frozen_ordered_id_sha256"] == evm.TRAIN_CAL_DEV_ORDERED_ID_SHA256
+    good2 = fake["tmp"] / "trace_ids_ok_sharded"
+    for w in range(2):
+        _run_eval(fake, good2, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--worker-idx", str(w),
+                  "--num-workers", "2", "--trace-stop-curve")
+    _run_eval(fake, good2, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--merge-only", "--num-workers", "2")
+    s2 = json.loads((good2 / "summary.json").read_text())
+    assert s2["trace_stop_curve"] is True and s2["trace_population"]["ordered_id_sha256"] == evm.ordered_id_sha256(real)
+
+
+def test_merge_fails_closed_when_shards_omit_or_null_the_effective_stop_rule(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """P0-3: all shards omitting `worker_ready` (or nulling the same STOP field) can no longer merge as 'equal'."""
+    from nav_policy_worker import apply_stop_overrides
+    from test_nav_eval_orchard import _shard_all
+
+    eff = apply_stop_overrides(NavPolicyConfig())
+    assert evm.worker_ready_stop_rule_problems([{"worker_idx": 0, "worker_ready": dict(eff)}]) == []
+    assert all(k in eff for k in evm.REQUIRED_READY_STOP_KEYS)
+    out = fake["tmp"] / "nullrule"
+    _shard_all(fake, out, 2)
+    base = {w: json.loads((out / f"w{w}_meta.json").read_text()) for w in (0, 1)}
+    for w in (0, 1):  # the (fake) worker reports its effective STOP rule exactly like nav_policy_worker
+        for k in evm.REQUIRED_READY_STOP_KEYS:
+            assert base[w]["worker_ready"][k] is not None, (w, k)
+
+    def _merge_with(mut) -> subprocess.CompletedProcess:  # noqa: ANN001
+        for w in (0, 1):
+            m = json.loads(json.dumps(base[w]))
+            mut(m)
+            (out / f"w{w}_meta.json").write_text(json.dumps(m) + "\n", encoding="utf-8")
+        return _run_eval(fake, out, "--merge-only", "--num-workers", "2", check=False)
+
+    def _set_ready(val):  # noqa: ANN001, ANN202
+        return lambda m: m.__setitem__("worker_ready", val)
+
+    def _null(*keys: str):  # noqa: ANN202
+        return lambda m: m["worker_ready"].update({k: None for k in keys})
+
+    def _pop(*keys: str):  # noqa: ANN202
+        return lambda m: [m["worker_ready"].pop(k, None) for k in keys]
+
+    cases = [
+        (lambda m: m.pop("worker_ready"), "worker_ready missing or empty"),
+        (_set_ready(None), "worker_ready missing or empty"),
+        (_set_ready({}), "worker_ready missing or empty"),
+        (_null("stop_decision_mode"), "stop_decision_mode"),
+        (_null("suppress_stop"), "suppress_stop"),
+        (_null("uses_threshold_rule"), "uses_threshold_rule"),
+        (_pop("stop_decision_mode", "suppress_stop", "uses_threshold_rule"), "stop_decision_mode"),
+        (lambda m: m["worker_ready"].update(uses_threshold_rule=True, stop_threshold=None), "stop_threshold"),
+        (lambda m: m["worker_ready"].update(uses_threshold_rule=True, stop_decision_mode="rem_dist", stop_rem_dist_m=None),
+         "stop_rem_dist_m"),
+        (lambda m: m["worker_ready"].update(stop_decision_mode="bogus"), "not in"),
+    ]
+    for mut, why in cases:
+        r = _merge_with(mut)
+        assert r.returncode != 0 and "MERGE_FAILED" in r.stderr and why in r.stderr, (why, r.stderr[-2000:])
+        assert not (out / "summary.json").exists()
+    # A suppressed calibration trace legitimately has stop_threshold=None (tau = inf): accepted
+    r = _merge_with(lambda m: m["worker_ready"].update(uses_threshold_rule=True, suppress_stop=True, stop_threshold=None))
+    assert r.returncode == 0, r.stderr[-2000:]
+    # Restore and merge; a single-shard merge is held to the same rule
+    _merge_with(lambda m: None)
+    _run_eval(fake, out, "--merge-only", "--num-workers", "2")
+    one = fake["tmp"] / "nullrule1"
+    _shard_all(fake, one, 1)
+    m0 = json.loads((one / "w0_meta.json").read_text())
+    m0["worker_ready"] = None
+    (one / "w0_meta.json").write_text(json.dumps(m0) + "\n", encoding="utf-8")
+    r = _run_eval(fake, one, "--merge-only", "--num-workers", "1", check=False)
+    assert r.returncode != 0 and "worker_ready missing" in r.stderr and not (one / "summary.json").exists()
+
+
+def test_nan_aux_polar_validation_is_non_finite_and_never_best() -> None:
+    """P1-4: finite action / STOP logits with a NaN or Inf aux_polar prediction can never win is_best."""
+
+    class _DS:
+        def __getitem__(self, i: int) -> Dict[str, object]:
+            it = SyntheticCausalNavDataset(num_samples=8, history_frames=4, image_size=64)[i % 8]
+            it["action_gt"] = torch.tensor(i % 4)
+            it["rem_dist_m"] = torch.tensor(float(i) * 0.3)
+            return it
+
+    class _Pol(nn.Module):
+        def __init__(self, bad: Optional[float], flat: bool) -> None:
+            super().__init__()
+            self.bad, self.flat = bad, flat
+            self.lin = nn.Linear(1, 1)
+
+        def forward(self, rgb_history, frame_mask, instructions, proprio):  # noqa: ANN001
+            n = rgb_history.shape[0]
+            pol = torch.zeros(n, AUX_POLAR_DIM)
+            if self.bad is not None:
+                pol[0, 1] = self.bad
+            al = torch.zeros(n, 4)
+            if self.flat:
+                return {"action_logits": al, "aux_polar": pol}
+            return {"stop_logit": torch.linspace(3.0, -3.0, n), "move_logits": torch.zeros(n, 3), "action_logits": al,
+                    "pred_rem_dist_m": torch.full((n,), 0.5), "aux_polar": pol}
+
+    for flat in (False, True):
+        good = run_open_loop_validation(_Pol(None, flat), _DS(), list(range(7)), 3, 0, 1, torch.device("cpu"))
+        assert good is not None and good["val_all_finite"] is True and select_is_best(good, None), flat
+        for bad in (float("nan"), float("inf")):
+            m = run_open_loop_validation(_Pol(bad, flat), _DS(), list(range(7)), 3, 0, 1, torch.device("cpu"))
+            assert m is not None and m["val_all_finite"] is False and m["val_composite_score"] == float("-inf"), (flat, bad)
+            assert not select_is_best(m, None) and not select_is_best(m, good)
+        # no aux_polar output at all (polar head disabled) is fine
+        nop = _Pol(None, flat)
+        orig = nop.forward
+        nop.forward = lambda **kw: {k: v for k, v in orig(**kw).items() if k != "aux_polar"}  # type: ignore[method-assign]
+        assert run_open_loop_validation(nop, _DS(), list(range(7)), 3, 0, 1, torch.device("cpu"))["val_all_finite"] is True
+
+
+def test_process_group_timeout_is_30_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """New P1: rank-0 export + hashing + a 300 s GCS snapshot can never trip the (10-min default) NCCL watchdog."""
+    import datetime
+
+    import train_nav_vla as tnv
+
+    assert tnv.DIST_PG_TIMEOUT == datetime.timedelta(minutes=30)
+    seen: Dict[str, object] = {}
+    monkeypatch.setattr(tnv.dist, "init_process_group", lambda **kw: seen.update(kw))
+    tnv.init_default_process_group("nccl")
+    assert seen == {"backend": "nccl", "timeout": datetime.timedelta(minutes=30)}
+    src = (WORK_DIR / "train_nav_vla.py").read_text(encoding="utf-8")
+    assert src.count("dist.init_process_group(") == 1 and "init_default_process_group(backend)" in src
+    assert "deepspeed.init_distributed(timeout=DIST_PG_TIMEOUT)" in src
+    # The real gloo group in this process gets the 30-minute timeout too
+    monkeypatch.undo()
+    monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+    monkeypatch.setenv("MASTER_PORT", str(_find_free_port()))
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    if not tnv.dist.is_initialized():
+        tnv.init_default_process_group("gloo")
+        try:
+            from torch.distributed.distributed_c10d import _get_default_group
+
+            opts = getattr(_get_default_group(), "options", None)
+            if opts is not None and hasattr(opts, "_timeout"):
+                assert opts._timeout == datetime.timedelta(minutes=30)
+        finally:
+            tnv.dist.destroy_process_group()
+
+
+def test_explicit_training_stop_threshold_survives_cold_reload(tmp_path: Path) -> None:
+    """New P1: `--stop-threshold` on the training CLI stores stop_threshold_explicit=True, so a flat bundle keeps the
+    threshold rule after reload without an eval override; omitting it keeps the v3 argmax."""
+    from train_nav_vla import parse_args
+
+    a = parse_args(["--out-dir", str(tmp_path / "x"), "--stop-threshold", "0.35"])
+    assert a.stop_threshold == 0.35 and a.stop_threshold_explicit is True
+    d = parse_args(["--out-dir", str(tmp_path / "x")])
+    assert d.stop_threshold == 0.5 and d.stop_threshold_explicit is False
+    assert parse_args(["--out-dir", str(tmp_path / "x"), "--stop-threshold", "0.5"]).stop_threshold_explicit is True
+    with pytest.raises(SystemExit):
+        parse_args(["--out-dir", str(tmp_path / "x"), "--stop-threshold", "1.5"])
+    with pytest.raises(SystemExit):
+        parse_args(["--out-dir", str(tmp_path / "x"), "--gcs-best-dst", "gs://b/run/best_bundle"])
+    assert parse_args(["--out-dir", str(tmp_path / "x"), "--gcs-best-dst", "gs://b/run/"]).gcs_best_dst == "gs://b/run"
+
+    shards = _v4_cli_shards(tmp_path / "shards")
+    for tag, extra, want_explicit in (("explicit", ["--stop-threshold", "0.35"], True), ("default", [], False)):
+        out_dir = tmp_path / f"flat_{tag}"
+        cmd = [
+            sys.executable, str(WORK_DIR / "train_nav_vla.py"), "--arm", "N0", "--backbone-type", "qwen35",
+            "--sharding", "none", "--shard-dir", str(shards), "--split-manifest", str(G4_MANIFEST),
+            "--exclude-scenes", "calScene", "--out-dir", str(out_dir), "--trainable-scope", "full", "--drop-prev-action",
+            "--proprio-mode", "none", "--history-mode", "hybrid_4g4r", "--steps", "1", "--batch-size", "2",
+            "--grad-accum", "1", "--history-frames", "4", "--image-size", "64", "--head-dim", "64",
+            "--head-num-heads", "4", "--num-workers", "0", "--tiny", *extra,
+        ]
+        res = _run_cli(cmd)
+        assert res.returncode == 0, f"rc={res.returncode}\nSTDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+        summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+        assert summary["stop_threshold_explicit"] is want_explicit
+        rel, _ = load_nav_policy_bundle(out_dir / "final_bundle", device="cpu", param_dtype=torch.float32)
+        assert not rel.cfg.factorized_stop_head
+        assert rel.cfg.stop_threshold_explicit is want_explicit
+        assert uses_stop_threshold_rule(rel.cfg) is want_explicit
+        if want_explicit:
+            assert abs(rel.cfg.stop_threshold - 0.35) < 1e-9
+
+
+def test_nondefault_radius_osr_on_no_crossing_episode_uses_trace_minimum() -> None:
+    """New P1: a no-crossing rollout whose closest approach is 4 m has OSR 1 on a 5 m curve (stored 3 m OSR is 0)."""
+    trace = [[i, 0.01, None, d, 0.25 * i] for i, d in enumerate([9.0, 7.0, 5.5, 4.0, 4.5, 6.0])]
+    row = {"stop_trace": trace, "stop_trace_shortest_m": 9.0, "shortest_m": 9.0, "NE": 6.5, "OSR": 0.0, "steps": 6}
+    c5 = evm.compute_stop_calibration_curve([row], radius_m=5.0)
+    e5 = next(e for e in c5["stop_prob"] if abs(e["tau"] - 0.5) < 1e-9)
+    assert e5["stop_rate"] == 0.0 and e5["OSR"] == 1.0 and e5["SR"] == 0.0 and e5["NE"] == 6.5
+    c3 = evm.compute_stop_calibration_curve([row], radius_m=3.0)
+    assert next(e for e in c3["stop_prob"] if abs(e["tau"] - 0.5) < 1e-9)["OSR"] == 0.0
+    # The final position (NE) counts too: closest approach only at the end
+    row2 = {**row, "stop_trace": [[i, 0.01, None, d, 0.0] for i, d in enumerate([9.0, 8.0])], "NE": 4.0}
+    assert next(e for e in evm.compute_stop_calibration_curve([row2], radius_m=5.0)["stop_prob"] if abs(e["tau"] - 0.5) < 1e-9)["OSR"] == 1.0
+    # With a crossing the prefix minimum at the given radius still applies
+    tr3 = [[0, 0.01, None, 9.0, 0.0], [1, 0.01, None, 4.0, 0.25], [2, 0.9, None, 6.0, 0.5], [3, 0.01, None, 1.0, 0.75]]
+    row3 = {"stop_trace": tr3, "stop_trace_shortest_m": 9.0, "shortest_m": 9.0, "NE": 1.0, "OSR": 1.0, "steps": 4}
+    e = next(x for x in evm.compute_stop_calibration_curve([row3], radius_m=5.0)["stop_prob"] if abs(x["tau"] - 0.5) < 1e-9)
+    assert e["stop_rate"] == 1.0 and e["OSR"] == 1.0 and e["NE"] == 6.0 and e["SR"] == 0.0
+
+
+def _launcher_publish_best(script: str, bundle: Path, dst: str, fakebin: Path) -> subprocess.CompletedProcess:
+    """Run the launcher's own `publish_best_bundle` shell function (extracted verbatim) with a fake `gcloud` in PATH."""
+    src = (WORK_DIR / script).read_text(encoding="utf-8")
+    start = src.index("publish_best_bundle() {")
+    end = src.index("\n}\n", start) + len("\n}\n")
+    prog = "set -euo pipefail\n" + src[start:end] + 'publish_best_bundle "$1" "$2"\n'
+    env = {**os.environ, "PATH": f"{fakebin}{os.pathsep}{os.environ.get('PATH', '')}"}
+    return subprocess.run(["bash", "-c", prog, "publish", str(bundle), dst], env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_end_of_run_best_bundle_upload_ready_last_after_writing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both training launchers publish best_bundle/ as WRITING marker -> files -> subdirs -> READY LAST; a failed upload
+    leaves WRITING (never an older READY next to half-replaced blobs)."""
+    for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+        fk = _fake_gcloud(tmp_path / f"gcs_{sh}", monkeypatch)
+        fakebin = tmp_path / f"bin_{sh}"
+        fakebin.mkdir()
+        (fakebin / "gcloud").write_text(f'#!/usr/bin/env bash\nexec {os.environ["GCLOUD_BIN"]} "$@"\n', encoding="utf-8")
+        (fakebin / "gcloud").chmod(0o755)
+        run = "gs://fakebkt/endrun"
+        old = _tiny_ready_bundle(tmp_path / f"old_{sh}", 250)
+        r = _launcher_publish_best(sh, old, f"{run}/best_bundle", fakebin)
+        assert r.returncode == 0, r.stderr[-2000:]
+        remote = fk["root"] / "fakebkt/endrun/best_bundle"
+        assert verify_best_bundle_ready(remote)["step"] == 250
+        calls = _gcloud_calls(fk["log"])
+        assert calls[0][-1] == f"{run}/best_bundle/{BEST_BUNDLE_READY_NAME}" and calls[0][-2].endswith("_best_bundle_writing.json")
+        assert calls[-1][-2:] == [str(old / BEST_BUNDLE_READY_NAME), f"{run}/best_bundle/{BEST_BUNDLE_READY_NAME}"]
+        assert ["storage", "cp", "-r", str(old / "tokenizer"), f"{run}/best_bundle/"] in calls
+        # A retry with new weights whose weights upload fails: the remote marker is WRITING, never the old READY
+        new = _tiny_ready_bundle(tmp_path / f"new_{sh}", 500)
+        monkeypatch.setenv("FAKE_GCLOUD_FAIL_MATCH", "policy_weights")
+        r = _launcher_publish_best(sh, new, f"{run}/best_bundle", fakebin)
+        assert r.returncode != 0
+        assert json.loads((remote / BEST_BUNDLE_READY_NAME).read_text())["status"] == "WRITING"
+        with pytest.raises(RuntimeError, match="WRITING"):
+            verify_best_bundle_ready(remote)
+        monkeypatch.delenv("FAKE_GCLOUD_FAIL_MATCH")
+        assert _launcher_publish_best(sh, new, f"{run}/best_bundle", fakebin).returncode == 0
+        assert verify_best_bundle_ready(remote)["step"] == 500
+
+
+def _eval_best_bundle(root: Path, step: int) -> Path:
+    """Fake N0 best bundle (the eval launcher sandbox's file set) + best_val.json + a recursive READY marker."""
+    b = root
+    (b / "tokenizer").mkdir(parents=True, exist_ok=True)
+    (b / "nav_policy_config.json").write_text("{}", encoding="utf-8")
+    (b / "dtype_manifest.json").write_text('{"weights_file": "policy_weights.safetensors"}', encoding="utf-8")
+    (b / "policy_weights.safetensors").write_bytes(b"\0" * 4096)
+    (b / "tokenizer" / "surrogate_vocab.json").write_text('{"vocab_size": 64}', encoding="utf-8")
+    (b / "best_val.json").write_text(json.dumps({"best_val_step": step}) + "\n", encoding="utf-8")
+    write_best_bundle_ready(b, step, 0.5)
+    return b
+
+
+def test_eval_launcher_best_bundle_ready_gate_and_pointer(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """orchard_eval_nav_launch.sh verifies BEST_BUNDLE_READY.json (status + recursive sha256 + exact file set, and the
+    pointer's weights / READY sha256) BEFORE any eval worker starts; best_bundle_pointer.json resolves to its snapshot."""
+    sb = _launcher_sandbox(fake)
+    gcs = sb["gcs"]  # type: ignore[assignment]
+    run_rel = Path("bkt/nav_e2e_vla/nav_e2e_N0_fake_v4_k2500_j9")
+    snap = _eval_best_bundle(gcs / run_rel / "best_snapshots" / "step_250", 250)  # type: ignore[operator]
+    ready_raw = (snap / BEST_BUNDLE_READY_NAME).read_bytes()
+    marker = json.loads(ready_raw)
+    ptr = {"schema": "nav_best_bundle_pointer_v1", "status": "READY", "step": 250,
+           "gcs_uri": f"gs://{run_rel}/best_snapshots/step_250", "weights_file": marker["weights_file"],
+           "weights_sha256": marker["weights_sha256"], "ready_sha256": hashlib.sha256(ready_raw).hexdigest()}
+    ptr_path = gcs / run_rel / "best_bundle_pointer.json"  # type: ignore[operator]
+    ptr_path.write_text(json.dumps(ptr), encoding="utf-8")
+    n_start = lambda: fake["log"].read_text().count("WORKER_START") if fake["log"].is_file() else 0  # noqa: E731
+    n_run = [0]
+
+    def _launch(**kw: str) -> subprocess.CompletedProcess:  # fresh WORK_ROOT + job id per launch (no stale staging)
+        n_run[0] += 1
+        return _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / f"work_gate{n_run[0]}"), SLURM_JOB_ID=str(5000 + n_run[0]),
+                             MAX_EPISODES="2", **kw)
+
+    # 1. Pointer -> snapshot: verified and evaluated
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_bundle_pointer.json")
+    assert r.returncode == 0, f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-4000:]}\nSTDERR:\n{r.stderr[-4000:]}"
+    assert f"[bundle] pointer -> gs://{run_rel}/best_snapshots/step_250" in r.stdout
+    assert "[bundle] BEST_BUNDLE_READY verified: step=250" in r.stdout
+    started = n_start()
+    assert started > 0
+    # 2. Direct snapshot URI with a tampered tokenizer file -> refused before any worker
+    tok = snap / "tokenizer" / "surrogate_vocab.json"
+    tok_good = tok.read_bytes()
+    tok.write_text('{"vocab_size": 65}', encoding="utf-8")
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_snapshots/step_250")
+    assert r.returncode == 3 and "failed its BEST_BUNDLE_READY.json check" in r.stderr and "sha256" in r.stderr, r.stderr[-3000:]
+    assert n_start() == started
+    tok.write_bytes(tok_good)
+    # 3. A WRITING marker (interrupted upload) -> refused
+    (snap / BEST_BUNDLE_READY_NAME).write_text(json.dumps({"status": "WRITING", "step": 500}), encoding="utf-8")
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_snapshots/step_250")
+    assert r.returncode == 3 and "status='WRITING'" in r.stderr, r.stderr[-3000:]
+    (snap / BEST_BUNDLE_READY_NAME).write_bytes(ready_raw)
+    # 4. An unlisted extra file -> refused
+    (snap / "tokenizer" / "extra.json").write_text("{}", encoding="utf-8")
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_snapshots/step_250")
+    assert r.returncode == 3 and "unlisted" in r.stderr, r.stderr[-3000:]
+    os.replace(snap / "tokenizer" / "extra.json", fake["tmp"] / "extra_aside.json")
+    # 5. Pointer whose weights sha256 disagrees with the snapshot READY -> refused
+    ptr_path.write_text(json.dumps({**ptr, "weights_sha256": "0" * 64}), encoding="utf-8")
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_bundle_pointer.json")
+    assert r.returncode == 3 and "pointer" in r.stderr, r.stderr[-3000:]
+    # 6. Malformed pointer -> refused before the bundle pull
+    ptr_path.write_text(json.dumps({**ptr, "gcs_uri": f"gs://{run_rel}/best_bundle"}), encoding="utf-8")
+    r = _launch(GCS_BUNDLE_URI=f"gs://{run_rel}/best_bundle_pointer.json")
+    assert r.returncode == 4 and "not a valid READY pointer" in r.stderr, r.stderr[-3000:]
+    assert n_start() == started
+    # 7. A final_bundle (no READY marker) is unaffected: the default sandbox bundle still evaluates
+    r = _launch()
+    assert r.returncode == 0 and "BEST_BUNDLE_READY verified" not in r.stdout, r.stderr[-3000:]

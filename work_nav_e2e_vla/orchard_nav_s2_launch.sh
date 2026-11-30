@@ -315,11 +315,12 @@ if [ "${VAL_EVERY}" -gt 0 ]; then
   [ "${VAL_MAX_SAMPLES}" -gt 0 ] && V4_FLAGS+=(--val-max-samples "${VAL_MAX_SAMPLES}")
 fi
 # SIGBUS hardening (v4): DataLoader workers default to 0 (no worker forks, no /dev/shm tensor sharing), and rank 0
-# copies best_bundle/ to GCS after every new best export (BEST_BUNDLE_READY.json last), so a crash keeps the best.
+# uploads every new best export to an immutable ${GCS_DST}/best_snapshots/step_<N>/ (BEST_BUNDLE_READY.json last), then
+# ${GCS_DST}/best_bundle_pointer.json, so a crash or a failed later sync always keeps the last recoverable best.
 if [ "${NAV_RECIPE}" = "v4" ]; then
   NUM_WORKERS="${NUM_WORKERS:-0}"
   if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ] && [ -n "${GCS_DST:-}" ]; then
-    V4_FLAGS+=(--gcs-best-dst "${GCS_DST}/best_bundle")
+    V4_FLAGS+=(--gcs-best-dst "${GCS_DST}")
   fi
 fi
 if [ -n "${NUM_WORKERS:-}" ]; then  # v3 passes --num-workers only when NUM_WORKERS is set explicitly
@@ -376,10 +377,10 @@ if [ ! -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
   echo "FATAL: rc=0 but ${OUT_DIR}/TRAIN_COMPLETE is missing; refusing to report success" >&2
   exit 5
 fi
-# best_bundle/ is published only when BEST_BUNDLE_READY.json (written LAST by train_nav_vla.py) says READY and every
-# sha256 it lists (weights + configs + best_val.json) matches the files on disk. A crash mid re-export leaves a WRITING
-# marker or stale hashes, so new weights paired with an older step / config are never uploaded. Hashes in place: no
-# copies, no extra disk.
+# best_bundle/ is published only when BEST_BUNDLE_READY.json (written LAST by train_nav_vla.py) says READY, the files on
+# disk are exactly the recursively listed set (weights, configs, best_val.json, tokenizer/, lm_config/), and every
+# sha256 matches. A crash mid re-export leaves a WRITING marker or stale hashes, so new weights paired with an older
+# step / config / tokenizer are never uploaded. Hashes in place: no copies, no extra disk.
 verify_best_bundle_ready() {
   "${PYTHON_BIN}" -B - "$1" <<'PYV'
 import hashlib, json, sys
@@ -391,8 +392,16 @@ if not mp.is_file():
 m = json.loads(mp.read_text(encoding="utf-8"))
 if m.get("status") != "READY":
     sys.exit(f"best_bundle: status={m.get('status')!r} (interrupted export)")
+if m.get("hash_scope") != "recursive":
+    sys.exit(f"best_bundle: hash_scope={m.get('hash_scope')!r} (need recursive hashes)")
 files = dict(m.get("files_sha256") or {})
-files[str(m["weights_file"])] = str(m["weights_sha256"])
+if files.get(str(m.get("weights_file"))) != str(m.get("weights_sha256")):
+    sys.exit("best_bundle: weights_sha256 disagrees with files_sha256")
+disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")
+              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json" and not p.name.endswith(".tmp"))
+if sorted(files) != disk:
+    sys.exit(f"best_bundle: file set != READY marker: missing={sorted(set(files) - set(disk))[:10]} "
+             f"unlisted={sorted(set(disk) - set(files))[:10]}")
 for name, want in sorted(files.items()):
     h = hashlib.sha256()
     with open(b / name, "rb") as f:
@@ -404,6 +413,23 @@ print(f"[best_bundle] READY step={m.get('step')} {m['weights_file']} sha256={m['
 PYV
 }
 
+# End-of-run best_bundle/ upload in safe order: a WRITING marker onto the remote READY name first (a reader never pairs
+# an older READY marker with half-replaced blobs), every top-level file, every subdirectory, then the verified local
+# READY marker LAST. Copy-only (no delete flag); the caller runs verify_best_bundle_ready first.
+publish_best_bundle() {
+  local b="${1%/}" dst="${2%/}" f
+  local files=() dirs=()
+  for f in "${b}"/*; do
+    case "${f##*/}" in BEST_BUNDLE_READY.json|*.tmp) continue ;; esac
+    if [ -d "${f}" ]; then dirs+=("${f}"); elif [ -f "${f}" ]; then files+=("${f}"); fi
+  done
+  printf '{"status": "WRITING", "source": "end_of_run_upload"}\n' > "${b%/*}/_best_bundle_writing.json" || return 1
+  gcloud storage cp "${b%/*}/_best_bundle_writing.json" "${dst}/BEST_BUNDLE_READY.json" || return 1
+  if [ "${#files[@]}" -gt 0 ]; then gcloud storage cp "${files[@]}" "${dst}/" || return 1; fi
+  for f in ${dirs[@]+"${dirs[@]}"}; do gcloud storage cp -r "${f}" "${dst}/" || return 1; done
+  gcloud storage cp "${b}/BEST_BUNDLE_READY.json" "${dst}/BEST_BUNDLE_READY.json"
+}
+
 BEST_RC=0
 echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
 gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
@@ -412,7 +438,8 @@ if [ -d "${OUT_DIR}/best_bundle" ] && ! verify_best_bundle_ready "${OUT_DIR}/bes
   BEST_RC=7
 elif [ -d "${OUT_DIR}/best_bundle" ]; then
   # Held-out train_cal_dev best checkpoint (VAL_EVERY > 0); best_val.json records its step and metrics.
-  gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
+  publish_best_bundle "${OUT_DIR}/best_bundle" "${GCS_DST}/best_bundle" \
+    || { echo "FATAL: ordered best_bundle/ upload failed; READY not published" >&2; exit 6; }
   N_BEST_LOCAL=$(find "${OUT_DIR}/best_bundle" -type f | wc -l)
   N_BEST_REMOTE=$(gcloud storage ls "${GCS_DST}/best_bundle/**" 2>/dev/null | grep -c -v '/$' || true)
   if [ "${N_BEST_REMOTE:-0}" -lt "${N_BEST_LOCAL}" ]; then

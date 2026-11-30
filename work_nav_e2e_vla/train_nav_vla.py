@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import datetime
 import faulthandler
 import hashlib
 import io
@@ -156,6 +157,16 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp, path)
 
 
+# Process-group (NCCL watchdog) timeout. Rank 0 exports + hashes the best bundle and spends up to 300 s on the GCS
+# snapshot + 60 s on metrics_live while ranks 1..N wait in the next barrier; the 10-min default can trip on 4 H100s.
+DIST_PG_TIMEOUT = datetime.timedelta(minutes=30)
+
+
+def init_default_process_group(backend: str) -> None:
+    """`dist.init_process_group` with the 30-minute `DIST_PG_TIMEOUT`."""
+    dist.init_process_group(backend=backend, timeout=DIST_PG_TIMEOUT)
+
+
 BEST_BUNDLE_READY_NAME = "BEST_BUNDLE_READY.json"
 BEST_BUNDLE_WEIGHTS_NAMES = ("policy_weights.safetensors", "model_consolidated.safetensors")
 
@@ -173,26 +184,40 @@ def mark_best_bundle_writing(bundle_dir: Path, step: int) -> None:
     _atomic_write_text(Path(bundle_dir) / BEST_BUNDLE_READY_NAME, json.dumps({"status": "WRITING", "step": int(step)}) + "\n")
 
 
-def write_best_bundle_ready(bundle_dir: Path, step: int, val_composite_score: float) -> Dict[str, object]:
-    """Write `BEST_BUNDLE_READY.json` LAST: exact sha256 of the weights and of every other top-level bundle file.
+BEST_BUNDLE_HASH_SCOPE = "recursive"
 
-    Launchers upload `best_bundle/` only when every listed hash matches the files on disk, so new weights paired with
-    an older config / manifest / `best_val.json` (a crash mid-export) are detected and never published.
+
+def best_bundle_file_list(bundle_dir: Path) -> List[str]:
+    """Every bundle file (recursive, POSIX paths relative to the bundle: `tokenizer/...`, `lm_config/...`), except the
+    READY marker itself and `*.tmp` leftovers of an interrupted atomic write."""
+    bdir = Path(bundle_dir)
+    return sorted(
+        p.relative_to(bdir).as_posix()
+        for p in bdir.rglob("*")
+        if p.is_file() and p.relative_to(bdir).as_posix() != BEST_BUNDLE_READY_NAME and not p.name.endswith(".tmp")
+    )
+
+
+def write_best_bundle_ready(bundle_dir: Path, step: int, val_composite_score: float) -> Dict[str, object]:
+    """Write `BEST_BUNDLE_READY.json` LAST: exact sha256 of the weights and of EVERY other bundle file, recursively
+    (`tokenizer/`, `lm_config/` included).
+
+    Launchers and the evaluator accept `best_bundle/` only when the files on disk are exactly the listed set and every
+    hash matches, so new weights paired with an older config / tokenizer / `best_val.json` (a crash mid-export) are
+    detected and never published or evaluated.
     """
     bdir = Path(bundle_dir)
     weights = best_bundle_weights_file(bdir)
-    files = {
-        p.name: _sha256_file(p)
-        for p in sorted(bdir.iterdir())
-        if p.is_file() and p.name != BEST_BUNDLE_READY_NAME and not p.name.endswith(".tmp")
-    }
+    files = {name: _sha256_file(bdir / name) for name in best_bundle_file_list(bdir)}
     marker: Dict[str, object] = {
         "status": "READY",
+        "hash_scope": BEST_BUNDLE_HASH_SCOPE,
         "step": int(step),
         "weights_file": weights.name,
         "weights_sha256": files[weights.name],
         "weights_bytes": weights.stat().st_size,
         "val_composite_score": float(val_composite_score),
+        "n_files": len(files),
         "files_sha256": files,
     }
     _atomic_write_text(bdir / BEST_BUNDLE_READY_NAME, json.dumps(marker, indent=2) + "\n")
@@ -200,13 +225,23 @@ def write_best_bundle_ready(bundle_dir: Path, step: int, val_composite_score: fl
 
 
 def verify_best_bundle_ready(bundle_dir: Path) -> Dict[str, object]:
-    """Python twin of the launchers' check: READY status and every listed sha256 matches (raises otherwise)."""
+    """Python twin of the launchers' check: READY status, the files on disk are exactly the recursively listed set,
+    and every listed sha256 matches (raises otherwise)."""
     bdir = Path(bundle_dir)
     marker = json.loads((bdir / BEST_BUNDLE_READY_NAME).read_text(encoding="utf-8"))
     if marker.get("status") != "READY":
         raise RuntimeError(f"best_bundle not READY: status={marker.get('status')!r}")
+    if marker.get("hash_scope") != BEST_BUNDLE_HASH_SCOPE:
+        raise RuntimeError(f"best_bundle READY marker hash_scope={marker.get('hash_scope')!r} (need recursive hashes)")
     files = dict(marker.get("files_sha256") or {})
-    files[str(marker["weights_file"])] = str(marker["weights_sha256"])
+    if files.get(str(marker["weights_file"])) != str(marker["weights_sha256"]):
+        raise RuntimeError("best_bundle READY marker: weights_sha256 disagrees with files_sha256")
+    on_disk = best_bundle_file_list(bdir)
+    if sorted(files) != on_disk:
+        raise RuntimeError(
+            f"best_bundle file set != READY marker: missing={sorted(set(files) - set(on_disk))[:10]} "
+            f"unlisted={sorted(set(on_disk) - set(files))[:10]}"
+        )
     for name, want in sorted(files.items()):
         got = _sha256_file(bdir / name)
         if got != want:
@@ -248,12 +283,16 @@ def _gcloud_cmd() -> List[str]:
     return shlex.split(os.environ.get("GCLOUD_BIN", "") or "gcloud")
 
 
-def _gcloud_cp(srcs: Sequence[Path], dst: str, timeout_s: float, recursive: bool = False) -> Tuple[bool, str]:
+def _gcloud_cp(
+    srcs: Sequence[object], dst: str, timeout_s: float, recursive: bool = False, no_clobber: bool = False
+) -> Tuple[bool, str]:
     """One `gcloud storage cp` (never a delete flag) in its own process group; on timeout the whole group is killed,
-    so a hung upload can never stall training past `timeout_s`. Returns (ok, error)."""
+    so a hung upload can never stall training past `timeout_s`. `no_clobber` never overwrites an existing object.
+    Returns (ok, error)."""
     if timeout_s <= 0:
         return False, "no time left in the sync budget"
-    cmd = _gcloud_cmd() + ["storage", "cp"] + (["-r"] if recursive else []) + [str(s) for s in srcs] + [dst]
+    flags = (["-r"] if recursive else []) + (["--no-clobber"] if no_clobber else [])
+    cmd = _gcloud_cmd() + ["storage", "cp"] + flags + [str(s) for s in srcs] + [dst]
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
     except OSError as e:
@@ -275,6 +314,26 @@ def _gcloud_cp(srcs: Sequence[Path], dst: str, timeout_s: float, recursive: bool
     return True, ""
 
 
+BEST_SNAPSHOTS_DIRNAME = "best_snapshots"
+BEST_BUNDLE_POINTER_NAME = "best_bundle_pointer.json"
+
+
+def best_snapshot_uri(run_dst: str, step: int) -> str:
+    """Immutable GCS prefix of the step-`step` best bundle: `<run_dst>/best_snapshots/step_<step>`."""
+    return f"{str(run_dst).rstrip('/')}/{BEST_SNAPSHOTS_DIRNAME}/step_{int(step)}"
+
+
+def check_gcs_best_dst(dst: str) -> str:
+    """`--gcs-best-dst` is the RUN prefix (`gs://<bucket>/.../<run>`), never the mutable `.../best_bundle` prefix."""
+    d = str(dst).rstrip("/")
+    if not d.startswith("gs://") or d.endswith("/best_bundle") or d.endswith(f"/{BEST_SNAPSHOTS_DIRNAME}"):
+        raise ValueError(
+            f"--gcs-best-dst must be the run prefix gs://.../<run> (snapshots go to <run>/{BEST_SNAPSHOTS_DIRNAME}/step_<N>/ "
+            f"and the pointer to <run>/{BEST_BUNDLE_POINTER_NAME}), got {dst!r}"
+        )
+    return d
+
+
 def gcs_sync_best_bundle(
     bundle_dir: Path,
     dst: str,
@@ -283,45 +342,78 @@ def gcs_sync_best_bundle(
     timeout_s: float = 300.0,
     metrics_timeout_s: float = 60.0,
 ) -> Dict[str, object]:
-    """Mid-run copy of a READY `best_bundle/` to GCS `dst` (fail-soft: never raises, never deletes).
+    """Mid-run copy of a READY `best_bundle/` to an IMMUTABLE GCS snapshot (fail-soft: never raises, never deletes).
 
-    Order: a WRITING marker onto `dst/BEST_BUNDLE_READY.json` (a consumer never pairs an older READY marker with
-    half-replaced blobs); every file the local READY marker lists (weights, configs, manifests, `best_val.json`) in
-    one call; every subdirectory (`tokenizer/`); then the READY marker itself, LAST. Then the
+    `dst` is the run prefix. Order: every file the local READY marker lists at top level (weights, configs, manifests,
+    `best_val.json`) in one call; every listed subdirectory (`tokenizer/`, `lm_config/`); the READY marker LAST, all
+    into `<dst>/best_snapshots/step_<step>/` with `--no-clobber` (no existing snapshot object is ever overwritten).
+    Only after every snapshot object landed, `<dst>/best_bundle_pointer.json` (step, snapshot URI, weights + READY
+    sha256) is written. A failed or interrupted sync leaves the previous pointer and its snapshot untouched, so the last
+    recoverable best always stays published, and no reader ever sees a half-replaced bundle. Then the
     `best_bundle_gcs_sync` event goes to stdout + `metrics.jsonl`, and `metrics.jsonl` is copied to
-    `<parent of dst>/metrics_live.jsonl`. The bundle steps share one `timeout_s` budget.
+    `<dst>/metrics_live.jsonl`. The bundle steps share one `timeout_s` budget.
     """
     t0 = time.time()
     deadline = t0 + float(timeout_s)
     dst = str(dst).rstrip("/")
     bdir = Path(bundle_dir)
-    rec: Dict[str, object] = {"event": "best_bundle_gcs_sync", "step": int(step), "dst": dst, "ok": False}
+    snap = best_snapshot_uri(dst, step)
+    pointer_uri = f"{dst}/{BEST_BUNDLE_POINTER_NAME}"
+    rec: Dict[str, object] = {
+        "event": "best_bundle_gcs_sync", "step": int(step), "dst": dst, "snapshot_uri": snap,
+        "pointer_uri": pointer_uri, "ok": False, "pointer_ok": False,
+    }
     err = ""
     try:
+        dst = check_gcs_best_dst(dst)
         marker_path = bdir / BEST_BUNDLE_READY_NAME
-        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        marker_bytes = marker_path.read_bytes()
+        marker = json.loads(marker_bytes.decode("utf-8"))
         if marker.get("status") != "READY" or int(marker.get("step", -1)) != int(step):
             raise RuntimeError(f"local marker status={marker.get('status')!r} step={marker.get('step')} (expected READY step={step})")
-        names = set(dict(marker.get("files_sha256") or {})) | {str(marker["weights_file"])}
-        names.discard(BEST_BUNDLE_READY_NAME)
-        files = [bdir / n for n in sorted(names)]
-        missing = [f.name for f in files if not f.is_file()]
-        if missing:
-            raise FileNotFoundError(f"READY marker lists missing files {missing}")
-        subdirs = sorted(p for p in bdir.iterdir() if p.is_dir())
-        writing = bdir.parent / "_gcs_best_bundle_writing.json"
-        _atomic_write_text(writing, json.dumps({"status": "WRITING", "step": int(step)}) + "\n")
-        ok, err = _gcloud_cp([writing], f"{dst}/{BEST_BUNDLE_READY_NAME}", deadline - time.time())
-        if ok:
-            ok, err = _gcloud_cp(files, f"{dst}/", deadline - time.time())
+        if marker.get("hash_scope") != BEST_BUNDLE_HASH_SCOPE:
+            raise RuntimeError(f"local marker hash_scope={marker.get('hash_scope')!r} (need recursive hashes)")
+        listed = sorted(dict(marker.get("files_sha256") or {}))
+        on_disk = best_bundle_file_list(bdir)
+        if listed != on_disk or str(marker["weights_file"]) not in listed:
+            raise FileNotFoundError(
+                f"READY marker file set != bundle: missing={sorted(set(listed) - set(on_disk))[:10]} "
+                f"unlisted={sorted(set(on_disk) - set(listed))[:10]}"
+            )
+        files = [bdir / n for n in listed if "/" not in n]
+        subdirs = [bdir / d for d in sorted({n.split("/", 1)[0] for n in listed if "/" in n})]
+        ok, err = _gcloud_cp(files, f"{snap}/", deadline - time.time(), no_clobber=True)
         for sd in subdirs:
             if ok:
-                ok, err = _gcloud_cp([sd], f"{dst}/", deadline - time.time(), recursive=True)
-        if ok:  # READY marker strictly LAST: every blob it lists has already landed
-            ok, err = _gcloud_cp([marker_path], f"{dst}/{BEST_BUNDLE_READY_NAME}", deadline - time.time())
+                ok, err = _gcloud_cp([sd], f"{snap}/", deadline - time.time(), recursive=True, no_clobber=True)
+        if ok:  # READY marker strictly LAST inside the snapshot: every blob it lists has already landed
+            ok, err = _gcloud_cp([marker_path], f"{snap}/{BEST_BUNDLE_READY_NAME}", deadline - time.time(), no_clobber=True)
+        if ok:  # read the snapshot's READY back: --no-clobber skips silently, so a pre-existing step_<N> is detected here
+            readback = bdir.parent / "_best_snapshot_ready_readback.json"
+            _atomic_write_text(readback, "")
+            ok, err = _gcloud_cp([f"{snap}/{BEST_BUNDLE_READY_NAME}"], str(readback), deadline - time.time())
+            if ok and readback.read_bytes() != marker_bytes:
+                ok, err = False, f"{snap} already holds a different READY marker (snapshots are immutable; pointer not moved)"
         rec["ok"] = bool(ok)
-        rec["n_files"] = len(files)
+        rec["n_files"] = len(listed)
         rec["n_subdirs"] = len(subdirs)
+        if ok:  # pointer LAST, only after the whole immutable snapshot exists
+            pointer = {
+                "schema": "nav_best_bundle_pointer_v1",
+                "status": "READY",
+                "step": int(step),
+                "gcs_uri": snap,
+                "weights_file": str(marker["weights_file"]),
+                "weights_sha256": str(marker["weights_sha256"]),
+                "ready_sha256": hashlib.sha256(marker_bytes).hexdigest(),
+                "val_composite_score": marker.get("val_composite_score"),
+                "n_files": len(listed),
+            }
+            pointer_local = bdir.parent / "_best_bundle_pointer.json"
+            _atomic_write_text(pointer_local, json.dumps(pointer, indent=2) + "\n")
+            ok, err = _gcloud_cp([pointer_local], pointer_uri, deadline - time.time())
+            rec["pointer_ok"] = bool(ok)
+            rec["ok"] = bool(ok)
     except Exception as e:  # noqa: BLE001 - fail soft: a mid-run sync must never stop training
         err = f"{type(e).__name__}: {e}"
         rec["ok"] = False
@@ -330,13 +422,16 @@ def gcs_sync_best_bundle(
         rec["error"] = err[-400:]
     print(json.dumps(rec), flush=True)
     if not rec["ok"]:
-        print(f"[WARN] best_bundle GCS sync failed at step {step} (training continues; end-of-run upload still runs): {err}", flush=True)
+        print(
+            f"[WARN] best_bundle GCS sync failed at step {step} (training continues; the previous pointer and snapshot "
+            f"stay valid; end-of-run upload still runs): {err}",
+            flush=True,
+        )
     if metrics_path is not None:
         try:
             with Path(metrics_path).open("a", encoding="utf-8") as mf:
                 mf.write(json.dumps(rec) + "\n")
-            parent = dst.rsplit("/", 1)[0] if "/" in dst.split("://", 1)[-1] else dst
-            mok, merr = _gcloud_cp([Path(metrics_path)], f"{parent}/metrics_live.jsonl", float(metrics_timeout_s))
+            mok, merr = _gcloud_cp([Path(metrics_path)], f"{dst}/metrics_live.jsonl", float(metrics_timeout_s))
         except Exception as e:  # noqa: BLE001
             mok, merr = False, f"{type(e).__name__}: {e}"
         rec["metrics_live_ok"] = bool(mok)
@@ -716,8 +811,8 @@ def compute_open_loop_val_metrics(
 ) -> Dict[str, object]:
     """Held-out `train_cal_dev` open-loop STOP / move / remaining-distance metrics and the composite selection score.
 
-    Any non-finite STOP probability, move / action logit (`move_logits_finite`), remaining-distance prediction or
-    metric sets `val_all_finite=False` and `val_composite_score=-inf`, so such a checkpoint can never become best.
+    Any non-finite STOP probability, move / action logit or `aux_polar` prediction (`move_logits_finite`, per sample),
+    remaining-distance prediction or metric sets `val_all_finite=False` and `val_composite_score=-inf`, so such a checkpoint can never become best.
     """
     sp = np.asarray(stop_prob, dtype=np.float64)
     mp = np.asarray(move_pred, dtype=np.int64)
@@ -834,6 +929,12 @@ def run_open_loop_validation(
                     sp = torch.softmax(al, dim=-1)[:, 0].cpu()
                     mv = 1 + al[:, 1:].argmax(dim=-1).cpu()
                     lg_ok = torch.isfinite(al).all(dim=-1).cpu()
+                # aux_polar is served too (the worker rejects non-finite outputs), so a NaN / Inf polar prediction
+                # makes the whole validation non-finite even when the action logits are finite.
+                pol_t = out.get("aux_polar")
+                if pol_t is not None:
+                    pol = pol_t.detach().float()
+                    lg_ok = lg_ok & torch.isfinite(pol.reshape(pol.shape[0], -1)).all(dim=-1).cpu()
                 rem_t = out.get("pred_rem_dist_m")
                 rem_c = None
                 if rem_t is not None:
@@ -914,7 +1015,7 @@ def parity_ok(diffs: Dict[str, object], tol: float) -> bool:
     return all((v is None) or (float(v) < tol) for v in diffs.values())  # type: ignore[arg-type]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Train native end-to-end R2R-CE Qwen3.5 / Spatial-V2 Navigation VLA policy.")
     ap.add_argument("--arm", type=str, default="N0", choices=["N0", "N1", "V2"])
     ap.add_argument("--backbone-type", type=str, default="qwen35", choices=["qwen35", "spatial_v2"])
@@ -943,7 +1044,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--no-aux-polar", action="store_true")
     ap.add_argument("--factorized-stop-head", action="store_true", help="Factorize p(STOP)=sigmoid(s) and 3-way move head")
     ap.add_argument("--subgoal-cond-move", action="store_true", help="Condition move/stop decoders on predicted aux_polar subgoal")
-    ap.add_argument("--stop-threshold", type=float, default=0.5, help="Initial p(STOP) threshold stored in bundle config")
+    ap.add_argument(
+        "--stop-threshold",
+        type=float,
+        default=None,
+        help="p(STOP) threshold stored in the bundle config (default 0.5). Passing it explicitly also stores "
+        "stop_threshold_explicit=True, so a flat 4-way head reloads with the threshold rule instead of the v3 argmax",
+    )
     ap.add_argument(
         "--balanced-batch-quota",
         type=str,
@@ -1025,8 +1132,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--grad-clip", type=float, default=1.0)
     ap.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (v4 launchers pass 0: no /dev/shm use)")
     ap.add_argument("--gcs-best-dst", type=str, default=None,
-                    help="Optional GCS prefix (e.g. gs://.../<run>/best_bundle): rank 0 uploads best_bundle/ there after "
-                         "every new best export (READY marker last) and metrics.jsonl to <parent>/metrics_live.jsonl")
+                    help="Optional GCS RUN prefix (gs://.../<run>): after every new best export rank 0 uploads an immutable "
+                         "snapshot to <run>/best_snapshots/step_<N>/ (READY marker last), then <run>/best_bundle_pointer.json, "
+                         "and metrics.jsonl to <run>/metrics_live.jsonl")
     ap.add_argument("--gcs-best-timeout-s", type=float, default=300.0, help="Budget for one mid-run best_bundle GCS sync")
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--save-every", type=int, default=500)
@@ -1047,7 +1155,19 @@ def parse_args() -> argparse.Namespace:
     # DeepSpeed ZeRO-3 integration for Orchard 4x H100 (N0/N1)
     ap.add_argument("--deepspeed", type=str, default="", help="Path to DeepSpeed ZeRO-3 JSON config")
     ap.add_argument("--local_rank", type=int, default=-1)
-    return ap.parse_args()
+    args = ap.parse_args(argv)
+    # An explicit CLI --stop-threshold is a decoding instruction that must survive a cold reload of the bundle.
+    args.stop_threshold_explicit = args.stop_threshold is not None
+    if args.stop_threshold is None:
+        args.stop_threshold = 0.5
+    if not (0.0 <= float(args.stop_threshold) <= 1.0):
+        ap.error(f"--stop-threshold must be in [0, 1], got {args.stop_threshold}")
+    if args.gcs_best_dst:
+        try:
+            args.gcs_best_dst = check_gcs_best_dst(args.gcs_best_dst)
+        except ValueError as e:
+            ap.error(str(e))
+    return args
 
 
 def main() -> None:
@@ -1099,10 +1219,10 @@ def main() -> None:
     if use_ds:
         import deepspeed
 
-        deepspeed.init_distributed()
+        deepspeed.init_distributed(timeout=DIST_PG_TIMEOUT)
     elif (is_dist or (use_fsdp2 and "MASTER_ADDR" in os.environ)) and not dist.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        dist.init_process_group(backend=backend)
+        init_default_process_group(backend)
         initialized_dist_here = True
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1375,6 +1495,7 @@ def main() -> None:
             stop_radius_m=float(args.stop_radius_m),
             stop_decision_mode=str(args.stop_decision_mode),
             stop_rem_dist_m=float(args.stop_rem_dist_m),
+            stop_threshold_explicit=bool(args.stop_threshold_explicit),
         )
         policy = Qwen35NavPolicy.from_backbone(
             cfg=cfg,
@@ -2199,6 +2320,7 @@ def main() -> None:
             "factorized_stop_head": bool(args.factorized_stop_head),
             "subgoal_cond_move": bool(args.subgoal_cond_move),
             "stop_threshold": float(args.stop_threshold),
+            "stop_threshold_explicit": bool(args.stop_threshold_explicit),
             "action_exit_layer": args.action_exit_layer if use_s2_bridge else None,
             "fast_deltanet_backend": args.fast_deltanet_backend if use_s2_bridge else None,
             "balanced_quota": balanced_quota_info,

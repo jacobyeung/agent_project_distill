@@ -146,7 +146,7 @@ esac
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 if [ -n "${GCS_BUNDLE_URI}" ]; then
-  _b="${GCS_BUNDLE_URI%/}"; _b="${_b%/final_bundle}"; BUNDLE_TAG="$(basename "${_b}")"
+  _b="${GCS_BUNDLE_URI%/}"; _b="${_b%/final_bundle}"; _b="${_b%/best_bundle_pointer.json}"; BUNDLE_TAG="$(basename "${_b}")"
 else
   BUNDLE_TAG="$(basename "$(dirname "${LOCAL_BUNDLE_DIR%/}")")"
 fi
@@ -694,6 +694,29 @@ case "${HABITAT_GPU_MODE}" in
 esac
 grep -h EGL_PROBE_OK "${EGL_PROBE_LOG}" 2>/dev/null || true
 
+# 3c. GCS_BUNDLE_URI=gs://.../<run>/best_bundle_pointer.json (written by train_nav_vla.py --gcs-best-dst after every
+# complete immutable snapshot): resolve it to its best_snapshots/step_<N> prefix and pin the weights + READY sha256 it
+# names; step 5b then refuses any staged bundle whose READY marker or files disagree.
+EXPECT_WEIGHTS_SHA256=""
+EXPECT_READY_SHA256=""
+if [[ "${GCS_BUNDLE_URI}" == */best_bundle_pointer.json ]]; then
+  PTR_LOCAL="${LOG_DIR}/best_bundle_pointer.json"
+  gcloud storage cp "${GCS_BUNDLE_URI}" "${PTR_LOCAL}" \
+    || { echo "FATAL: cannot download ${GCS_BUNDLE_URI}" >&2; exit 4; }
+  PTR_FIELDS="$(LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${PTR_LOCAL}" <<'PYP'
+import json, re, sys
+p = json.load(open(sys.argv[1], encoding="utf-8"))
+uri, w, r = str(p.get("gcs_uri", "")), str(p.get("weights_sha256", "")), str(p.get("ready_sha256", ""))
+if not (p.get("status") == "READY" and re.fullmatch(r"gs://\S+/best_snapshots/step_[0-9]+", uri)
+        and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (w, r))):
+    sys.exit(f"invalid best_bundle_pointer.json: {p}")
+print(uri, w, r)
+PYP
+)" || { echo "FATAL: ${GCS_BUNDLE_URI} is not a valid READY pointer" >&2; exit 4; }
+  read -r GCS_BUNDLE_URI EXPECT_WEIGHTS_SHA256 EXPECT_READY_SHA256 <<<"${PTR_FIELDS}"
+  echo "[bundle] pointer -> ${GCS_BUNDLE_URI} (weights sha256 ${EXPECT_WEIGHTS_SHA256})"
+fi
+
 # 4. Bundle type before the big pull + DA3 staging for Spatial-V2 bundles.
 # A Spatial-V2 bundle carries nav_bridge_config.json, model_config.json or bundle_config.json (N0/N1 bundles carry
 # nav_policy_config.json and none of these). A directory URI is classified from one top-level listing; a listing
@@ -811,6 +834,47 @@ if [ "${PRE_IS_S2}" = "1" ] && [ "${IS_S2}" = "0" ]; then
   exit 3
 fi
 echo "[bundle] IS_SPATIAL_V2=${IS_S2} (staged ${BUNDLE_DIR})"
+# 5b. A best bundle (BEST_BUNDLE_READY.json present, or resolved from a pointer) is evaluated only when its marker says
+# READY, the staged files are exactly the recursively listed set (tokenizer/ and lm_config/ included), and every sha256
+# matches (and, from a pointer, the weights + READY sha256 match the pointer). Runs BEFORE any eval worker starts, so a
+# torn or mixed-step checkpoint is never evaluated.
+if [ -f "${BUNDLE_DIR}/BEST_BUNDLE_READY.json" ] || [ -n "${EXPECT_READY_SHA256}" ]; then
+  LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${BUNDLE_DIR}" "${EXPECT_WEIGHTS_SHA256}" "${EXPECT_READY_SHA256}" <<'PYR' \
+    || { echo "FATAL: staged bundle failed its BEST_BUNDLE_READY.json check; refusing to evaluate it" >&2; exit 3; }
+import hashlib, json, sys
+from pathlib import Path
+b, want_w, want_r = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+mp = b / "BEST_BUNDLE_READY.json"
+if not mp.is_file():
+    sys.exit(f"best_bundle: {mp} is missing")
+raw = mp.read_bytes()
+m = json.loads(raw.decode("utf-8"))
+if m.get("status") != "READY":
+    sys.exit(f"best_bundle: status={m.get('status')!r} (interrupted export or upload)")
+if m.get("hash_scope") != "recursive":
+    sys.exit(f"best_bundle: hash_scope={m.get('hash_scope')!r} (need recursive hashes)")
+if want_r and hashlib.sha256(raw).hexdigest() != want_r:
+    sys.exit("best_bundle: READY marker sha256 != best_bundle_pointer.json ready_sha256")
+files = dict(m.get("files_sha256") or {})
+if files.get(str(m.get("weights_file"))) != str(m.get("weights_sha256")):
+    sys.exit("best_bundle: weights_sha256 disagrees with files_sha256")
+if want_w and str(m.get("weights_sha256")) != want_w:
+    sys.exit("best_bundle: READY weights_sha256 != best_bundle_pointer.json weights_sha256")
+disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")
+              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json" and not p.name.endswith(".tmp"))
+if sorted(files) != disk:
+    sys.exit(f"best_bundle: file set != READY marker: missing={sorted(set(files) - set(disk))[:10]} "
+             f"unlisted={sorted(set(disk) - set(files))[:10]}")
+for name, want in sorted(files.items()):
+    h = hashlib.sha256()
+    with open(b / name, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        sys.exit(f"best_bundle: {name} sha256 {h.hexdigest()} != READY marker {want}")
+print(f"[bundle] BEST_BUNDLE_READY verified: step={m.get('step')} {m['weights_file']} sha256={m['weights_sha256']} ({len(files)} files)")
+PYR
+fi
 if [ "${IS_S2}" = "1" ] && [ "${DA3_STAGED}" != "1" ]; then
   stage_da3
   worker_preflight

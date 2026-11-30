@@ -123,6 +123,21 @@ NEVER_TRACE_SPLIT_PREFIXES = ("val_unseen", "val_seen", "rand100", "test")
 # only episodes from these scenes, so no val_unseen episode can be relabeled into a calibration split.
 TRAIN_CAL_DEV_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
 _TRAIN_CAL_DEV_SCENES_LC = frozenset(s.lower() for s in TRAIN_CAL_DEV_SCENES)
+# The frozen 84 train_cal_dev episode ids, in manifest order (manifests/r2rce_train_cal_dev_manifest.json, sha256
+# 9e7741e7a2b62676564e8a59947e8062a3d22c0b356be6a1c8efeb82c2579237). Tracing admits only unique ids from this set, so a
+# replacement manifest can never select another population inside the 5 calibration scenes.
+TRAIN_CAL_DEV_MANIFEST_SHA256 = "9e7741e7a2b62676564e8a59947e8062a3d22c0b356be6a1c8efeb82c2579237"
+TRAIN_CAL_DEV_ORDERED_ID_SHA256 = "ac13956819dddf67092b082483de4d9b2741b89c5efa443de109ac836a0c1f17"
+TRAIN_CAL_DEV_EPISODE_ID_ORDER = (
+    "7430", "86", "4513", "591", "7133", "434", "3598", "8301", "2317", "9918", "7695", "3601", "9214", "9379",
+    "1936", "9406", "4908", "4190", "6692", "5950", "10189", "3273", "2255", "10057", "9196", "7199", "2253",
+    "6651", "9805", "5223", "6260", "965", "4871", "267", "3622", "2314", "7246", "2134", "443", "3150", "8828",
+    "3001", "2639", "3504", "2328", "10618", "5961", "802", "3235", "1965", "3987", "2257", "10445", "2916", "1636",
+    "5073", "4429", "5683", "801", "3947", "4315", "5934", "8921", "10320", "3671", "1499", "8998", "4747", "6220",
+    "742", "8514", "5815", "6516", "10390", "4077", "10065", "3596", "7598", "964", "8284", "7134", "4427", "442",
+    "1964",
+)
+TRAIN_CAL_DEV_EPISODE_IDS = frozenset(TRAIN_CAL_DEV_EPISODE_ID_ORDER)
 TRACE_RAW_SPLIT = "train"
 STOP_DECISION_MODES = ("prob", "rem_dist", "prob_or_rem_dist")
 SUCCESS_RADIUS_M = 3.0
@@ -160,14 +175,15 @@ def assert_trace_allowed(manifest: dict, split_key: str) -> None:
     """`--trace-stop-curve` tunes STOP thresholds, so it is refused on anything but the frozen calibration split.
 
     Requires ALL of: role `TRAIN_CAL_DEV_CALIBRATION_ONLY`, explicit `raw_split == "train"`, a split key that is not an
-    eval / smoke split, and a non-empty manifest `scene_ids` list inside the 5 frozen train_cal_dev scenes.
+    eval / smoke split, a non-empty manifest `scene_ids` list inside the 5 frozen train_cal_dev scenes, and a
+    non-empty, duplicate-free `episode_ids` list inside the frozen 84 train_cal_dev ids.
     """
     entry = manifest.get("splits", {}).get(split_key, {})
     entry = entry if isinstance(entry, dict) else {}
     role = entry.get("role")
     raw_split = entry.get("raw_split")
     scene_ids = entry.get("scene_ids")
-    problems: List[str] = []
+    problems: List[str] = list(trace_episode_id_problems(entry.get("episode_ids")))
     if role != CALIBRATION_SPLIT_ROLE:
         problems.append(f"role={role!r}")
     if _is_eval_split_key(split_key):
@@ -186,6 +202,42 @@ def assert_trace_allowed(manifest: dict, split_key: str) -> None:
             f"the frozen train_cal_dev scenes; refusing split_key={split_key!r}: " + "; ".join(problems)
             + " (evaluation splits can never be tuned)"
         )
+
+
+def trace_episode_id_problems(episode_ids: object) -> List[str]:
+    """Problems with a traced episode-id list: missing / empty, duplicates, or ids outside the frozen 84."""
+    if not isinstance(episode_ids, (list, tuple)) or not episode_ids:
+        return ["episode_ids missing"]
+    ids = [str(e) for e in episode_ids]
+    problems: List[str] = []
+    dups = sorted(e for e, c in Counter(ids).items() if c > 1)
+    if dups:
+        problems.append(f"duplicate episode_ids: {dups[:10]} ({len(dups)})")
+    foreign = sorted({e for e in ids if e not in TRAIN_CAL_DEV_EPISODE_IDS})
+    if foreign:
+        problems.append(f"episode_ids outside the frozen 84 train_cal_dev ids: {foreign[:10]} ({len(foreign)})")
+    return problems
+
+
+def assert_trace_episode_ids_allowed(episode_ids: Sequence[object], what: str = "episodes") -> None:
+    """Every traced episode id is unique and one of the frozen 84 train_cal_dev ids (raises otherwise)."""
+    problems = trace_episode_id_problems(list(episode_ids))
+    if problems:
+        raise ValueError(
+            f"--trace-stop-curve is only allowed on the frozen train_cal_dev episodes; refusing {len(episode_ids)} "
+            f"{what}: " + "; ".join(problems)
+        )
+
+
+def trace_population_info(episode_ids: Sequence[object]) -> Dict[str, object]:
+    """Which part of the frozen population a trace covers (the full 84 in frozen order, or a prefix / subset)."""
+    ids = [str(e) for e in episode_ids]
+    return {
+        "n_episodes": len(ids),
+        "ordered_id_sha256": ordered_id_sha256(ids),
+        "is_full_frozen_train_cal_dev": tuple(ids) == TRAIN_CAL_DEV_EPISODE_ID_ORDER,
+        "frozen_ordered_id_sha256": TRAIN_CAL_DEV_ORDERED_ID_SHA256,
+    }
 
 
 def assert_trace_scenes_allowed(scenes: Sequence[object], what: str = "episodes") -> None:
@@ -213,15 +265,13 @@ def _offline_episode_outcome(row: dict, stop_idx: Optional[int], radius_m: float
 
     The real thresholded rollout equals the STOP-suppressed trace up to `stop_idx`; STOP does not move the agent, so its
     goal distances are `dist_to_goal_m[:stop_idx + 1]` and its OSR is the prefix minimum (navrun: `min(d) < radius`).
-    Without a crossing the real rollout IS the traced one, so its row metrics apply unchanged.
+    Without a crossing the real rollout IS the traced one: SR / SPL / NE / steps apply unchanged, and its OSR is
+    recomputed at `radius_m` from every traced goal distance (the stored row `OSR` is the 3 m value only).
     """
     trace = row["stop_trace"]
     shortest = float(row.get("stop_trace_shortest_m", row["shortest_m"]))
     if stop_idx is None:
-        if row.get("OSR") is not None:
-            osr = float(row["OSR"])
-        else:
-            osr = float(min([float(t[3]) for t in trace] + [float(row["NE"])]) < radius_m)
+        osr = float(min([float(t[3]) for t in trace] + [float(row["NE"])]) < radius_m)
         return {"SR": 0.0, "SPL": 0.0, "NE": float(row["NE"]), "OSR": osr,
                 "steps": int(row.get("steps", len(trace))), "stopped": False}
     dist = float(trace[stop_idx][3])
@@ -840,6 +890,7 @@ def evaluate_closed_loop(
         if resolve_raw_split(manifest, split_key) != TRACE_RAW_SPLIT:
             raise ValueError(f"--trace-stop-curve is only allowed on raw_split={TRACE_RAW_SPLIT!r}")
         assert_trace_scenes_allowed([ep.scene for ep in episodes], "loaded episodes")
+        assert_trace_episode_ids_allowed([str(ep.episode_id) for ep in episodes], "loaded episodes")
     out_dir.mkdir(parents=True, exist_ok=True)
     selected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
     if [str(ep.episode_id) for ep in episodes] != selected_ids:
@@ -1134,6 +1185,7 @@ def evaluate_closed_loop(
     }
     if trace_stop_curve:
         summary["stop_calibration_curve"] = compute_stop_calibration_curve(episode_rows)
+        summary["trace_population"] = trace_population_info([str(r["episode_id"]) for r in episode_rows])
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     (out_dir / "EVAL_COMPLETE").write_text("ok\n", encoding="utf-8")
     print("[EVAL_COMPLETE] " + json.dumps(summary, indent=2), flush=True)
@@ -1169,9 +1221,43 @@ MERGE_EQUAL_READY_KEYS = (
 )
 
 
-def cross_worker_config_mismatches(worker_meta: Sequence[dict]) -> List[str]:
-    """Problems for every eval / policy-inference setting that differs across shards (pooling them is invalid)."""
+# Every shard must report its effective STOP rule: these `worker_ready` fields may never be absent or null.
+REQUIRED_READY_STOP_KEYS = ("stop_decision_mode", "suppress_stop", "uses_threshold_rule")
+
+
+def worker_ready_stop_rule_problems(worker_meta: Sequence[dict]) -> List[str]:
+    """Fail-closed: every shard's `worker_ready` is a non-empty dict naming its effective STOP rule.
+
+    `stop_decision_mode`, `suppress_stop` and `uses_threshold_rule` must be non-null; a threshold rule that reads
+    p_stop (`prob` / `prob_or_rem_dist`, STOP not suppressed) also needs `stop_threshold`, and one that reads the
+    remaining-distance head (`rem_dist` / `prob_or_rem_dist`) needs `stop_rem_dist_m`. Otherwise equal `None`s on every
+    shard would let pooled metrics publish without establishing which rule ran.
+    """
     problems: List[str] = []
+    for i, m in enumerate(worker_meta):
+        tag = f"w{m.get('worker_idx', i)}"
+        r = m.get("worker_ready")
+        if not isinstance(r, dict) or not r:
+            problems.append(f"{tag}: worker_ready missing or empty (effective STOP rule unknown)")
+            continue
+        missing = [k for k in REQUIRED_READY_STOP_KEYS if r.get(k) is None]
+        mode = r.get("stop_decision_mode")
+        if mode is not None and mode not in STOP_DECISION_MODES:
+            problems.append(f"{tag}: worker_ready.stop_decision_mode={mode!r} not in {STOP_DECISION_MODES}")
+        if r.get("uses_threshold_rule") is True:
+            if mode in ("prob", "prob_or_rem_dist") and r.get("suppress_stop") is False and r.get("stop_threshold") is None:
+                missing.append("stop_threshold")
+            if mode in ("rem_dist", "prob_or_rem_dist") and r.get("stop_rem_dist_m") is None:
+                missing.append("stop_rem_dist_m")
+        if missing:
+            problems.append(f"{tag}: worker_ready lacks non-null {missing} (effective STOP rule unknown)")
+    return problems
+
+
+def cross_worker_config_mismatches(worker_meta: Sequence[dict]) -> List[str]:
+    """Problems for every eval / policy-inference setting that differs across shards (pooling them is invalid), plus
+    any shard that does not report its effective STOP rule (`worker_ready_stop_rule_problems`)."""
+    problems: List[str] = worker_ready_stop_rule_problems(worker_meta)
     if len(worker_meta) < 2:
         return problems
 
@@ -1292,6 +1378,7 @@ def merge_worker_outputs(
         if bad_raw:
             raise ValueError(f"--trace-stop-curve is only allowed on raw_split={TRACE_RAW_SPLIT!r}; shards report {bad_raw}")
         assert_trace_scenes_allowed([r.get("scene") for r in all_rows], "merged episode rows")
+        assert_trace_episode_ids_allowed([str(r.get("episode_id")) for r in all_rows], "merged episode rows")
     order = {eid: i for i, eid in enumerate(expected_ids)}
     merged = sorted(all_rows, key=lambda r: order[str(r["episode_id"])])
     if sum(1 for r in merged if r.get("steps", 0) > 0) and len(policy_ms) != sum(int(r["steps"]) for r in merged):
@@ -1326,6 +1413,7 @@ def merge_worker_outputs(
     }
     if traced_meta:
         summary["stop_calibration_curve"] = compute_stop_calibration_curve(merged)
+        summary["trace_population"] = trace_population_info([str(r["episode_id"]) for r in merged])
     eval_meta = {
         "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "num_workers": int(num_workers),
