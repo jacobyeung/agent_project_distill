@@ -228,6 +228,7 @@ ap.add_argument("--stop-threshold", type=float, default=None)
 ap.add_argument("--stop-rem-dist-m", type=float, default=None)
 ap.add_argument("--stop-decision-mode", type=str, default=None)
 ap.add_argument("--suppress-stop", action="store_true")
+ap.add_argument("--bundle-dir", type=str, default="")
 args, _ = ap.parse_known_args()
 # Effective STOP rule, reported like nav_policy_worker.apply_stop_overrides (v3 flat-head bundle defaults)
 _thr = None if args.suppress_stop else (0.5 if args.stop_threshold is None else args.stop_threshold)
@@ -242,6 +243,18 @@ if log:
         f.write(f"WORKER_START t={time.time():.4f} cvd={cvd} pid={os.getpid()} argv={' '.join(sys.argv[1:])}\n")
 if os.environ.get("FAKE_WORKER_FAIL_GPU", "") == cvd and cvd:
     sys.stderr.write("fake worker: injected cold-load failure\n"); sys.exit(1)
+if os.environ.get("FAKE_WORKER_HASH_BUNDLE") and log:
+    # Cold-load stand-in: hash the weights this worker would load from --bundle-dir; optionally then mutate a path
+    # (a training job re-exporting the live LOCAL_BUNDLE_DIR after this shard staged).
+    _bd = args.bundle_dir
+    _wp = os.path.join(_bd, "policy_weights.safetensors")
+    _sha = hashlib.sha256(open(_wp, "rb").read()).hexdigest() if os.path.isfile(_wp) else "none"
+    with open(log, "a") as f:
+        f.write(f"WORKER_BUNDLE cvd={cvd} dir={_bd} sha={_sha}\n")
+    _mut = os.environ.get("FAKE_WORKER_MUTATE_PATH", "")
+    if _mut:
+        with open(_mut, "wb") as f:
+            f.write(b"re-exported-by-training-" + str(time.time()).encode())
 time.sleep(float(os.environ.get("FAKE_WORKER_LOAD_SLEEP", "0")))
 buf = np.memmap(args.shm_path, dtype=np.uint8, mode="r", shape=(args.image_size, args.image_size, 3))
 emit({"ready": True, "arm": "FAKE", "backbone_type": "fake", "verified_fp32_count": 72, "image_size": args.image_size,
