@@ -117,6 +117,13 @@ METRIC_KEYS_VLN = ("NE", "SR", "SPL", "OSR", "TL", "nDTW", "SDTW")
 # Only a split whose manifest role is exactly this may be traced for offline STOP-threshold calibration.
 CALIBRATION_SPLIT_ROLE = "TRAIN_CAL_DEV_CALIBRATION_ONLY"
 NEVER_TRACE_SPLIT_KEYS = ("val_unseen_600_s0", "val_unseen_full", "rand100", "test")
+# Split keys with these prefixes are evaluation / smoke splits and are never traced, whatever their manifest says.
+NEVER_TRACE_SPLIT_PREFIXES = ("val_unseen", "val_seen", "rand100", "test")
+# The 5 frozen train_cal_dev scenes (manifests/r2rce_train_cal_dev_manifest.json, raw R2R-CE `train`). Tracing admits
+# only episodes from these scenes, so no val_unseen episode can be relabeled into a calibration split.
+TRAIN_CAL_DEV_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
+_TRAIN_CAL_DEV_SCENES_LC = frozenset(s.lower() for s in TRAIN_CAL_DEV_SCENES)
+TRACE_RAW_SPLIT = "train"
 STOP_DECISION_MODES = ("prob", "rem_dist", "prob_or_rem_dist")
 SUCCESS_RADIUS_M = 3.0
 STOP_TRACE_FIELDS = ("step", "stop_prob", "pred_rem_dist_m", "dist_to_goal_m", "path_len_m")
@@ -125,6 +132,9 @@ STOP_PROB_TAU_GRID = tuple(
     sorted({round(10.0 ** (-4.0 + 0.25 * i), 8) for i in range(13)} | {round(0.10 + 0.05 * i, 8) for i in range(18)})
 )
 REM_DIST_TAU_GRID_M = tuple(round(0.25 * i, 8) for i in range(1, 13))
+# Compact grid for the combined `prob_or_rem_dist` rule (STOP at the first step with p_stop >= tp OR pred_rem <= tr).
+COMBINED_PROB_TAU_GRID = (0.1, 0.25, 0.5, 0.75)
+COMBINED_REM_DIST_TAU_GRID_M = (0.5, 1.0, 1.5, 2.0)
 
 
 def resolve_raw_split(manifest: dict, split_key: str) -> str:
@@ -133,62 +143,120 @@ def resolve_raw_split(manifest: dict, split_key: str) -> str:
     return str(entry.get("raw_split") or SPLIT_TO_DATASET.get(split_key, "val_unseen"))
 
 
+def _scene_key(scene: object) -> str:
+    """Case-insensitive MP3D scene id from a bare id, `mp3d/<id>/<id>.glb` or a path."""
+    name = Path(str(scene)).name
+    if name.lower().endswith(".glb"):
+        name = name[: -len(".glb")]
+    return name.lower()
+
+
+def _is_eval_split_key(split_key: str) -> bool:
+    key = str(split_key).lower()
+    return split_key in NEVER_TRACE_SPLIT_KEYS or key.startswith(NEVER_TRACE_SPLIT_PREFIXES)
+
+
 def assert_trace_allowed(manifest: dict, split_key: str) -> None:
-    """`--trace-stop-curve` tunes STOP thresholds, so it is refused on anything but the calibration-only split."""
-    role = manifest.get("splits", {}).get(split_key, {}).get("role")
-    if split_key in NEVER_TRACE_SPLIT_KEYS or role != CALIBRATION_SPLIT_ROLE:
+    """`--trace-stop-curve` tunes STOP thresholds, so it is refused on anything but the frozen calibration split.
+
+    Requires ALL of: role `TRAIN_CAL_DEV_CALIBRATION_ONLY`, explicit `raw_split == "train"`, a split key that is not an
+    eval / smoke split, and a non-empty manifest `scene_ids` list inside the 5 frozen train_cal_dev scenes.
+    """
+    entry = manifest.get("splits", {}).get(split_key, {})
+    entry = entry if isinstance(entry, dict) else {}
+    role = entry.get("role")
+    raw_split = entry.get("raw_split")
+    scene_ids = entry.get("scene_ids")
+    problems: List[str] = []
+    if role != CALIBRATION_SPLIT_ROLE:
+        problems.append(f"role={role!r}")
+    if _is_eval_split_key(split_key):
+        problems.append("split_key is an evaluation/smoke split")
+    if raw_split != TRACE_RAW_SPLIT:
+        problems.append(f"raw_split={raw_split!r} (need {TRACE_RAW_SPLIT!r})")
+    if not isinstance(scene_ids, list) or not scene_ids:
+        problems.append("manifest scene_ids missing")
+    else:
+        bad = sorted({str(sc) for sc in scene_ids if _scene_key(sc) not in _TRAIN_CAL_DEV_SCENES_LC})
+        if bad:
+            problems.append(f"scene_ids outside the frozen train_cal_dev scenes: {bad[:10]}")
+    if problems:
         raise ValueError(
-            f"--trace-stop-curve is only allowed on split_role={CALIBRATION_SPLIT_ROLE!r}; refusing split_key="
-            f"{split_key!r} (role={role!r}) so evaluation splits can never be tuned"
+            f"--trace-stop-curve is only allowed on split_role={CALIBRATION_SPLIT_ROLE!r} with raw_split='train' and "
+            f"the frozen train_cal_dev scenes; refusing split_key={split_key!r}: " + "; ".join(problems)
+            + " (evaluation splits can never be tuned)"
         )
 
 
-def _first_crossing(values: Sequence[Optional[float]], pred) -> Optional[int]:
-    for i, v in enumerate(values):
-        if v is not None and pred(float(v)):
+def assert_trace_scenes_allowed(scenes: Sequence[object], what: str = "episodes") -> None:
+    """Every traced episode must come from a frozen train_cal_dev scene (catches relabeled val_unseen episodes)."""
+    bad = sorted({str(sc) for sc in scenes if _scene_key(sc) not in _TRAIN_CAL_DEV_SCENES_LC})
+    if bad or not len(scenes):
+        raise ValueError(
+            f"--trace-stop-curve is only allowed on the frozen train_cal_dev scenes; refusing {len(scenes)} {what} "
+            f"with scenes outside them: {bad[:10]}"
+        )
+
+
+def _first_stop_index(trace: Sequence[list], prob_tau: Optional[float], rem_tau_m: Optional[float]) -> Optional[int]:
+    """First trace step where the greedy rule fires: p_stop >= prob_tau OR pred_rem_dist_m <= rem_tau_m (None = off)."""
+    for i, t in enumerate(trace):
+        if prob_tau is not None and t[1] is not None and float(t[1]) >= float(prob_tau):
+            return i
+        if rem_tau_m is not None and t[2] is not None and float(t[2]) <= float(rem_tau_m):
             return i
     return None
 
 
-def _offline_episode_outcome(row: dict, stop_idx: Optional[int], radius_m: float) -> Tuple[float, float, float, bool]:
-    """(SR, SPL, NE, stopped) of one traced episode had STOP fired at trace index `stop_idx` (navrun.metrics rules)."""
+def _offline_episode_outcome(row: dict, stop_idx: Optional[int], radius_m: float) -> Dict[str, object]:
+    """SR / SPL / NE / OSR / steps of one traced episode had STOP fired at trace index `stop_idx` (navrun.metrics).
+
+    The real thresholded rollout equals the STOP-suppressed trace up to `stop_idx`; STOP does not move the agent, so its
+    goal distances are `dist_to_goal_m[:stop_idx + 1]` and its OSR is the prefix minimum (navrun: `min(d) < radius`).
+    Without a crossing the real rollout IS the traced one, so its row metrics apply unchanged.
+    """
     trace = row["stop_trace"]
     shortest = float(row.get("stop_trace_shortest_m", row["shortest_m"]))
     if stop_idx is None:
-        return 0.0, 0.0, float(row["NE"]), False
+        if row.get("OSR") is not None:
+            osr = float(row["OSR"])
+        else:
+            osr = float(min([float(t[3]) for t in trace] + [float(row["NE"])]) < radius_m)
+        return {"SR": 0.0, "SPL": 0.0, "NE": float(row["NE"]), "OSR": osr,
+                "steps": int(row.get("steps", len(trace))), "stopped": False}
     dist = float(trace[stop_idx][3])
     tl = float(trace[stop_idx][4])
     sr = float(dist < radius_m)
     spl = (shortest / max(shortest, tl) if shortest > 0 else float(tl == 0)) if sr else 0.0
-    return sr, spl, dist, True
+    osr = float(min(float(t[3]) for t in trace[: stop_idx + 1]) < radius_m)
+    return {"SR": sr, "SPL": spl, "NE": dist, "OSR": osr, "steps": int(stop_idx) + 1, "stopped": True}
 
 
-def _curve_for(rows: Sequence[dict], col: int, taus: Sequence[float], crosses, radius_m: float) -> List[dict]:
-    out: List[dict] = []
-    for tau in taus:
-        srs, spls, nes, stops, stop_steps = [], [], [], 0, []
-        for r in rows:
-            vals = [t[col] for t in r["stop_trace"]]
-            idx = _first_crossing(vals, lambda v, _t=tau: crosses(v, _t))
-            sr, spl, ne, stopped = _offline_episode_outcome(r, idx, radius_m)
-            srs.append(sr)
-            spls.append(spl)
-            nes.append(ne)
-            if stopped:
-                stops += 1
-                stop_steps.append(int(r["stop_trace"][idx][0]))
-        n = max(len(rows), 1)
-        out.append(
-            {
-                "tau": float(tau),
-                "SR": float(sum(srs) / n),
-                "SPL": float(sum(spls) / n),
-                "NE": float(sum(nes) / n),
-                "stop_rate": float(stops / n),
-                "mean_stop_step": float(np.mean(stop_steps)) if stop_steps else None,
-            }
-        )
-    return out
+def _curve_entry(rows: Sequence[dict], prob_tau: Optional[float], rem_tau_m: Optional[float], radius_m: float) -> dict:
+    outs, stop_steps = [], []
+    for r in rows:
+        idx = _first_stop_index(r["stop_trace"], prob_tau, rem_tau_m)
+        outs.append(_offline_episode_outcome(r, idx, radius_m))
+        if idx is not None:
+            stop_steps.append(int(r["stop_trace"][idx][0]))
+    n = max(len(rows), 1)
+    return {
+        "SR": float(sum(o["SR"] for o in outs) / n),
+        "SPL": float(sum(o["SPL"] for o in outs) / n),
+        "NE": float(sum(o["NE"] for o in outs) / n),
+        "OSR": float(sum(o["OSR"] for o in outs) / n),
+        "mean_steps": float(sum(o["steps"] for o in outs) / n),
+        "stop_rate": float(sum(1 for o in outs if o["stopped"]) / n),
+        "mean_stop_step": float(np.mean(stop_steps)) if stop_steps else None,
+    }
+
+
+def _curve_for(rows: Sequence[dict], col: int, taus: Sequence[float], radius_m: float) -> List[dict]:
+    """Marginal curve: col 1 = p_stop >= tau, col 2 = pred_rem_dist_m <= tau."""
+    return [
+        {"tau": float(tau), **_curve_entry(rows, tau if col == 1 else None, tau if col == 2 else None, radius_m)}
+        for tau in taus
+    ]
 
 
 def compute_stop_calibration_curve(
@@ -196,18 +264,30 @@ def compute_stop_calibration_curve(
     radius_m: float = SUCCESS_RADIUS_M,
     prob_taus: Sequence[float] = STOP_PROB_TAU_GRID,
     rem_taus_m: Sequence[float] = REM_DIST_TAU_GRID_M,
+    combined_prob_taus: Sequence[float] = COMBINED_PROB_TAU_GRID,
+    combined_rem_taus_m: Sequence[float] = COMBINED_REM_DIST_TAU_GRID_M,
 ) -> Dict[str, object]:
-    """Exact offline SR(tau) / SPL(tau) from STOP-suppressed greedy traces.
+    """Exact offline SR / SPL / NE / OSR / mean_steps per threshold from STOP-suppressed greedy traces.
 
     Under greedy decoding the rollout with threshold tau is identical to the traced rollout up to the first step whose
-    p_stop >= tau (or pred_rem_dist_m <= tau), where it stops; so one traced pass gives every tau's SR / SPL / NE.
+    p_stop >= tau (or pred_rem_dist_m <= tau, or either for `prob_or_rem_dist`), where it stops; so one traced pass
+    gives every threshold's navrun metrics on the prefix ending at that STOP.
     """
     traced = [r for r in rows if isinstance(r.get("stop_trace"), list)]
     if len(traced) != len(rows) or not rows:
         raise ValueError(f"stop calibration needs a stop_trace on every row ({len(traced)}/{len(rows)})")
-    prob_curve = _curve_for(traced, 1, prob_taus, lambda v, t: v >= t, radius_m)
+    prob_curve = _curve_for(traced, 1, prob_taus, radius_m)
     has_rem = all(all(t[2] is not None for t in r["stop_trace"]) for r in traced)
-    rem_curve = _curve_for(traced, 2, rem_taus_m, lambda v, t: v <= t, radius_m) if has_rem else None
+    rem_curve = _curve_for(traced, 2, rem_taus_m, radius_m) if has_rem else None
+    combined_curve = (
+        [
+            {"tau_prob": float(tp), "tau_rem_dist_m": float(tr), **_curve_entry(traced, tp, tr, radius_m)}
+            for tp in combined_prob_taus
+            for tr in combined_rem_taus_m
+        ]
+        if has_rem
+        else None
+    )
 
     def _best(curve: Optional[List[dict]], key: str) -> Optional[dict]:
         if not curve:
@@ -224,6 +304,9 @@ def compute_stop_calibration_curve(
         "best_stop_prob_by_SPL": _best(prob_curve, "SPL"),
         "best_pred_rem_dist_m_by_SR": _best(rem_curve, "SR"),
         "best_pred_rem_dist_m_by_SPL": _best(rem_curve, "SPL"),
+        "prob_or_rem_dist": combined_curve,
+        "best_prob_or_rem_dist_by_SR": _best(combined_curve, "SR"),
+        "best_prob_or_rem_dist_by_SPL": _best(combined_curve, "SPL"),
     }
 
 
@@ -747,10 +830,17 @@ def evaluate_closed_loop(
     from navrun.metrics import metrics as vln_metrics
     from navrun.sim import Environment
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     episodes, manifest = load_eval_episodes(split_manifest_path, split_key, max_episodes=max_episodes)
     if not episodes:
         raise RuntimeError(f"No episodes selected for split_key={split_key}")
+    if trace_stop_curve:
+        # Second gate on the LOADED episodes (still before any output, worker or simulator): relabeled val_unseen
+        # episodes or a non-train raw split never reach a trace.
+        assert_trace_allowed(manifest, split_key)
+        if resolve_raw_split(manifest, split_key) != TRACE_RAW_SPLIT:
+            raise ValueError(f"--trace-stop-curve is only allowed on raw_split={TRACE_RAW_SPLIT!r}")
+        assert_trace_scenes_allowed([ep.scene for ep in episodes], "loaded episodes")
+    out_dir.mkdir(parents=True, exist_ok=True)
     selected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
     if [str(ep.episode_id) for ep in episodes] != selected_ids:
         missing = sorted(set(selected_ids) - {str(ep.episode_id) for ep in episodes})
@@ -1067,7 +1157,16 @@ MERGE_EQUAL_META_KEYS = (
     "habitat_numba",
 )
 MERGE_PROVENANCE_KEYS = ("habitat_gpu_mode", "libgl_always_software", "egl_vendor_files", "habitat_numba")
-MERGE_EQUAL_READY_KEYS = ("fast_deltanet_backend", "action_exit_layer")
+# Effective loaded STOP rule per shard (bundle config + overrides): differing rules can never be pooled.
+MERGE_EQUAL_READY_KEYS = (
+    "fast_deltanet_backend",
+    "action_exit_layer",
+    "stop_threshold",
+    "stop_rem_dist_m",
+    "stop_decision_mode",
+    "suppress_stop",
+    "uses_threshold_rule",
+)
 
 
 def cross_worker_config_mismatches(worker_meta: Sequence[dict]) -> List[str]:
@@ -1189,6 +1288,10 @@ def merge_worker_outputs(
 
     if traced_meta:
         assert_trace_allowed(manifest, split_key)
+        bad_raw = sorted({str(m.get("raw_split")) for m in worker_meta if m.get("raw_split") != TRACE_RAW_SPLIT})
+        if bad_raw:
+            raise ValueError(f"--trace-stop-curve is only allowed on raw_split={TRACE_RAW_SPLIT!r}; shards report {bad_raw}")
+        assert_trace_scenes_allowed([r.get("scene") for r in all_rows], "merged episode rows")
     order = {eid: i for i, eid in enumerate(expected_ids)}
     merged = sorted(all_rows, key=lambda r: order[str(r["episode_id"])])
     if sum(1 for r in merged if r.get("steps", 0) > 0) and len(policy_ms) != sum(int(r["steps"]) for r in merged):

@@ -52,6 +52,7 @@ from nav_policy import (  # noqa: E402
     NavPolicyConfig,
     Qwen35NavPolicy,
     load_nav_policy_bundle,
+    uses_stop_threshold_rule,
 )
 
 
@@ -119,6 +120,7 @@ def apply_stop_overrides(
         if not (0.0 <= float(stop_threshold) <= 1.0):
             raise ValueError(f"--stop-threshold must be in [0, 1], got {stop_threshold}")
         setattr(cfg, "stop_threshold", float(stop_threshold))
+        setattr(cfg, "stop_threshold_explicit", True)  # flat heads: threshold rule, not the v3 argmax
     if stop_rem_dist_m is not None:
         if not (math.isfinite(float(stop_rem_dist_m)) and float(stop_rem_dist_m) >= 0.0):
             raise ValueError(f"--stop-rem-dist-m must be a finite value >= 0, got {stop_rem_dist_m}")
@@ -126,9 +128,12 @@ def apply_stop_overrides(
     if suppress_stop:
         setattr(cfg, "stop_threshold", float("inf"))
     thr = float(getattr(cfg, "stop_threshold", 0.5))
+    # Effective loaded STOP rule (bundle config + overrides); the 4-rank merge requires these to agree across shards.
     return {
         "stop_threshold": thr if math.isfinite(thr) else None,
         "stop_suppressed": bool(suppress_stop),
+        "suppress_stop": bool(suppress_stop),
+        "uses_threshold_rule": bool(uses_stop_threshold_rule(cfg)),
         "stop_decision_mode": str(getattr(cfg, "stop_decision_mode", "prob")),
         "stop_rem_dist_m": float(getattr(cfg, "stop_rem_dist_m", 1.0)),
         "use_rem_dist_head": bool(getattr(cfg, "use_rem_dist_head", False)),

@@ -141,6 +141,72 @@ def _sha256_file(path: Path, chunk_bytes: int = 1 << 22) -> str:
     return h.hexdigest()
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write `<path>.tmp`, then `os.replace` onto `path` (readers never see a partial file; nothing is deleted)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+BEST_BUNDLE_READY_NAME = "BEST_BUNDLE_READY.json"
+BEST_BUNDLE_WEIGHTS_NAMES = ("policy_weights.safetensors", "model_consolidated.safetensors")
+
+
+def best_bundle_weights_file(bundle_dir: Path) -> Path:
+    for name in BEST_BUNDLE_WEIGHTS_NAMES:
+        if (Path(bundle_dir) / name).is_file():
+            return Path(bundle_dir) / name
+    raise FileNotFoundError(f"No weights file {BEST_BUNDLE_WEIGHTS_NAMES} in {bundle_dir}")
+
+
+def mark_best_bundle_writing(bundle_dir: Path, step: int) -> None:
+    """Before a re-export: atomically flip the READY marker to WRITING, so an interrupted export is never READY."""
+    Path(bundle_dir).mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(Path(bundle_dir) / BEST_BUNDLE_READY_NAME, json.dumps({"status": "WRITING", "step": int(step)}) + "\n")
+
+
+def write_best_bundle_ready(bundle_dir: Path, step: int, val_composite_score: float) -> Dict[str, object]:
+    """Write `BEST_BUNDLE_READY.json` LAST: exact sha256 of the weights and of every other top-level bundle file.
+
+    Launchers upload `best_bundle/` only when every listed hash matches the files on disk, so new weights paired with
+    an older config / manifest / `best_val.json` (a crash mid-export) are detected and never published.
+    """
+    bdir = Path(bundle_dir)
+    weights = best_bundle_weights_file(bdir)
+    files = {
+        p.name: _sha256_file(p)
+        for p in sorted(bdir.iterdir())
+        if p.is_file() and p.name != BEST_BUNDLE_READY_NAME and not p.name.endswith(".tmp")
+    }
+    marker: Dict[str, object] = {
+        "status": "READY",
+        "step": int(step),
+        "weights_file": weights.name,
+        "weights_sha256": files[weights.name],
+        "weights_bytes": weights.stat().st_size,
+        "val_composite_score": float(val_composite_score),
+        "files_sha256": files,
+    }
+    _atomic_write_text(bdir / BEST_BUNDLE_READY_NAME, json.dumps(marker, indent=2) + "\n")
+    return marker
+
+
+def verify_best_bundle_ready(bundle_dir: Path) -> Dict[str, object]:
+    """Python twin of the launchers' check: READY status and every listed sha256 matches (raises otherwise)."""
+    bdir = Path(bundle_dir)
+    marker = json.loads((bdir / BEST_BUNDLE_READY_NAME).read_text(encoding="utf-8"))
+    if marker.get("status") != "READY":
+        raise RuntimeError(f"best_bundle not READY: status={marker.get('status')!r}")
+    files = dict(marker.get("files_sha256") or {})
+    files[str(marker["weights_file"])] = str(marker["weights_sha256"])
+    for name, want in sorted(files.items()):
+        got = _sha256_file(bdir / name)
+        if got != want:
+            raise RuntimeError(f"best_bundle {name}: sha256 {got} != READY marker {want}")
+    return marker
+
+
 def gather_qwen35_fsdp2_state_dict(policy: Qwen35NavPolicy) -> Dict[str, torch.Tensor]:
     """Gather full CPU state dict across ALL FSDP2 ranks without deadlock."""
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
@@ -215,7 +281,7 @@ def export_qwen35_bundle_from_state_dict(
     cfg_dict = asdict(policy_cfg)
     cfg_dict["tap_layers"] = list(policy_cfg.tap_layers)
     cfg_dict["requires_teacher_files"] = False
-    (out_path / "nav_policy_config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_path / "nav_policy_config.json", json.dumps(cfg_dict, indent=2) + "\n")
 
     weights_sha256 = _sha256_file(weights_path)
     dtype_manifest: Dict[str, object] = {
@@ -228,7 +294,7 @@ def export_qwen35_bundle_from_state_dict(
         "gated_deltanet_fp32_tensors": fp32_manifest,
         "extra_meta": extra_meta or {},
     }
-    (out_path / "dtype_manifest.json").write_text(json.dumps(dtype_manifest, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(out_path / "dtype_manifest.json", json.dumps(dtype_manifest, indent=2) + "\n")
     return dtype_manifest, clean_sd
 
 
@@ -508,8 +574,13 @@ def compute_open_loop_val_metrics(
     rem_dist_m: Sequence[float],
     rem_dist_valid: Sequence[float],
     near_radius_m: float = VAL_NEAR_STOP_RADIUS_M,
+    move_logits_finite: Optional[Sequence[bool]] = None,
 ) -> Dict[str, object]:
-    """Held-out `train_cal_dev` open-loop STOP / move / remaining-distance metrics and the composite selection score."""
+    """Held-out `train_cal_dev` open-loop STOP / move / remaining-distance metrics and the composite selection score.
+
+    Any non-finite STOP probability, move / action logit (`move_logits_finite`), remaining-distance prediction or
+    metric sets `val_all_finite=False` and `val_composite_score=-inf`, so such a checkpoint can never become best.
+    """
     sp = np.asarray(stop_prob, dtype=np.float64)
     mp = np.asarray(move_pred, dtype=np.int64)
     ag = np.asarray(action_gt, dtype=np.int64)
@@ -530,6 +601,16 @@ def compute_open_loop_val_metrics(
         composite = 0.5 * near_s + 0.3 * move_s + 0.2 * rem_s
     else:
         composite = 0.6 * near_s + 0.4 * move_s
+    all_finite = bool(np.all(np.isfinite(sp)))
+    if move_logits_finite is not None:
+        all_finite = all_finite and bool(np.all(np.asarray(move_logits_finite, dtype=np.bool_)))
+    if pred_rem_dist_m is not None:
+        all_finite = all_finite and bool(np.all(np.isfinite(np.asarray(pred_rem_dist_m, dtype=np.float64))))
+    all_finite = all_finite and all(
+        v is None or math.isfinite(float(v)) for v in (term_auc, near_auc, move3_acc, rem_mae, composite)
+    )
+    if not all_finite:
+        composite = float("-inf")
     term = ag == 0
     return {
         "val_num_samples": int(ag.size),
@@ -541,8 +622,20 @@ def compute_open_loop_val_metrics(
         "val_move3_acc": move3_acc,
         "val_terminal_stop_prob_median": float(np.median(sp[term])) if bool(term.any()) else None,
         "val_nonterminal_stop_prob_median": float(np.median(sp[~term])) if bool((~term).any()) else None,
+        "val_all_finite": bool(all_finite),
         "val_composite_score": float(composite),
     }
+
+
+def select_is_best(val_metrics: Dict[str, object], best_val_metrics: Optional[Dict[str, object]]) -> bool:
+    """New best only if every validation prediction and metric is finite AND the score beats the current best.
+
+    A non-finite validation (`val_all_finite=False`, score -inf) is never selected, not even as the first one.
+    """
+    score = float(val_metrics["val_composite_score"])  # type: ignore[arg-type]
+    if not (bool(val_metrics.get("val_all_finite", False)) and math.isfinite(score)):
+        return False
+    return best_val_metrics is None or score > float(best_val_metrics["val_composite_score"])  # type: ignore[arg-type]
 
 
 def select_val_indices(n_total: int, max_samples: int, seed: int = 0) -> List[int]:
@@ -575,7 +668,7 @@ def run_open_loop_validation(
     my_idx = list(indices[rank::world])
     per_rank_max = (n + world - 1) // world
     n_batches = (per_rank_max + batch_size - 1) // batch_size
-    rows: List[Tuple[float, int, float, int, float, float]] = []
+    rows: List[Tuple[float, int, float, int, float, float, bool]] = []
     has_rem = False
     was_training = policy.training
     policy.eval()
@@ -593,12 +686,16 @@ def run_open_loop_validation(
                     proprio=batch["proprio"],
                 )
                 if out.get("stop_logit") is not None and out.get("move_logits") is not None:
-                    sp = torch.sigmoid(out["stop_logit"].detach().float()).cpu()
-                    mv = 1 + out["move_logits"].detach().float().argmax(dim=-1).cpu()
+                    sl = out["stop_logit"].detach().float()
+                    ml = out["move_logits"].detach().float()
+                    sp = torch.sigmoid(sl).cpu()
+                    mv = 1 + ml.argmax(dim=-1).cpu()
+                    lg_ok = (torch.isfinite(sl.reshape(sl.shape[0], -1)).all(dim=-1) & torch.isfinite(ml).all(dim=-1)).cpu()
                 else:
                     al = out["action_logits"].detach().float()
                     sp = torch.softmax(al, dim=-1)[:, 0].cpu()
                     mv = 1 + al[:, 1:].argmax(dim=-1).cpu()
+                    lg_ok = torch.isfinite(al).all(dim=-1).cpu()
                 rem_t = out.get("pred_rem_dist_m")
                 rem_c = None
                 if rem_t is not None:
@@ -613,6 +710,7 @@ def run_open_loop_validation(
                             int(batch["action_gt"][j]),
                             float(batch["rem_dist_m"][j]),
                             float(batch["rem_dist_valid"][j]),
+                            bool(lg_ok[j]),
                         )
                     )
     finally:
@@ -625,7 +723,7 @@ def run_open_loop_validation(
         gathered = [(rows, has_rem)]
     if rank != 0:
         return None
-    all_rows: List[Tuple[float, int, float, int, float, float]] = []
+    all_rows: List[Tuple[float, int, float, int, float, float, bool]] = []
     any_rem = False
     for part in gathered:
         r_rows, r_rem = part  # type: ignore[misc]
@@ -641,6 +739,7 @@ def run_open_loop_validation(
         action_gt=cols[3],
         rem_dist_m=cols[4],
         rem_dist_valid=cols[5],
+        move_logits_finite=cols[6],
     )
 
 
@@ -839,6 +938,9 @@ def main() -> None:
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", str(max(args.local_rank, 0))))
+    if world_size > 1 and args.sharding == "none" and not use_ds:
+        # Unsharded ranks keep independent optimizers (no gradient sync) and race on the same best_bundle/*.tmp.
+        raise ValueError("Multi-rank training requires --sharding fsdp2 (or deepspeed); --sharding none is single-rank only")
     is_main = rank == 0
     is_dist = world_size > 1
     initialized_dist_here = False
@@ -1254,7 +1356,16 @@ def main() -> None:
     val_history: List[Dict[str, object]] = []
 
     def export_best_bundle(step_now: int, metrics_now: Dict[str, object]) -> None:
-        """(Re)export `best_bundle/` in place: weights go to `*.tmp` then `os.replace` (nothing is ever deleted)."""
+        """(Re)export `best_bundle/` in place, crash-detectably (nothing is ever deleted).
+
+        Order: READY marker -> WRITING; weights / config / manifest (`*.tmp` -> `os.replace`); `best_val.json`;
+        then `BEST_BUNDLE_READY.json` with the exact sha256 of every file, LAST. An interrupted export leaves a WRITING
+        marker or hashes that no longer match, which the launchers refuse to upload.
+        """
+        if is_main:
+            mark_best_bundle_writing(best_bundle_dir, step_now)
+        if dist.is_initialized():
+            dist.barrier()
         meta = {
             "arm": args.arm,
             "best_val_step": int(step_now),
@@ -1290,12 +1401,11 @@ def main() -> None:
             save_nav_policy_bundle(policy, best_bundle_dir, extra_meta=meta)  # type: ignore[arg-type]
         if is_main:
             best_bundle_dir.mkdir(parents=True, exist_ok=True)
-            tmp_meta = best_bundle_dir / "best_val.json.tmp"
-            tmp_meta.write_text(
+            _atomic_write_text(
+                best_bundle_dir / "best_val.json",
                 json.dumps({"best_val_step": int(step_now), "best_val_metrics": metrics_now}, indent=2) + "\n",
-                encoding="utf-8",
             )
-            os.replace(tmp_meta, best_bundle_dir / "best_val.json")
+            write_best_bundle_ready(best_bundle_dir, step_now, float(metrics_now["val_composite_score"]))
         if dist.is_initialized():
             dist.barrier()
         if torch.cuda.is_available():
@@ -1481,8 +1591,7 @@ def main() -> None:
             decision: List[object] = [None]
             if is_main:
                 assert val_metrics is not None
-                score = float(val_metrics["val_composite_score"])
-                is_best = (best_val_metrics is None) or (score > float(best_val_metrics["val_composite_score"]))
+                is_best = select_is_best(val_metrics, best_val_metrics)
                 decision = [{"is_best": bool(is_best), "metrics": val_metrics}]
             if dist.is_initialized() and world_size > 1:
                 dist.broadcast_object_list(decision, src=0)

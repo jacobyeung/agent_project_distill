@@ -480,14 +480,48 @@ rc=0
   --warmup-steps "${WARMUP_STEPS}" \
   --seed "${SEED}" || rc=$?
 
+# best_bundle/ is published only when BEST_BUNDLE_READY.json (written LAST by train_nav_vla.py) says READY and every
+# sha256 it lists (weights + configs + best_val.json) matches the files on disk. A crash mid re-export leaves a WRITING
+# marker or stale hashes, so new weights paired with an older step / config are never uploaded. Hashes in place: no
+# copies, no extra disk.
+verify_best_bundle_ready() {
+  "${PYTHON_BIN}" -B - "$1" <<'PYV'
+import hashlib, json, sys
+from pathlib import Path
+b = Path(sys.argv[1])
+mp = b / "BEST_BUNDLE_READY.json"
+if not mp.is_file():
+    sys.exit(f"best_bundle: {mp} is missing")
+m = json.loads(mp.read_text(encoding="utf-8"))
+if m.get("status") != "READY":
+    sys.exit(f"best_bundle: status={m.get('status')!r} (interrupted export)")
+files = dict(m.get("files_sha256") or {})
+files[str(m["weights_file"])] = str(m["weights_sha256"])
+for name, want in sorted(files.items()):
+    h = hashlib.sha256()
+    with open(b / name, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        sys.exit(f"best_bundle: {name} sha256 {h.hexdigest()} != READY marker {want}")
+print(f"[best_bundle] READY step={m.get('step')} {m['weights_file']} sha256={m['weights_sha256']} ({len(files)} files verified)")
+PYV
+}
+
 # 6. Upload consolidated offline bundle + logs to GCS before Slurm tears down /tmp
 if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
   echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
   gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
   if [ -d "${OUT_DIR}/best_bundle" ]; then
     # Held-out train_cal_dev best checkpoint (VAL_EVERY > 0); best_val.json records its step and metrics.
-    gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
-    gcloud storage ls "${GCS_DST}/best_bundle/policy_weights.safetensors" "${GCS_DST}/best_bundle/best_val.json" >/dev/null
+    if verify_best_bundle_ready "${OUT_DIR}/best_bundle"; then
+      gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
+      gcloud storage ls "${GCS_DST}/best_bundle/policy_weights.safetensors" "${GCS_DST}/best_bundle/best_val.json" \
+        "${GCS_DST}/best_bundle/BEST_BUNDLE_READY.json" >/dev/null
+    else
+      echo "FATAL: best_bundle/ failed its BEST_BUNDLE_READY.json check; NOT uploading it (final_bundle + logs still upload)" >&2
+      rc=7
+    fi
   fi
   gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
   gcloud storage ls "${GCS_DST}/TRAIN_COMPLETE" "${GCS_DST}/run_summary.json" "${GCS_DST}/final_bundle/policy_weights.safetensors" >/dev/null

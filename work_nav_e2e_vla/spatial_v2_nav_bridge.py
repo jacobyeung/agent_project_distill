@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import os
+import weakref
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
@@ -152,6 +153,14 @@ def _sha256_file(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """`<path>.tmp` then `os.replace` (no partial config is ever visible; nothing is deleted)."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _log1mexp(log_p: torch.Tensor) -> torch.Tensor:
     """Numerically stable `log(1 - exp(log_p))` for `log_p < 0` in FP32."""
     x = log_p.float().clamp(max=-1e-7)
@@ -178,6 +187,59 @@ def decompose_factorized_nav_logits(nav_logits: torch.Tensor) -> Tuple[torch.Ten
     stop_logit = log_p_stop - log_not_stop
     move_log_probs = nav_logits[:, 1:].float() - log_not_stop.unsqueeze(-1)
     return stop_logit, move_log_probs
+
+
+def _make_stash_hook(stash: Dict[str, Optional[torch.Tensor]], key: str):
+    """Forward hook stashing a DETACHED copy of a head's raw output under `key` (diagnostics only).
+
+    Detached on purpose: a loss built on a tensor taken from inside an FSDP2 unit bypasses that unit's pre-backward
+    unshard hook (the weight storage is already resharded). The closure holds only the plain `stash` dict, never the
+    policy, so the policy has no hook reference cycle.
+    """
+
+    def _hook(module: nn.Module, inputs: Any, output: torch.Tensor) -> None:
+        _ = module, inputs
+        stash[key] = output.detach()
+
+    return _hook
+
+
+def factorized_smoothed_stop_bce(
+    nav_logits: torch.Tensor, stop_target: torch.Tensor, eps: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Exact label-smoothed STOP BCE and `log_softmax(move_logits)` from factorized log-probs, with no clamp.
+
+    `nav_logits[:, 0] = log_sigmoid(s)` and `logsumexp(nav_logits[:, 1:]) = log_sigmoid(-s)` (the move probabilities sum
+    to `1 - p_stop`), so `-(t log p + (1 - t) log(1 - p))` has gradient exactly `sigmoid(s) - t` at every `s`, unlike the
+    decomposition whose `max=-1e-7` clamp freezes `s` at ~16.1 and zeroes it. The move log-probs
+    `nav_logits[:, 1:] - logsumexp(...)` carry no gradient into `s`. Everything is computed from the head OUTPUT, so the
+    FSDP2 pre-backward unshard hooks fire for every weight it touches.
+    """
+    lp = nav_logits.float()
+    log_p_stop = lp[:, 0]
+    log_not_stop = torch.logsumexp(lp[:, 1:], dim=-1)
+    tgt = stop_target.to(device=lp.device, dtype=torch.float32)
+    if eps > 0.0:
+        tgt = tgt * (1.0 - 2.0 * float(eps)) + float(eps)
+    bce = -(tgt * log_p_stop + (1.0 - tgt) * log_not_stop).mean()
+    return bce, lp[:, 1:] - log_not_stop.unsqueeze(-1)
+
+
+def _make_rem_dist_hook(stash: Dict[str, Optional[torch.Tensor]], head_ref: "weakref.ref[nn.Module]"):
+    """Forward hook on `nav_action_head.out_norm`: run `rem_dist_head(h)` while FSDP2 has the head unsharded.
+
+    Holds `stash` and a WEAK reference to the head only (no strong cycle head -> out_norm -> hook -> head / policy).
+    """
+
+    def _hook(module: nn.Module, inputs: Any, output: torch.Tensor) -> None:
+        _ = module, inputs
+        head = head_ref()
+        if head is None or getattr(head, "rem_dist_head", None) is None:
+            raise RuntimeError("rem-dist hook fired without a live nav_action_head.rem_dist_head")
+        h = output.squeeze(1) if output.ndim == 3 else output
+        stash["rem_dist"] = head.rem_dist_head(h).squeeze(-1)  # type: ignore[union-attr, operator]
+
+    return _hook
 
 
 def nav_dataset_to_s2_polar(aux_polar: torch.Tensor) -> torch.Tensor:
@@ -715,23 +777,22 @@ class SpatialV2NavPolicy(nn.Module):
         self.cfg = cfg
         self.s2 = s2_model
         self.tokenizer = tokenizer
-        self._rem_dist_buf: Optional[torch.Tensor] = None
+        # Hook outputs live in a plain dict; the hook closures capture only this dict (plus a weakref to the head),
+        # never `self`, so `del policy` frees the policy at once without cyclic GC.
+        stash: Dict[str, Optional[torch.Tensor]] = {}
+        self._hook_stash = stash
+        head = s2_model.nav_action_head
+        # Detached raw STOP logit (diagnostics / tests); the v4 loss uses `factorized_smoothed_stop_bce` on the output.
+        self._hook_handles = [head.stop_head.register_forward_hook(_make_stash_hook(stash, "stop_logit_raw"))]
         if has_rem_dist_head(s2_model):
             # `h` (post out_norm, [B, 1, d]) is computed inside FactorizedNavActionHead.forward; the hook runs the
             # rem-dist MLP there, while the root FSDP2 group's parameters are unsharded.
-            s2_model.nav_action_head.out_norm.register_forward_hook(self._capture_rem_dist)
+            self._hook_handles.append(head.out_norm.register_forward_hook(_make_rem_dist_hook(stash, weakref.ref(head))))
         self.s2.enforce_gated_deltanet_fp32()
         # Preserve parameters already frozen by Spatial-V2 (e.g. frozen base Qwen ViT, Arm C stem, LoRA bases)
         self._initial_frozen_param_names: frozenset[str] = frozenset(
             name for name, p in self.s2.named_parameters() if not p.requires_grad
         )
-
-    def _capture_rem_dist(self, module: nn.Module, inputs: Any, output: torch.Tensor) -> None:
-        _ = module, inputs
-        h = output.squeeze(1) if output.ndim == 3 else output
-        head = self.s2.nav_action_head
-        assert isinstance(head, FactorizedNavActionHead) and head.rem_dist_head is not None
-        self._rem_dist_buf = head.rem_dist_head(h).squeeze(-1)
 
     @property
     def lm(self) -> nn.Module:
@@ -1241,7 +1302,7 @@ class SpatialV2NavPolicy(nn.Module):
         # 3. Single-checkpoint end-to-end forward through Qwen3.5 + Arm C + QMG + SE(3) slots + FactorizedNavActionHead
         # IMPORTANT: call `self.s2(...)` (NEVER `self.s2.forward(...)`) so FSDP2 root pre-forward unshard hooks fire!
         eff_exit = None if self.training else self.cfg.action_exit_layer
-        self._rem_dist_buf = None
+        self._hook_stash.clear()
         s2_out = self.s2(
             rgb_qwen=rgb_qwen,
             rgb_da3=rgb_da3,
@@ -1266,15 +1327,25 @@ class SpatialV2NavPolicy(nn.Module):
         nav_polar_s2 = dist_out.nav_polar_subgoal.float()   # [B, 3] [sin, cos, log1p(r)]
         aux_polar = s2_to_nav_dataset_polar(nav_polar_s2)   # [B, 3] [log1p(r), sin, cos]
         stop_logit, move_logits = decompose_factorized_nav_logits(nav_logits)
-        rem_dist_log = self._rem_dist_buf.float() if self._rem_dist_buf is not None else None
-        self._rem_dist_buf = None
+        raw_stop = self._hook_stash.pop("stop_logit_raw", None)
+        rem_buf = self._hook_stash.pop("rem_dist", None)
+        self._hook_stash.clear()
+        rem_dist_log = rem_buf.float() if rem_buf is not None else None
         if self.cfg.use_rem_dist_head and rem_dist_log is None:
             raise RuntimeError("use_rem_dist_head=True but the rem-dist hook produced no output")
+        # Detached raw FP32 STOP logit (the decomposed `stop_logit` saturates near 16.1 once logsigmoid(s) > -1e-7).
+        stop_logit_raw = raw_stop.float().reshape(-1) if raw_stop is not None else None
+        if stop_logit_raw is None or stop_logit_raw.shape != stop_logit.shape:
+            raise RuntimeError(
+                f"stop_head hook produced {None if raw_stop is None else tuple(raw_stop.shape)}, "
+                f"expected a raw STOP logit of shape {tuple(stop_logit.shape)}"
+            )
 
         result: Dict[str, object] = {
             "action_logits": nav_logits,
             "nav_logits": nav_logits,
             "stop_logit": stop_logit,
+            "stop_logit_raw": stop_logit_raw,
             "move_logits": move_logits,
             "aux_polar": aux_polar,
             "pred_rem_dist_log": rem_dist_log,
@@ -1317,10 +1388,12 @@ class SpatialV2NavPolicy(nn.Module):
                 is_stop_gt = (action_gt_dev == 0).float()
                 if stop_target is not None and float(self.cfg.stop_radius_m) > 0.0:
                     is_stop_gt = stop_target.to(device=device, dtype=torch.float32)
-                stop_loss = smoothed_stop_bce(stop_logit, is_stop_gt, stop_eps)
+                # Clamp-free exact STOP BCE + move log-probs (gradient sigmoid(s) - t even at s = +20)
+                stop_loss, move_log_probs_exact = factorized_smoothed_stop_bce(nav_logits, is_stop_gt, stop_eps)
+                result["move_log_probs_exact"] = move_log_probs_exact
                 non_stop = action_gt_dev != 0
                 if bool(non_stop.any().item()):
-                    move_loss = F.nll_loss(move_logits[non_stop], action_gt_dev[non_stop] - 1)
+                    move_loss = F.nll_loss(move_log_probs_exact[non_stop], action_gt_dev[non_stop] - 1)
                 else:
                     move_loss = torch.zeros((), device=device, dtype=torch.float32)
                 action_loss = stop_loss + move_loss
@@ -1473,7 +1546,7 @@ class SpatialV2NavPolicy(nn.Module):
         storage_meta = stamp_export_metadata(out_dir)
         bridge_cfg.update(storage_meta)
         export_info.update(storage_meta)
-        (out_dir / "nav_bridge_config.json").write_text(json.dumps(bridge_cfg, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(out_dir / "nav_bridge_config.json", json.dumps(bridge_cfg, indent=2) + "\n")
 
         if isinstance(self.tokenizer, _SurrogateHashTokenizer):
             tok_dir = out_dir / "tokenizer"
@@ -1553,7 +1626,7 @@ def stamp_export_metadata(bundle_dir: str | Path, compute_dtype: Optional[str] =
     if mcfg_p.is_file():
         mcfg = json.loads(mcfg_p.read_text(encoding="utf-8"))
         mcfg.update(meta)
-        mcfg_p.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(mcfg_p, json.dumps(mcfg, indent=2) + "\n")
     return meta
 
 
@@ -1580,6 +1653,8 @@ def update_bundle_stop_threshold(bundle_dir: str | Path, stop_threshold: float) 
     cfg_path = bdir / "nav_policy_config.json"
     cfg_json = json.loads(cfg_path.read_text(encoding="utf-8"))
     cfg_json["stop_threshold"] = tau
+    # A flat N0/N1 head then applies `p_stop >= tau` (the calibrated rule) instead of the v3 4-way argmax
+    cfg_json["stop_threshold_explicit"] = True
     cfg_path.write_text(json.dumps(cfg_json, indent=2) + "\n", encoding="utf-8")
     return cfg_path
 

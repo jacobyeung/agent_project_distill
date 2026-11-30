@@ -296,6 +296,9 @@ class NavPolicyConfig:
     # or "prob_or_rem_dist" (either).
     stop_decision_mode: str = "prob"
     stop_rem_dist_m: float = 1.0
+    # Flat (non-factorized) heads only: False keeps the v3 4-way argmax in "prob" mode; True applies
+    # `p_stop >= stop_threshold` (set by an explicit `--stop-threshold` override or `update_bundle_stop_threshold`).
+    stop_threshold_explicit: bool = False
     # Set automatically from loaded LM config
     lm_hidden_size: int = 4096
     vision_patch_size: int = 16
@@ -372,6 +375,22 @@ def decide_stop(
             raise ValueError("stop_decision_mode='prob_or_rem_dist' needs a rem_dist_head prediction")
         return by_prob or by_rem
     raise ValueError(f"Unknown stop_decision_mode {mode!r}")
+
+
+def uses_stop_threshold_rule(cfg: Any) -> bool:
+    """True when greedy STOP is `decide_stop(p_stop >= stop_threshold, ...)`, the rule the offline curve models.
+
+    Factorized heads always use it. A flat 4-way head keeps the v3 `argmax(logits)` unless the threshold was set
+    explicitly, the mode uses the remaining-distance head, or STOP is suppressed for a calibration trace.
+    """
+    if bool(getattr(cfg, "factorized_stop_head", False)):
+        return True
+    thr = float(getattr(cfg, "stop_threshold", 0.5))
+    return (
+        bool(getattr(cfg, "stop_threshold_explicit", False))
+        or str(getattr(cfg, "stop_decision_mode", "prob")) != "prob"
+        or (math.isinf(thr) and thr > 0)
+    )
 
 
 class NavActionHead(nn.Module):
@@ -1184,17 +1203,14 @@ class Qwen35NavPolicy(nn.Module):
             stop_prob = float(probs[0].item())
             if temperature > 0.0:
                 action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
-            elif math.isinf(float(self.cfg.stop_threshold)):
-                action_id = 1 + int(torch.argmax(logits[1:]).item())  # STOP suppressed (trace mode)
-            elif decision_mode == "prob":
-                action_id = int(torch.argmax(logits).item())
+            elif uses_stop_threshold_rule(self.cfg):
+                # Same rule as the offline calibration curve: p_stop = softmax(logits)[0] >= tau (inf = suppressed)
+                if decide_stop(stop_prob, pred_rem_dist_m, decision_mode, float(self.cfg.stop_threshold), stop_rem_dist_m):
+                    action_id = 0
+                else:
+                    action_id = 1 + int(torch.argmax(logits[1:]).item())
             else:
-                if pred_rem_dist_m is None:
-                    raise ValueError(f"stop_decision_mode={decision_mode!r} needs a rem_dist_head prediction")
-                by_rem = float(pred_rem_dist_m) <= stop_rem_dist_m
-                by_argmax = int(torch.argmax(logits).item()) == 0
-                stop_now = by_rem if decision_mode == "rem_dist" else (by_rem or by_argmax)
-                action_id = 0 if stop_now else 1 + int(torch.argmax(logits[1:]).item())
+                action_id = int(torch.argmax(logits).item())  # v3 flat head: exact 4-way argmax
         aux_polar = out["aux_polar"]
         polar_list = aux_polar.float()[0].cpu().tolist() if aux_polar is not None else None  # type: ignore[union-attr]
         return {
@@ -1248,7 +1264,9 @@ def save_nav_policy_bundle(
     cfg_dict = asdict(policy.cfg)
     cfg_dict["tap_layers"] = list(policy.cfg.tap_layers)
     cfg_dict["requires_teacher_files"] = False
-    (out_path / "nav_policy_config.json").write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+    _tmp_cfg = out_path / "nav_policy_config.json.tmp"
+    _tmp_cfg.write_text(json.dumps(cfg_dict, indent=2) + "\n", encoding="utf-8")
+    os.replace(_tmp_cfg, out_path / "nav_policy_config.json")
 
     h = hashlib.sha256()
     with weights_path.open("rb") as f:
@@ -1266,7 +1284,9 @@ def save_nav_policy_bundle(
         "gated_deltanet_fp32_tensors": fp32_manifest,
         "extra_meta": extra_meta or {},
     }
-    (out_path / "dtype_manifest.json").write_text(json.dumps(dtype_manifest, indent=2) + "\n", encoding="utf-8")
+    _tmp_man = out_path / "dtype_manifest.json.tmp"
+    _tmp_man.write_text(json.dumps(dtype_manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(_tmp_man, out_path / "dtype_manifest.json")
     return dtype_manifest
 
 

@@ -364,9 +364,41 @@ if [ ! -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
   echo "FATAL: rc=0 but ${OUT_DIR}/TRAIN_COMPLETE is missing; refusing to report success" >&2
   exit 5
 fi
+# best_bundle/ is published only when BEST_BUNDLE_READY.json (written LAST by train_nav_vla.py) says READY and every
+# sha256 it lists (weights + configs + best_val.json) matches the files on disk. A crash mid re-export leaves a WRITING
+# marker or stale hashes, so new weights paired with an older step / config are never uploaded. Hashes in place: no
+# copies, no extra disk.
+verify_best_bundle_ready() {
+  "${PYTHON_BIN}" -B - "$1" <<'PYV'
+import hashlib, json, sys
+from pathlib import Path
+b = Path(sys.argv[1])
+mp = b / "BEST_BUNDLE_READY.json"
+if not mp.is_file():
+    sys.exit(f"best_bundle: {mp} is missing")
+m = json.loads(mp.read_text(encoding="utf-8"))
+if m.get("status") != "READY":
+    sys.exit(f"best_bundle: status={m.get('status')!r} (interrupted export)")
+files = dict(m.get("files_sha256") or {})
+files[str(m["weights_file"])] = str(m["weights_sha256"])
+for name, want in sorted(files.items()):
+    h = hashlib.sha256()
+    with open(b / name, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        sys.exit(f"best_bundle: {name} sha256 {h.hexdigest()} != READY marker {want}")
+print(f"[best_bundle] READY step={m.get('step')} {m['weights_file']} sha256={m['weights_sha256']} ({len(files)} files verified)")
+PYV
+}
+
+BEST_RC=0
 echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
 gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
-if [ -d "${OUT_DIR}/best_bundle" ]; then
+if [ -d "${OUT_DIR}/best_bundle" ] && ! verify_best_bundle_ready "${OUT_DIR}/best_bundle"; then
+  echo "FATAL: best_bundle/ failed its BEST_BUNDLE_READY.json check; NOT uploading it (final_bundle + logs still upload)" >&2
+  BEST_RC=7
+elif [ -d "${OUT_DIR}/best_bundle" ]; then
   # Held-out train_cal_dev best checkpoint (VAL_EVERY > 0); best_val.json records its step and metrics.
   gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
   N_BEST_LOCAL=$(find "${OUT_DIR}/best_bundle" -type f | wc -l)
@@ -387,4 +419,4 @@ if [ "${N_REMOTE:-0}" -lt "${N_LOCAL}" ]; then
   exit 6
 fi
 echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST} (verified ${N_REMOTE}/${N_LOCAL} bundle files)"
-exit 0
+exit "${BEST_RC}"

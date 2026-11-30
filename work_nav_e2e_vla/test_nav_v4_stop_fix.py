@@ -4,8 +4,11 @@ Covers: exact remaining-path targets + soft STOP (<= 1 m) + recovery masking + m
 backward compatibility; v4 forward/backward/cold-reload parity (stop, move, polar, rem-dist) and STOP/polar
 decoupling; label smoothing; Spatial-V2 v4 bridge (72/72 FP32 GDN, da3_metric_exported=False); held-out
 train_cal_dev open-loop validation + atomic best_bundle under 2-rank FSDP2 (N0/N1 and Spatial-V2); the companion
-train_cal_dev manifest; `--trace-stop-curve` exact offline SR/SPL and its fail-closed refusal on val_unseen; and the
-three Orchard launchers' NAV_RECIPE=v4 wiring.
+train_cal_dev manifest; `--trace-stop-curve` exact offline SR/SPL/OSR/steps and its fail-closed refusal on val_unseen; and
+the three Orchard launchers' NAV_RECIPE=v4 wiring. Section 11 covers the Astra audit-7 fixes: trace admission bound to
+raw `train` + the frozen train_cal_dev scenes, flat-head threshold parity, effective-STOP-rule merge checks, multi-rank
+unsharded refusal, raw S2 STOP-logit gradients, crash-detectable best_bundle, the combined curve, non-finite
+validation and hook lifetime.
 """
 from __future__ import annotations
 
@@ -43,15 +46,21 @@ from nav_policy import (
     load_nav_policy_bundle,
     save_nav_policy_bundle,
     smoothed_stop_bce,
+    uses_stop_threshold_rule,
     validate_stop_decision_config,
 )
 from train_nav_vla import (
+    BEST_BUNDLE_READY_NAME,
     BalancedQuotaStepSampler,
     binary_auroc,
     compute_open_loop_val_metrics,
+    mark_best_bundle_writing,
     parity_max_abs_diffs,
     run_open_loop_validation,
+    select_is_best,
     select_val_indices,
+    verify_best_bundle_ready,
+    write_best_bundle_ready,
 )
 import eval_nav_closed_loop as evm  # noqa: E402
 
@@ -69,6 +78,7 @@ V4_CFG_KEYS = (
     "stop_radius_m",
     "stop_decision_mode",
     "stop_rem_dist_m",
+    "stop_threshold_explicit",
 )
 
 # A: forwards at t = 0,1,3,5,6 (1.25 m); D: forwards at t = 1,3,4,5,7,8 (1.5 m). Turns move 0 m.
@@ -650,6 +660,15 @@ def _check_v4_run(out_dir: Path, n_val: int, weights_name: str) -> dict:
     assert (best / weights_name).is_file() and not (best / (weights_name + ".tmp")).exists()
     bv = json.loads((best / "best_val.json").read_text(encoding="utf-8"))
     assert bv["best_val_step"] == summary["best_val_step"] and not (best / "best_val.json.tmp").exists()
+    # Audit-7 P1-2: BEST_BUNDLE_READY.json written last, READY, hashes match every file (python + both launchers)
+    ready = verify_best_bundle_ready(best)
+    assert ready["step"] == summary["best_val_step"] and ready["weights_file"] == weights_name
+    assert ready["val_composite_score"] == summary["best_val_metrics"]["val_composite_score"]
+    assert {"best_val.json", weights_name} <= set(ready["files_sha256"]) and not list(best.glob("*.tmp"))
+    for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+        r = _launcher_verify_best(sh, best)
+        assert r.returncode == 0 and "READY step=" in r.stdout, (sh, r.stderr[-2000:])
+    assert all(h["val_all_finite"] is True for h in hist)
     vals = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text().splitlines() if '"event": "val"' in ln]
     assert len(vals) == 2
     assert summary["balanced_quota"]["stop_bucket"] == "soft_stop_target"
@@ -799,6 +818,38 @@ def test_offline_stop_curve_is_exact_and_refused_on_val_unseen(tmp_path: Path) -
             assert abs(ent["SR"] - np.mean([o[0] for o in outs])) < 1e-12
             assert abs(ent["SPL"] - np.mean([o[1] for o in outs])) < 1e-12
             assert abs(ent["NE"] - np.mean([o[2] for o in outs])) < 1e-12
+    # Audit-7 P1-3: per-threshold prefix OSR / steps on both marginal curves and the combined prob_or_rem_dist grid,
+    # against an independent first-crossing implementation (navrun: OSR = min(prefix goal distances) < 3 m)
+    for r in rows:
+        r["steps"] = len(r["stop_trace"]) + 7  # STOP-suppressed rollout ran to the step cap
+        r["OSR"] = float(min(t[3] for t in r["stop_trace"]) < 3.0)
+
+    def _indep(r: dict, tp: Optional[float], tr: Optional[float]) -> tuple:
+        for i, t in enumerate(r["stop_trace"]):
+            if (tp is not None and t[1] >= tp) or (tr is not None and t[2] <= tr):
+                return float(min(x[3] for x in r["stop_trace"][: i + 1]) < 3.0), i + 1, i
+        return r["OSR"], r["steps"], None
+
+    curve = evm.compute_stop_calibration_curve(rows)
+    for key, mk in (("stop_prob", lambda e: (e["tau"], None)), ("pred_rem_dist_m", lambda e: (None, e["tau"])),
+                    ("prob_or_rem_dist", lambda e: (e["tau_prob"], e["tau_rem_dist_m"]))):
+        assert curve[key], key
+        for ent in curve[key]:
+            outs = [_indep(r, *mk(ent)) for r in rows]
+            assert abs(ent["OSR"] - np.mean([o[0] for o in outs])) < 1e-12, (key, ent)
+            assert abs(ent["mean_steps"] - np.mean([o[1] for o in outs])) < 1e-12, (key, ent)
+            assert abs(ent["stop_rate"] - np.mean([o[2] is not None for o in outs])) < 1e-12
+    assert len(curve["prob_or_rem_dist"]) == 16
+    assert {(e["tau_prob"], e["tau_rem_dist_m"]) for e in curve["prob_or_rem_dist"]} == {
+        (a, b) for a in (0.1, 0.25, 0.5, 0.75) for b in (0.5, 1.0, 1.5, 2.0)}
+    # Combined rule: distance crosses at step 2, probability at step 8 -> the live OR rule (and the curve) stop at 2
+    tr = [[i, 0.9 if i >= 8 else 0.01, 0.4 if i >= 2 else 5.0, 10.0 - i, 0.25 * i] for i in range(12)]
+    one = [{"stop_trace": tr, "stop_trace_shortest_m": 3.0, "shortest_m": 3.0, "NE": 0.0, "OSR": 1.0, "steps": 12}]
+    c1 = evm.compute_stop_calibration_curve(one)
+    e_or = next(e for e in c1["prob_or_rem_dist"] if e["tau_prob"] == 0.5 and e["tau_rem_dist_m"] == 0.5)
+    assert e_or["mean_stop_step"] == 2 and e_or["NE"] == 8.0 and e_or["OSR"] == 0.0 and e_or["mean_steps"] == 3
+    assert decide_stop(tr[2][1], tr[2][2], "prob_or_rem_dist", 0.5, 0.5) and not decide_stop(tr[1][1], tr[1][2], "prob_or_rem_dist", 0.5, 0.5)
+    assert next(e for e in c1["stop_prob"] if abs(e["tau"] - 0.5) < 1e-9)["mean_stop_step"] == 8
     assert min(evm.STOP_PROB_TAU_GRID) == pytest.approx(1e-4) and max(evm.STOP_PROB_TAU_GRID) == pytest.approx(0.95)
     assert min(evm.REM_DIST_TAU_GRID_M) == 0.25 and max(evm.REM_DIST_TAU_GRID_M) == 3.0
     assert curve["best_stop_prob_by_SR"]["SR"] == max(e["SR"] for e in curve["stop_prob"])
@@ -832,12 +883,46 @@ from test_nav_eval_orchard import (  # noqa: E402
 )
 
 
-def _calib_manifest(fake: Dict[str, Path], role: str = "TRAIN_CAL_DEV_CALIBRATION_ONLY") -> Path:
-    src = json.loads(fake["manifest"].read_text())["splits"]["val_unseen_600_s0"]
-    ids = src["episode_ids"]
-    m = {"splits": {"train_cal_dev": {"raw_split": "val_unseen", "role": role, "episode_ids": ids,
-                                     "ordered_id_sha256": evm.ordered_id_sha256(ids)}}}
-    p = fake["tmp"] / f"calib_{role}.json"
+FAKE_CAL_SCENE_MAP = {"sceneA": CAL_SCENES[0], "sceneB": CAL_SCENES[1], "sceneC": CAL_SCENES[2]}
+FAKE_R2R = Path("refs/r2r_vlnce/R2R_VLNCE_v1-3")
+
+
+def _fake_train_split(fake: Dict[str, Path]) -> None:
+    """Fake raw `train` split: every fake episode re-homed into a frozen train_cal_dev scene (same id, same geometry),
+    plus a `v<id>` copy that keeps its val_unseen scene (what a relabeled val_unseen episode looks like)."""
+    raw_train = fake["inputs"] / FAKE_R2R / "train" / "train.json.gz"
+    if raw_train.is_file():
+        return
+    with gzip.open(str(fake["inputs"] / FAKE_R2R / "val_unseen" / "val_unseen.json.gz"), "rt", encoding="utf-8") as f:
+        eps = json.load(f)["episodes"]
+    out = []
+    for e in eps:
+        cal_sc = FAKE_CAL_SCENE_MAP[Path(e["scene_id"]).stem]
+        out.append({**e, "scene_id": f"mp3d/{cal_sc}/{cal_sc}.glb"})
+        out.append({**e, "episode_id": "v" + str(e["episode_id"])})
+    raw_train.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(str(raw_train), "wt", encoding="utf-8") as f:
+        json.dump({"episodes": out}, f)
+    for sc in FAKE_CAL_SCENE_MAP.values():
+        d = fake["inputs"] / "scenes/mp3d" / sc
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{sc}.navmesh").write_bytes(b"navmesh")
+        (d / f"{sc}.glb").write_bytes(b"glb")
+
+
+_UNSET = object()
+
+
+def _calib_manifest(fake: Dict[str, Path], role: str = "TRAIN_CAL_DEV_CALIBRATION_ONLY", raw_split: Optional[str] = "train",
+                    id_prefix: str = "", scene_ids: object = _UNSET, key: str = "train_cal_dev") -> Path:
+    _fake_train_split(fake)
+    ids = [id_prefix + i for i in json.loads(fake["manifest"].read_text())["splits"]["val_unseen_600_s0"]["episode_ids"]]
+    entry: Dict[str, object] = {"role": role, "episode_ids": ids, "ordered_id_sha256": evm.ordered_id_sha256(ids),
+                                "scene_ids": sorted(FAKE_CAL_SCENE_MAP.values()) if scene_ids is _UNSET else scene_ids}
+    if raw_split is not None:
+        entry["raw_split"] = raw_split
+    m = {"splits": {key: entry}}
+    p = fake["tmp"] / f"calib_{hashlib.sha256(json.dumps(m, sort_keys=True).encode()).hexdigest()[:12]}.json"
     p.write_text(json.dumps(m), encoding="utf-8")
     return p
 
@@ -854,7 +939,8 @@ def test_trace_stop_curve_fake_habitat_reproduces_real_threshold_run_exactly(fak
     _run_eval(fake, real_out, *common, "--merge-only", "--num-workers", "2")
     ts = json.loads((trace_out / "summary.json").read_text())
     rs = json.loads((real_out / "summary.json").read_text())
-    assert ts["trace_stop_curve"] is True and ts["raw_split"] == "val_unseen" and ts["split_role"] == "TRAIN_CAL_DEV_CALIBRATION_ONLY"
+    assert ts["trace_stop_curve"] is True and ts["raw_split"] == "train" and ts["split_role"] == "TRAIN_CAL_DEV_CALIBRATION_ONLY"
+    assert {r["scene"] for r in _rows(trace_out / "episodes.jsonl")} == set(FAKE_CAL_SCENE_MAP.values())
     assert rs["stop_threshold_override"] == 0.5 and "stop_calibration_curve" not in rs
     trows = _rows(trace_out / "episodes.jsonl")
     assert all(not r["stopped"] and r["stop_trace_fields"] == list(evm.STOP_TRACE_FIELDS) for r in trows)
@@ -865,6 +951,9 @@ def test_trace_stop_curve_fake_habitat_reproduces_real_threshold_run_exactly(fak
     assert abs(ent["SR"] - rs["metrics"]["SR"]) < 1e-12
     assert abs(ent["SPL"] - rs["metrics"]["SPL"]) < 1e-9
     assert abs(ent["NE"] - rs["metrics"]["NE"]) < 1e-9
+    # Audit-7 P1-3: prefix OSR and steps of the candidate STOP also reproduce the real thresholded run
+    assert abs(ent["OSR"] - rs["metrics"]["OSR"]) < 1e-12
+    assert abs(ent["mean_steps"] - rs["metrics"]["mean_steps"]) < 0.006
     meta = json.loads((trace_out / "eval_meta.json").read_text())
     assert meta["trace_stop_curve"] is True
     # Worker argv carried the suppression flag; merging traced shards without the role is refused
@@ -876,6 +965,7 @@ def test_trace_stop_curve_fake_habitat_reproduces_real_threshold_run_exactly(fak
 
 
 def test_eval_launcher_train_cal_dev_trace_and_refusal_on_val_unseen(fake: Dict[str, Path]) -> None:  # noqa: F811
+    _fake_train_split(fake)  # before the sandbox packs navrun_inputs into the fake eval-assets tar
     sb = _launcher_sandbox(fake)
     r = _run_launcher(sb, TRACE_STOP_CURVE="1", SPLIT="val_unseen_600_s0")
     assert r.returncode == 2 and "TRACE_STOP_CURVE=1 is only allowed with SPLIT=train_cal_dev" in r.stderr
@@ -1007,3 +1097,395 @@ def test_training_launchers_bash_n_and_nav_recipe_v4_arg_wiring(tmp_path: Path) 
     assert "--no-stop-uses-polar-cond" not in b4  # structural for Spatial-V2
     q5, _ = _launcher_dry_run(tmp_path / "s2v4b", "orchard_nav_s2_launch.sh", {**s2env, "NAV_RECIPE": "v4", "STOP_USES_POLAR_COND": "1"}, ["5", "17"])
     assert q5.returncode == 2
+
+
+# ============================================================================ 11. Astra audit-7 fixes
+
+
+def _launcher_verify_best(script: str, bundle: Path) -> subprocess.CompletedProcess:
+    """Run the launcher's own `verify_best_bundle_ready` shell function (extracted verbatim) on `bundle`."""
+    src = (WORK_DIR / script).read_text(encoding="utf-8")
+    start = src.index("verify_best_bundle_ready() {")
+    end = src.index("\nPYV\n}\n", start) + len("\nPYV\n}\n")
+    prog = src[start:end] + 'verify_best_bundle_ready "$1"\n'
+    env = {**os.environ, "PYTHON_BIN": sys.executable}
+    return subprocess.run(["bash", "-c", prog, "verify", str(bundle)], env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_trace_admission_rejects_relabeled_val_unseen_and_non_train_raw_split(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """P0-1: role alone never admits a trace; raw `train`, a non-eval key and the 5 frozen scenes are all required."""
+    assert set(evm.TRAIN_CAL_DEV_SCENES) == set(CAL_SCENES)
+    cal = json.loads(CAL_MANIFEST.read_bytes())
+    assert sorted(cal["splits"]["train_cal_dev"]["scene_ids"]) == sorted(evm.TRAIN_CAL_DEV_SCENES)
+    evm.assert_trace_allowed(cal, "train_cal_dev")
+    evm.assert_trace_scenes_allowed(["1lxtfkjw3ql", "mp3d/VLzqgDo317F/VLzqgDo317F.glb", "5Q7PVUZZIYA"])
+    for bad in (["sceneA"], ["2azQ1b91cZZ"], []):  # a val_unseen-style scene, a real val_unseen scene, nothing
+        with pytest.raises(ValueError, match="only allowed"):
+            evm.assert_trace_scenes_allowed(bad)
+
+    def _refused(m: dict, key: str, why: str) -> None:
+        with pytest.raises(ValueError, match="only allowed") as ei:
+            evm.assert_trace_allowed(m, key)
+        assert why in str(ei.value), (why, str(ei.value))
+
+    entry = dict(cal["splits"]["train_cal_dev"])
+    _refused({"splits": {"train_cal_dev": {**entry, "raw_split": "val_unseen"}}}, "train_cal_dev", "raw_split='val_unseen'")
+    _refused({"splits": {"train_cal_dev": {k: v for k, v in entry.items() if k != "raw_split"}}}, "train_cal_dev", "raw_split=None")
+    _refused({"splits": {"train_cal_dev": {**entry, "raw_split": "val_seen"}}}, "train_cal_dev", "raw_split='val_seen'")
+    _refused({"splits": {"train_cal_dev": {**entry, "scene_ids": entry["scene_ids"] + ["2azQ1b91cZZ"]}}}, "train_cal_dev",
+             "outside the frozen")
+    _refused({"splits": {"train_cal_dev": {k: v for k, v in entry.items() if k != "scene_ids"}}}, "train_cal_dev",
+             "scene_ids missing")
+    for key in ("val_unseen_cal", "val_seen_x", "rand100_cal", "test_cal", "val_unseen_600_s0"):
+        _refused({"splits": {key: entry}}, key, "evaluation/smoke")
+
+    # CLI (evaluator, before any worker / simulator / output): the exact pre-fix bypass -- val_unseen episode ids with
+    # raw_split=val_unseen relabeled as train_cal_dev -- is refused, and so are missing / foreign scene_ids.
+    n_start = lambda: fake["log"].read_text().count("WORKER_START") if fake["log"].is_file() else 0  # noqa: E731
+    before = n_start()
+    for kw, why in ((dict(raw_split="val_unseen"), "raw_split='val_unseen'"), (dict(raw_split=None), "raw_split=None"),
+                    (dict(scene_ids=["sceneA", "sceneB", "sceneC"]), "outside the frozen"),
+                    (dict(scene_ids=None), "scene_ids missing")):
+        man = _calib_manifest(fake, **kw)
+        out = fake["tmp"] / f"refused_{why[:12].replace('=', '_').replace(chr(39), '')}"
+        for extra in ((), ("--worker-idx", "0", "--num-workers", "2")):
+            r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--trace-stop-curve",
+                          *extra, check=False)
+            assert r.returncode != 0 and "only allowed" in r.stderr and why in r.stderr, (kw, r.stderr[-1500:])
+        r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--merge-only",
+                      "--num-workers", "2", "--trace-stop-curve", check=False)
+        assert r.returncode != 0 and "only allowed" in r.stderr, (kw, r.stderr[-1500:])
+        assert not out.exists(), "refusal must precede every output"
+    # A forged manifest that passes the manifest gate (role, raw_split=train, frozen scene_ids) but lists episodes that
+    # live in val_unseen scenes is refused on the LOADED episodes, still before any worker / simulator / output.
+    forged = _calib_manifest(fake, id_prefix="v")
+    evm.assert_trace_allowed(json.loads(forged.read_text()), "train_cal_dev")
+    out = fake["tmp"] / "refused_loaded"
+    r = _run_eval(fake, out, "--split-key", "train_cal_dev", "--split-manifest", str(forged), "--trace-stop-curve", check=False)
+    assert r.returncode != 0 and "loaded episodes" in r.stderr and "sceneA" in r.stderr, r.stderr[-1500:]
+    assert not out.exists() and n_start() == before, "no policy worker may start for a refused trace"
+
+    # Merge: traced shards whose rows or metadata claim val_unseen are refused even with a valid calibration manifest
+    man = _calib_manifest(fake)
+    good = fake["tmp"] / "trace_ok"
+    for w in range(2):
+        _run_eval(fake, good, "--split-key", "train_cal_dev", "--split-manifest", str(man), "--worker-idx", str(w),
+                  "--num-workers", "2", "--trace-stop-curve")
+    assert n_start() == before + 2
+    rows_p, meta_p = good / "w0_episodes.jsonl", good / "w0_meta.json"
+    rows_txt, meta_txt = rows_p.read_text(), meta_p.read_text()
+    rows = _rows(rows_p)
+    rows[0]["scene"] = "sceneA"
+    rows_p.write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf-8")
+    merge = ["--split-key", "train_cal_dev", "--split-manifest", str(man), "--merge-only", "--num-workers", "2"]
+    for extra in (("--trace-stop-curve",), ()):  # also when the merge flag is omitted but the shards were traced
+        r = _run_eval(fake, good, *merge, *extra, check=False)
+        assert r.returncode != 0 and "merged episode rows" in r.stderr and "sceneA" in r.stderr, r.stderr[-1500:]
+    rows_p.write_text(rows_txt, encoding="utf-8")
+    for w in (0, 1):
+        mp = good / f"w{w}_meta.json"
+        mm = json.loads(mp.read_text())
+        mm["raw_split"] = "val_unseen"
+        mp.write_text(json.dumps(mm) + "\n", encoding="utf-8")
+    r = _run_eval(fake, good, *merge, "--trace-stop-curve", check=False)
+    assert r.returncode != 0 and "raw_split='train'" in r.stderr and "val_unseen" in r.stderr, r.stderr[-1500:]
+    assert not (good / "summary.json").exists()
+    meta_p.write_text(meta_txt, encoding="utf-8")
+    m1 = json.loads((good / "w1_meta.json").read_text())
+    m1["raw_split"] = "train"
+    (good / "w1_meta.json").write_text(json.dumps(m1) + "\n", encoding="utf-8")
+    _run_eval(fake, good, *merge, "--trace-stop-curve")
+    assert json.loads((good / "summary.json").read_text())["raw_split"] == "train"
+
+
+def test_flat_head_stop_threshold_parity_with_offline_curve(tmp_path: Path) -> None:
+    """P0-2: a flat N0/N1 head keeps the v3 argmax by default, but an explicit tau uses p_stop >= tau like the curve."""
+    from nav_policy_worker import apply_stop_overrides
+    from spatial_v2_nav_bridge import update_bundle_stop_threshold
+
+    flat = dict(factorized_stop_head=False, subgoal_cond_move=False)
+    pol = _tiny_policy(55, **flat)
+    pol.eval()
+    probs = torch.tensor([[0.40, 0.30, 0.20, 0.10]])
+    pol.forward = lambda **kw: {"action_logits": probs.log(), "aux_polar": None, "pred_rem_dist_m": None}  # type: ignore[method-assign]
+    rgb = np.zeros((64, 64, 3), dtype=np.uint8) + 40
+    prop = np.zeros((PROPRIO_DIM,), dtype=np.float32)
+
+    def act() -> Dict[str, object]:
+        return pol.act_step_cached(rgb, "go to the door", prop, {})
+
+    # Legacy v3 (no explicit threshold): exact 4-way argmax -> STOP, since 0.40 is the largest class
+    assert pol.cfg.stop_threshold == 0.5 and not uses_stop_threshold_rule(pol.cfg)
+    assert act()["action_id"] == 0
+    eff = apply_stop_overrides(pol.cfg, stop_threshold=0.5)
+    assert eff["uses_threshold_rule"] is True and eff["stop_threshold"] == 0.5 and pol.cfg.stop_threshold_explicit is True
+    o = act()
+    assert o["action_id"] == 1 and abs(float(o["stop_prob"]) - 0.4) < 1e-6  # 0.40 < 0.5 -> best move (0.30 = FORWARD)
+    for tau in (0.05, 0.35, 0.4, 0.41, 0.5, 0.9):
+        pol.cfg.stop_threshold = tau
+        live = act()["action_id"] == 0
+        offline = evm._first_stop_index([[0, float(o["stop_prob"]), None, 5.0, 0.0]], tau, None) == 0
+        assert live == offline, tau
+    assert evm._first_stop_index([[0, float(o["stop_prob"]), None, 5.0, 0.0]], 0.5, None) is None
+    # Calibration trace (suppressed STOP) uses the threshold rule and never stops
+    pol.cfg.stop_threshold_explicit = False
+    eff = apply_stop_overrides(pol.cfg, suppress_stop=True)
+    assert eff["uses_threshold_rule"] is True and eff["suppress_stop"] is True and eff["stop_threshold"] is None
+    assert act()["action_id"] == 1
+
+    # Freezing a calibrated tau into a flat bundle switches it to the threshold rule; a bundle without the key is v3
+    p2 = _tiny_policy(56, **flat)
+    bdir = tmp_path / "flat_bundle"
+    save_nav_policy_bundle(p2, bdir)
+    rel, _ = load_nav_policy_bundle(bdir, device="cpu", param_dtype=torch.float32)
+    assert rel.cfg.stop_threshold_explicit is False and not uses_stop_threshold_rule(rel.cfg)
+    update_bundle_stop_threshold(bdir, 0.45)
+    rel2, _ = load_nav_policy_bundle(bdir, device="cpu", param_dtype=torch.float32)
+    assert rel2.cfg.stop_threshold == 0.45 and rel2.cfg.stop_threshold_explicit is True and uses_stop_threshold_rule(rel2.cfg)
+    eff = apply_stop_overrides(rel2.cfg)
+    assert eff["uses_threshold_rule"] is True and eff["stop_threshold"] == 0.45
+    assert uses_stop_threshold_rule(NavPolicyConfig(factorized_stop_head=True))
+
+
+def test_merge_fails_closed_on_different_effective_loaded_stop_rules(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """P0-3: shards with null CLI overrides but different loaded STOP rules are never pooled."""
+    from nav_policy_worker import apply_stop_overrides
+    from test_nav_eval_orchard import _shard_all
+
+    eff = apply_stop_overrides(NavPolicyConfig())
+    for k in ("stop_threshold", "stop_rem_dist_m", "stop_decision_mode", "suppress_stop", "uses_threshold_rule"):
+        assert k in evm.MERGE_EQUAL_READY_KEYS and k in eff, k
+    out = fake["tmp"] / "stoprule"
+    _shard_all(fake, out, 2)
+    base = {w: json.loads((out / f"w{w}_meta.json").read_text()) for w in (0, 1)}
+    assert base[1]["stop_threshold_override"] is None and base[1]["stop_decision_mode_override"] is None
+    for w in (0, 1):  # both shards report the bundle's effective v3 rule
+        base[w]["worker_ready"] = dict(base[w].get("worker_ready") or {}, **eff)
+        (out / f"w{w}_meta.json").write_text(json.dumps(base[w]) + "\n", encoding="utf-8")
+    for key, val in (("stop_threshold", 0.3), ("stop_rem_dist_m", 0.75), ("stop_decision_mode", "prob_or_rem_dist"),
+                     ("suppress_stop", True), ("uses_threshold_rule", True)):
+        m1 = json.loads(json.dumps(base[1]))
+        m1["worker_ready"][key] = val
+        (out / "w1_meta.json").write_text(json.dumps(m1) + "\n", encoding="utf-8")
+        r = _run_eval(fake, out, "--merge-only", "--num-workers", "2", check=False)
+        assert r.returncode != 0 and f"workers disagree on worker_ready.{key}" in r.stderr, (key, r.stderr[-2000:])
+        assert not (out / "summary.json").exists()
+    (out / "w1_meta.json").write_text(json.dumps(base[1]) + "\n", encoding="utf-8")
+    _run_eval(fake, out, "--merge-only", "--num-workers", "2")
+    summ = json.loads((out / "summary.json").read_text())
+    assert [w["stop_threshold"] for w in summ["worker_ready"]] == [0.5, 0.5]
+
+
+def test_multi_rank_unsharded_training_is_rejected(tmp_path: Path) -> None:
+    """P0-4: WORLD_SIZE > 1 with --sharding none fails before any process group, optimizer or output."""
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "WORLD_SIZE": "2", "RANK": "0", "LOCAL_RANK": "0",
+           "PYTHONPATH": f"{WORK_DIR}:{WORK_DIR.parent}:{os.environ.get('PYTHONPATH', '')}"}
+    env.pop("MASTER_ADDR", None)
+    out = tmp_path / "o"
+    r = subprocess.run([sys.executable, "-B", str(WORK_DIR / "train_nav_vla.py"), "--tiny", "--sharding", "none",
+                        "--out-dir", str(out), "--steps", "1"], env=env, capture_output=True, text=True, timeout=600)
+    assert r.returncode != 0
+    assert "Multi-rank training requires --sharding fsdp2 (or deepspeed); --sharding none is single-rank only" in r.stderr
+    assert not out.exists()
+
+
+def test_s2_raw_stop_logit_gradient_at_plus20_and_hook_lifetime(tmp_path: Path) -> None:
+    """P1-1: the S2 STOP BCE is clamp-free (exact sigmoid(s) - t gradient at raw logit +20, FP32 and BF16).
+    P1-5: the forward hooks capture only a plain dict, so `del policy` frees it with cyclic GC disabled."""
+    import gc
+    import weakref
+
+    import torch.nn.functional as F
+    from spatial_v2.train_stage2 import export_consolidated_bundle
+    from spatial_v2_nav_bridge import (
+        SpatialV2NavConfig,
+        SpatialV2NavPolicy,
+        decompose_factorized_nav_logits,
+        factorized_smoothed_stop_bce,
+    )
+    from test_nav_s2_bridge import _build_qa_sealed_tiny_s2
+
+    eps = 0.05
+    want = 1.0 / (1.0 + math.exp(-20.0)) - (1.0 - eps)  # d BCE / d s at s = +20, smoothed target 0.95
+    for dt in (torch.float32, torch.bfloat16):
+        s_old = torch.tensor([20.0], dtype=dt, requires_grad=True)
+        lp = F.logsigmoid(s_old.float()).unsqueeze(-1)
+        nav = torch.cat([lp, F.logsigmoid(-s_old.float()).unsqueeze(-1) + torch.log(torch.full((1, 3), 1 / 3))], dim=-1).to(dt)
+        rec, _ = decompose_factorized_nav_logits(nav)
+        smoothed_stop_bce(rec, torch.ones(1), eps).backward()
+        assert s_old.grad is None or float(s_old.grad.float().abs().max()) == 0.0, "pre-fix path: clamp kills the gradient"
+        s_new = torch.tensor([20.0], dtype=dt, requires_grad=True)
+        nav = torch.cat([F.logsigmoid(s_new.float()).unsqueeze(-1),
+                         F.logsigmoid(-s_new.float()).unsqueeze(-1) + torch.log(torch.full((1, 3), 1 / 3))], dim=-1).to(dt)
+        bce, mlp = factorized_smoothed_stop_bce(nav, torch.ones(1), eps)
+        assert torch.allclose(mlp.exp().sum(-1), torch.ones(1), atol=1e-2)
+        bce.backward()
+        assert abs(float(s_new.grad.float()) - want) < 2e-3 and float(s_new.grad.float()) > 0.04, dt
+    # Exact value: equals BCE-with-logits on the raw logit across the range (FP32)
+    s = torch.tensor([-30.0, -5.0, 0.0, 3.0, 16.5, 20.0, 40.0], dtype=torch.float64)
+    nav = torch.cat([F.logsigmoid(s).unsqueeze(-1), F.logsigmoid(-s).unsqueeze(-1) + torch.log(torch.full((7, 3), 1 / 3,
+                     dtype=torch.float64))], dim=-1).float()
+    t = torch.tensor([1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0])
+    got, _ = factorized_smoothed_stop_bce(nav, t, eps)
+    assert abs(float(got) - float(smoothed_stop_bce(s.float(), t, eps))) < 1e-5
+
+    sealed = tmp_path / "qa_sealed"
+    export_consolidated_bundle(sealed, _build_qa_sealed_tiny_s2(seed=771), is_dist=False, sharding="none", rank=0)
+    cfg4 = SpatialV2NavConfig(image_size=64, history_frames=4, tiny=True, use_rem_dist_head=True, rem_dist_weight=0.5,
+                              stop_label_smoothing=eps, stop_radius_m=1.0)
+    torch.manual_seed(771)
+    pol, _ = SpatialV2NavPolicy.from_sealed_bundle(sealed, cfg=cfg4, device="cpu", param_dtype=torch.float32)
+    pol.set_trainable_scope("full")
+    head = pol.nav_head
+    with torch.no_grad():
+        head.stop_head.weight.zero_()
+        head.stop_head.bias.fill_(20.0)
+    b = _batch(4, seed=11)
+    pol.train()
+    for autocast in (False, True):  # FP32, then BF16 autocast (the FSDP2 compute dtype)
+        pol.zero_grad(set_to_none=True)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=autocast):
+            out = _fwd(pol, b, action_gt=b["action_gt"], stop_target=torch.ones(4), rem_dist_gt=b["rem_dist_gt"],
+                       rem_dist_valid=b["rem_dist_valid"])
+        assert torch.allclose(out["stop_logit_raw"], torch.full((4,), 20.0)), out["stop_logit_raw"]
+        assert float(out["stop_logit"].max()) < 17.0, "decomposed logit saturates (the pre-fix BCE input)"
+        assert not out["stop_logit_raw"].requires_grad, "diagnostic only: no side-channel gradient (FSDP2-safe)"
+        assert torch.allclose(out["stop_loss"], smoothed_stop_bce(out["stop_logit_raw"], torch.ones(4), eps),
+                              atol=0.01 if autocast else 1e-6)
+        # The v4 move NLL uses exact log_softmax(move): no gradient path into the STOP logit (pre-fix: -sigmoid(s))
+        assert torch.allclose(out["move_log_probs_exact"].exp().sum(-1), torch.ones(4), atol=1e-2 if autocast else 1e-5)
+        assert float(out["move_logits"].exp().sum(-1).max()) < 0.5, "decomposed move log-probs are shifted at s=+20"
+        out["loss"].backward()
+        g = float(head.stop_head.bias.grad.float().sum())
+        assert abs(g - want) < 2e-3 and g > 0.04, (autocast, g)
+        assert not pol._hook_stash, "per-forward hook outputs are consumed"
+
+    # P1-5: no hook closure or bound method refers to the policy
+    hooks = [h for m in (head.stop_head, head.out_norm) for h in m._forward_hooks.values()]
+    assert len(hooks) == 2
+    for hk in hooks:
+        assert getattr(hk, "__self__", None) is None, "bound-method hook keeps the policy alive"
+        assert all(c.cell_contents is not pol for c in (hk.__closure__ or ()))
+    del out, head, hooks, hk
+    ref = weakref.ref(pol)
+    gc.collect()
+    gc.disable()
+    try:
+        del pol
+        assert ref() is None, "policy survived `del` without cyclic GC (hook reference cycle)"
+    finally:
+        gc.enable()
+
+    # The same check catches the pre-fix pattern (a bound-method hook on the policy's own submodule)
+    torch.manual_seed(772)
+    old, _ = SpatialV2NavPolicy.from_sealed_bundle(sealed, cfg=cfg4, device="cpu", param_dtype=torch.float32)
+    old.s2.nav_action_head.out_norm.register_forward_hook(old.train.__func__.__get__(old))  # bound to `old`
+    ref_old = weakref.ref(old)
+    gc.collect()
+    gc.disable()
+    try:
+        del old
+        assert ref_old() is not None, "a bound-method hook must keep the policy alive until cyclic GC"
+    finally:
+        gc.enable()
+    gc.collect()
+    assert ref_old() is None
+
+
+def test_best_bundle_ready_marker_detects_interrupted_or_mismatched_export(tmp_path: Path) -> None:
+    """P1-2: READY marker written last; python and both launchers refuse WRITING, missing or mismatched bundles."""
+    for wname in ("policy_weights.safetensors", "model_consolidated.safetensors"):
+        bdir = tmp_path / wname.split(".")[0]
+        bdir.mkdir()
+        (bdir / wname).write_bytes(b"weights-step-250" * 64)
+        (bdir / "nav_policy_config.json").write_text('{"step": 250}\n', encoding="utf-8")
+        (bdir / "best_val.json").write_text('{"best_val_step": 250}\n', encoding="utf-8")
+        m = write_best_bundle_ready(bdir, 250, 0.71)
+        assert m["weights_file"] == wname and m["weights_sha256"] == hashlib.sha256((bdir / wname).read_bytes()).hexdigest()
+        assert m["files_sha256"]["best_val.json"] and BEST_BUNDLE_READY_NAME not in m["files_sha256"]
+        assert verify_best_bundle_ready(bdir)["step"] == 250
+
+        def _launchers_ok() -> List[bool]:
+            return [_launcher_verify_best(sh, bdir).returncode == 0 for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh")]
+
+        assert _launchers_ok() == [True, True]
+        ready_txt = (bdir / BEST_BUNDLE_READY_NAME).read_text()
+        # 1. Crash right after the new weights replaced the old ones (marker still names the step-250 hash)
+        (bdir / wname).write_bytes(b"weights-step-500" * 64)
+        with pytest.raises(RuntimeError, match="sha256"):
+            verify_best_bundle_ready(bdir)
+        assert _launchers_ok() == [False, False]
+        # 2. Crash mid-export: the marker was flipped to WRITING first
+        mark_best_bundle_writing(bdir, 500)
+        with pytest.raises(RuntimeError, match="WRITING"):
+            verify_best_bundle_ready(bdir)
+        r = _launcher_verify_best("orchard_nav_s2_launch.sh", bdir)
+        assert r.returncode != 0 and "interrupted export" in r.stderr
+        # 3. Weights consistent but the config / best_val.json from another step
+        (bdir / wname).write_bytes(b"weights-step-250" * 64)
+        (bdir / BEST_BUNDLE_READY_NAME).write_text(ready_txt, encoding="utf-8")
+        assert _launchers_ok() == [True, True]
+        (bdir / "best_val.json").write_text('{"best_val_step": 500}\n', encoding="utf-8")
+        assert _launchers_ok() == [False, False]
+        # 4. No marker at all
+        empty = tmp_path / f"empty_{wname.split('.')[0]}"
+        empty.mkdir()
+        (empty / wname).write_bytes(b"x")
+        assert _launcher_verify_best("orchard_train_nav_vla.sh", empty).returncode != 0
+    # Both launchers gate the best_bundle upload on the check and never pipe stderr into an archiver
+    for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+        src = (WORK_DIR / sh).read_text(encoding="utf-8")
+        i_check = src.index('verify_best_bundle_ready "${OUT_DIR}/best_bundle"')
+        assert i_check < src.index('gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"'), sh
+
+
+def test_non_finite_validation_never_selected_as_best() -> None:
+    """P1-4: NaN / Inf in STOP probs, move logits or rem-dist predictions -> val_all_finite False, score -inf."""
+    base = dict(stop_prob=[0.9, 0.6, 0.2, 0.1], move_pred=[1, 1, 2, 3], pred_rem_dist_m=[0.0, 0.5, 2.0, 3.0],
+                action_gt=[0, 1, 2, 3], rem_dist_m=[0.0, 0.75, 1.5, 2.5], rem_dist_valid=[1, 1, 1, 1])
+    ok = compute_open_loop_val_metrics(**base)
+    assert ok["val_all_finite"] is True and math.isfinite(ok["val_composite_score"])
+    assert select_is_best(ok, None) and not select_is_best(ok, ok)
+    bad_cases = [
+        {**base, "stop_prob": [float("nan"), 0.6, 0.2, 0.1]},
+        {**base, "pred_rem_dist_m": [0.0, float("inf"), 2.0, 3.0]},
+        {**base, "move_logits_finite": [True, False, True, True]},
+    ]
+    for kw in bad_cases:
+        m = compute_open_loop_val_metrics(**kw)
+        assert m["val_all_finite"] is False and m["val_composite_score"] == float("-inf"), kw
+        assert not select_is_best(m, None), "a non-finite FIRST validation must not become best"
+        assert not select_is_best(m, ok)
+    assert not select_is_best({"val_all_finite": True, "val_composite_score": float("nan")}, None)
+
+    class _DS:
+        def __getitem__(self, i: int) -> Dict[str, object]:
+            it = SyntheticCausalNavDataset(num_samples=8, history_frames=4, image_size=64)[i % 8]
+            it["action_gt"] = torch.tensor(i % 4)
+            it["rem_dist_m"] = torch.tensor(float(i) * 0.3)
+            return it
+
+    class _Pol(nn.Module):
+        def __init__(self, nan_move: bool, flat: bool) -> None:
+            super().__init__()
+            self.nan_move, self.flat = nan_move, flat
+            self.lin = nn.Linear(1, 1)
+
+        def forward(self, rgb_history, frame_mask, instructions, proprio):  # noqa: ANN001
+            n = rgb_history.shape[0]
+            mv = torch.zeros(n, 3)
+            al = torch.zeros(n, 4)
+            if self.nan_move:
+                mv[0, 1] = float("nan")
+                al[0, 2] = float("nan")
+            if self.flat:
+                return {"action_logits": al}
+            return {"stop_logit": torch.linspace(3.0, -3.0, n), "move_logits": mv, "pred_rem_dist_m": torch.full((n,), 0.5),
+                    "action_logits": al}
+
+    for flat in (False, True):
+        good = run_open_loop_validation(_Pol(False, flat), _DS(), list(range(7)), 3, 0, 1, torch.device("cpu"))
+        nanr = run_open_loop_validation(_Pol(True, flat), _DS(), list(range(7)), 3, 0, 1, torch.device("cpu"))
+        assert good is not None and good["val_all_finite"] is True and select_is_best(good, None), flat
+        assert nanr is not None and nanr["val_all_finite"] is False and nanr["val_composite_score"] == float("-inf"), flat
+        assert not select_is_best(nanr, None)
