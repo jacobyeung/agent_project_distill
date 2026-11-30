@@ -127,6 +127,11 @@ def apply_stop_overrides(
         setattr(cfg, "stop_rem_dist_m", float(stop_rem_dist_m))
     if suppress_stop:
         setattr(cfg, "stop_threshold", float("inf"))
+    eff_mode = str(getattr(cfg, "stop_decision_mode", "prob"))
+    eff_rem = float(getattr(cfg, "stop_rem_dist_m", 1.0))
+    if not suppress_stop and eff_mode in ("rem_dist", "prob_or_rem_dist") and not (math.isfinite(eff_rem) and eff_rem > 0.0):
+        # Fail at startup, not at merge: an unsuppressed remaining-distance rule needs a finite positive radius.
+        raise ValueError(f"stop_decision_mode={eff_mode} needs a finite stop_rem_dist_m > 0, got {eff_rem}")
     thr = float(getattr(cfg, "stop_threshold", 0.5))
     # Effective loaded STOP rule (bundle config + overrides); the 4-rank merge requires these to agree across shards.
     return {

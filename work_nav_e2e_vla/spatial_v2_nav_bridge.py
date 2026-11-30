@@ -961,9 +961,13 @@ class SpatialV2NavPolicy(nn.Module):
             known_fields = set(SpatialV2NavConfig.__dataclass_fields__.keys())
             cfg = SpatialV2NavConfig(**{k: v for k, v in raw_bcfg.items() if k in known_fields})
         else:
+            # No bridge config: the calibrated-threshold provenance comes from model_config.json (update_bundle_stop_threshold).
+            mcfg_file = bdir / "model_config.json"
+            mcfg_raw = json.loads(mcfg_file.read_text(encoding="utf-8")) if mcfg_file.is_file() else {}
             cfg = SpatialV2NavConfig(
                 spatial_v2_bundle=str(bdir),
                 stop_threshold=float(getattr(s2_model.nav_v1_cfg, "stop_threshold", 0.5)),
+                stop_threshold_explicit=isinstance(mcfg_raw, dict) and mcfg_raw.get("stop_threshold_explicit") is True,
                 native_spatial_conditioning=bool(getattr(s2_model.nav_v1_cfg, "native_spatial_conditioning", True)),
                 action_exit_layer=getattr(s2_model.serving_cfg, "action_exit_layer", 24),
                 fast_deltanet_backend=str(getattr(s2_model.fast_deltanet_cfg, "backend", "reference")),
@@ -1651,6 +1655,8 @@ def update_bundle_stop_threshold(bundle_dir: str | Path, stop_threshold: float) 
                 mcfg["nav_v1_cfg"]["stop_threshold"] = tau
             else:
                 mcfg["nav_v1_cfg"] = {"factorized_stop": True, "native_spatial_conditioning": True, "stop_threshold": tau}
+            # Calibration provenance also lives here: a bundle without nav_bridge_config.json reloads it from this file.
+            mcfg["stop_threshold_explicit"] = True
             mcfg_p.write_text(json.dumps(mcfg, indent=2) + "\n", encoding="utf-8")
         return bcfg_p if bcfg_p.is_file() else mcfg_p
 

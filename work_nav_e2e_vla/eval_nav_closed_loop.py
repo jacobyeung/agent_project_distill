@@ -1245,6 +1245,12 @@ def worker_ready_stop_rule_problems(worker_meta: Sequence[dict]) -> List[str]:
             problems.append(f"{tag}: worker_ready missing or empty (effective STOP rule unknown)")
             continue
         missing = [k for k in REQUIRED_READY_STOP_KEYS if r.get(k) is None]
+        # `suppress_stop` / `uses_threshold_rule` must be real bools: numeric 0/1 or strings would skip both branches.
+        not_bool = [k for k in ("suppress_stop", "uses_threshold_rule") if k not in missing and not isinstance(r.get(k), bool)]
+        if not_bool:
+            problems.append(f"{tag}: worker_ready {', '.join(f'{k}={r.get(k)!r}' for k in not_bool)} must be a bool "
+                            "(effective STOP rule unknown)")
+            continue
         mode = r.get("stop_decision_mode")
         if mode is not None and mode not in STOP_DECISION_MODES:
             problems.append(f"{tag}: worker_ready.stop_decision_mode={mode!r} not in {STOP_DECISION_MODES}")
@@ -1556,6 +1562,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     args = ap.parse_args(argv)
     if args.habitat_gpu_device_id is not None and args.habitat_gpu_device_id < -1:
         ap.error(f"--habitat-gpu-device-id must be >= -1, got {args.habitat_gpu_device_id}")
+    if (
+        args.stop_rem_dist_m is not None
+        and not (math.isfinite(args.stop_rem_dist_m) and args.stop_rem_dist_m > 0.0)
+        and args.stop_decision_mode in ("rem_dist", "prob_or_rem_dist")
+        and not args.trace_stop_curve
+    ):
+        ap.error(f"--stop-decision-mode {args.stop_decision_mode} needs a finite --stop-rem-dist-m > 0, got {args.stop_rem_dist_m}")
     if args.worker_cuda_visible_devices is None:
         args.worker_cuda_visible_devices = os.environ.get("NAV_WORKER_CUDA_VISIBLE_DEVICES")
     install_sigterm_handler()

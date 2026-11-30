@@ -562,7 +562,7 @@ want = sorted(ln for ln in open(plist, encoding="utf-8").read().splitlines() if 
 remote = set()
 for ln in open(rlist, encoding="utf-8").read().splitlines():
     ln = ln.strip()
-    if ln.startswith(dst + "/") and not ln.endswith("/") and not ln.endswith(":"):
+    if ln.startswith(dst + "/") and not ln.endswith("/") and not (ln.startswith("gs://") and ln.endswith("/:")):  # skip only `^gs://.*/:$` dir headers; keep objects ending in ":"
         remote.add(ln[len(dst) + 1:])
 remote.discard("BEST_BUNDLE_READY.json")
 if sorted(remote) != want:

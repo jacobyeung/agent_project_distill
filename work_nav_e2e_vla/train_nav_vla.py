@@ -350,7 +350,7 @@ def _gcloud_ls_objects(prefix: str, timeout_s: float) -> Tuple[bool, List[str], 
     rels = []
     for ln in out.splitlines():
         ln = ln.strip()
-        if ln.startswith(prefix + "/") and not ln.endswith("/") and not ln.endswith(":"):
+        if ln.startswith(prefix + "/") and not ln.endswith("/") and not (ln.startswith("gs://") and ln.endswith("/:")):  # skip only `^gs://.*/:$` dir headers
             rels.append(ln[len(prefix) + 1 :])
     return True, sorted(set(rels)), ""
 

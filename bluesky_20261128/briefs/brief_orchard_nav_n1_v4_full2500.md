@@ -2,13 +2,13 @@
 
 ## Context
 Brand-new experiment (never previously run — Stage-2 `177075` and `N0_v4` `177653` reruns remain strictly held awaiting user OK).
-Trains **`N1_v4`** (`m544` naive spatial-QA SFT backbone, heads dropped, artifact SHA verified) under the Astra-audited + SIGBUS-hardened **Nav VLA v4 recipe** (`nav_e2e_code_v4_fsdp2.tar.zst`, sha256 `e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae`, `103/103` dual-env PASS):
+Trains **`N1_v4`** (`m544` naive spatial-QA SFT backbone, heads dropped, artifact SHA verified) under the Astra-audited + SIGBUS-hardened **Nav VLA v4 recipe** (`nav_e2e_code_v4_fsdp2.tar.zst`, sha256 `cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a`, `110/110` dual-env PASS):
 - Soft STOP positives `<= 1.0 m` (`5,701` frames), decoupled `stop_head(h)`, `rem_dist_head(h)`, `eps=0.05` label smoothing, natural-prior `1,9,3,3` quota (`1.75×` STOP replay), in-loop held-out `train_cal_dev` validation every `250` steps, `NUM_WORKERS=0` (zero `/dev/shm` usage), `faulthandler`, `30 min` NCCL timeout, AND immediate mid-run GCS upload to attempt-unique immutable `best_snapshots/step_<N>_<uid>/` (`BEST_BUNDLE_READY.json` with recursive hashes last) + anti-regression `best_bundle_pointer.json` + `metrics_live.jsonl` on every new best export!
 
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch pre-existing `preempt` jobs `174491`/`174492`).
-   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` matches `e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae` via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
+   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` matches `cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a` via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
    - Run `ORCH_SUBMIT_DRY_RUN=1` first, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
      ```bash
      ssh orchard 'export GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst \

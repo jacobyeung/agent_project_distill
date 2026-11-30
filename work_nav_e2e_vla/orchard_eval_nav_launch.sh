@@ -45,7 +45,7 @@
 #      host Mesa, any other `gcloud storage ls` error exits 4), LP_NUM_THREADS (mesa llvmpipe threads per Habitat process;
 #      default SLURM_CPUS_PER_TASK (else nproc) / EVAL_WORKERS clamped to 1..8), READY_TIMEOUT_S (1800),
 #      RUN_ID, GCS_DST, GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
-#      LOCAL_BUNDLE_DIR is never evaluated in place: it is copied into the job-private ${WORK_ROOT}/local_bundle_snapshot
+#      LOCAL_BUNDLE_DIR is never evaluated in place: it is copied into a job-private mktemp ${WORK_ROOT}/local_bundle_snapshot.XXXXXX
 #      and every check and every worker uses that copy. A best bundle (best_bundle_pointer.json, best_snapshots/...,
 #      .../best_bundle, or a local best_bundle / best_snapshots/<x> / any dir holding BEST_BUNDLE_READY.json) needs a
 #      READY BEST_BUNDLE_READY.json that verifies (REQUIRE_BEST_BUNDLE_READY=1), else exit 3 before any worker starts.
@@ -93,6 +93,15 @@ is_float() { [[ "$1" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$ ]]; }
 [ -z "${STOP_REM_DIST_M}" ] || is_float "${STOP_REM_DIST_M}" || { echo "FATAL: STOP_REM_DIST_M must be a non-negative number" >&2; exit 2; }
 case "${STOP_DECISION_MODE}" in ''|prob|rem_dist|prob_or_rem_dist) ;; *) echo "FATAL: STOP_DECISION_MODE must be prob|rem_dist|prob_or_rem_dist" >&2; exit 2 ;; esac
 case "${TRACE_STOP_CURVE}" in 0|1) ;; *) echo "FATAL: TRACE_STOP_CURVE must be 0 or 1" >&2; exit 2 ;; esac
+# An unsuppressed remaining-distance STOP rule needs a finite radius > 0: refuse here, not after the shards finish.
+# (A bundle whose own rule reads the radius is checked by every worker at startup, nav_policy_worker.apply_stop_overrides.)
+if [ -n "${STOP_REM_DIST_M}" ] && [ "${TRACE_STOP_CURVE}" != "1" ]; then
+  case "${STOP_DECISION_MODE}" in
+    rem_dist|prob_or_rem_dist)
+      awk -v v="${STOP_REM_DIST_M}" 'BEGIN { x = v + 0; exit !(x > 0 && x < 1e300) }' \
+        || { echo "FATAL: STOP_DECISION_MODE=${STOP_DECISION_MODE} needs a finite STOP_REM_DIST_M > 0, got '${STOP_REM_DIST_M}'" >&2; exit 2; } ;;
+  esac
+fi
 if [ "${TRACE_STOP_CURVE}" = "1" ]; then
   # STOP-threshold calibration may only ever look at the calibration-only split (never val_unseen / rand100).
   [ "${SPLIT}" = "train_cal_dev" ] || { echo "FATAL: TRACE_STOP_CURVE=1 is only allowed with SPLIT=train_cal_dev (got ${SPLIT})" >&2; exit 2; }
@@ -737,12 +746,19 @@ if not (isinstance(wf, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", wf) 
 for k, h in (("weights_sha256", w), ("ready_sha256", r)):
     if not (isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)):
         bad.append(f"{k}={h!r}")
+for k, v in (("gcs_uri", uri), ("weights_file", wf), ("weights_sha256", w), ("ready_sha256", r)):
+    if isinstance(v, str) and ("\n" in v or "\r" in v):
+        bad.append(f"{k} contains a newline")
 if bad:
     sys.exit(f"invalid best_bundle_pointer.json ({'; '.join(bad)}): {p}")
-print(uri, w, r, st, wf)
+# One field per line (a URI with spaces can never shift the pinned hashes); the shell reads them line by line.
+print("\n".join((uri, str(st), wf, w, r)))
 PYP
 )" || { echo "FATAL: ${GCS_BUNDLE_URI} is not a valid READY pointer" >&2; exit 4; }
-  read -r GCS_BUNDLE_URI EXPECT_WEIGHTS_SHA256 EXPECT_READY_SHA256 EXPECT_STEP EXPECT_WEIGHTS_FILE <<<"${PTR_FIELDS}"
+  [ "$(printf '%s\n' "${PTR_FIELDS}" | wc -l)" -eq 5 ] \
+    || { echo "FATAL: pointer resolver must emit exactly 5 lines (gcs_uri, step, weights_file, weights_sha256, ready_sha256)" >&2; exit 4; }
+  { IFS= read -r GCS_BUNDLE_URI; IFS= read -r EXPECT_STEP; IFS= read -r EXPECT_WEIGHTS_FILE
+    IFS= read -r EXPECT_WEIGHTS_SHA256; IFS= read -r EXPECT_READY_SHA256; } <<<"${PTR_FIELDS}"
   echo "[bundle] pointer -> ${GCS_BUNDLE_URI} (step ${EXPECT_STEP}, ${EXPECT_WEIGHTS_FILE} sha256 ${EXPECT_WEIGHTS_SHA256})"
 fi
 # 3d. Best-bundle admission: a pointer, a best snapshot, a `best_bundle` prefix or a local best bundle is evaluated only
@@ -756,11 +772,33 @@ case "${GCS_BUNDLE_URI%/}" in
   */best_snapshots/*|*/best_snapshots|*/best_bundle) REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="${REQUIRE_WHY:-gcs best uri}" ;;
 esac
 if [ -n "${LOCAL_BUNDLE_DIR}" ]; then
-  _lb="${LOCAL_BUNDLE_DIR%/}"
-  if [ "$(basename "${_lb}")" = "best_bundle" ] || [ "$(basename "$(dirname "${_lb}")")" = "best_snapshots" ] \
-     || [ -f "${_lb}/BEST_BUNDLE_READY.json" ]; then
-    REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="${REQUIRE_WHY:-local best bundle}"
+  # A root symlink (or `.../best_bundle/.`, `alias -> best_bundle`) must never dodge admission: refuse a symlinked root,
+  # then classify BOTH the normalized path and its realpath, and stage only from the realpath.
+  if [[ -L "${LOCAL_BUNDLE_DIR%/}" ]]; then
+    echo "FATAL: LOCAL_BUNDLE_DIR=${LOCAL_BUNDLE_DIR} is a symlink; pass the real bundle directory" >&2
+    exit 3
   fi
+  _lb_paths="$(LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B -c '
+import os, sys
+raw = sys.argv[1]
+norm, real = os.path.normpath(raw), os.path.realpath(raw)
+if any(c in v for v in (raw, norm, real) for c in "\n\r"):
+    sys.exit("LOCAL_BUNDLE_DIR contains a newline")
+if os.path.islink(norm):
+    sys.exit(f"LOCAL_BUNDLE_DIR {raw!r} normalizes to the symlink {norm!r}")
+print(norm)
+print(real)
+' "${LOCAL_BUNDLE_DIR}")" || { echo "FATAL: cannot canonicalize LOCAL_BUNDLE_DIR=${LOCAL_BUNDLE_DIR} (symlinked root?)" >&2; exit 3; }
+  { IFS= read -r _lb_norm; IFS= read -r _lb_real; } <<<"${_lb_paths}"
+  [ -n "${_lb_norm}" ] && [ -n "${_lb_real}" ] || { echo "FATAL: cannot canonicalize LOCAL_BUNDLE_DIR=${LOCAL_BUNDLE_DIR}" >&2; exit 3; }
+  for _lb in "${_lb_norm}" "${_lb_real}"; do
+    if [ "$(basename "${_lb}")" = "best_bundle" ] || [ "$(basename "$(dirname "${_lb}")")" = "best_snapshots" ] \
+       || [ -f "${_lb}/BEST_BUNDLE_READY.json" ]; then
+      REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="${REQUIRE_WHY:-local best bundle}"
+    fi
+  done
+  [ "${_lb_real}" = "${LOCAL_BUNDLE_DIR}" ] || echo "[bundle] LOCAL_BUNDLE_DIR ${LOCAL_BUNDLE_DIR} -> canonical ${_lb_real}"
+  LOCAL_BUNDLE_DIR="${_lb_real}"
 fi
 echo "[bundle] REQUIRE_BEST_BUNDLE_READY=${REQUIRE_BEST_BUNDLE_READY}${REQUIRE_WHY:+ (${REQUIRE_WHY})}"
 
@@ -853,12 +891,9 @@ if [ -n "${LOCAL_BUNDLE_DIR}" ]; then
   # in step 5b and pass only the copy to the workers. A concurrent re-export either tears the copy (hash mismatch,
   # exit 3 before any worker) or lands after it and cannot reach the already-staged workers.
   [ -d "${LOCAL_BUNDLE_DIR}" ] || { echo "FATAL: LOCAL_BUNDLE_DIR=${LOCAL_BUNDLE_DIR} is not a directory" >&2; exit 3; }
-  BUNDLE_DIR="${WORK_ROOT}/local_bundle_snapshot"
-  if [ -e "${BUNDLE_DIR}" ]; then
-    BUNDLE_DIR="$(mktemp -d "${WORK_ROOT}/local_bundle_snapshot.XXXXXX")"
-  else
-    mkdir -p "${BUNDLE_DIR}"
-  fi
+  # Always a fresh mktemp dir: two launches sharing WORK_ROOT can never race onto the same snapshot.
+  BUNDLE_DIR="$(mktemp -d "${WORK_ROOT}/local_bundle_snapshot.XXXXXX")" \
+    || { echo "FATAL: cannot create a job-private snapshot dir under ${WORK_ROOT}" >&2; exit 3; }
   echo "[$(date -u +%FT%TZ)] [stage] copying LOCAL_BUNDLE_DIR ${LOCAL_BUNDLE_DIR} -> job-private snapshot ${BUNDLE_DIR}"
   cp -a --no-dereference "${LOCAL_BUNDLE_DIR%/}/." "${BUNDLE_DIR}/" \
     || { echo "FATAL: copying LOCAL_BUNDLE_DIR into the job-private snapshot failed (bundle changed while copying?)" >&2; exit 3; }

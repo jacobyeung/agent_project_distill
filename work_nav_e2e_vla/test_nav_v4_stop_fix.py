@@ -2470,6 +2470,15 @@ def test_eval_launcher_best_admission_strict_pointer_and_no_tmp_exemption(fake: 
     assert r.returncode == 0 and "REQUIRE_BEST_BUNDLE_READY=0" in r.stdout and "BEST_BUNDLE_READY verified" not in r.stdout, r.stderr[-3000:]
 
 
+def _snapshot_dir(stdout: str, work: Path) -> Path:
+    """The launcher's job-private `mktemp -d ${WORK_ROOT}/local_bundle_snapshot.XXXXXX` dir, read from its log line."""
+    m = re.findall(r"-> job-private snapshot (\S+)", stdout)
+    assert len(m) == 1, stdout[-3000:]
+    d = Path(m[0])
+    assert d.parent == work and re.fullmatch(r"local_bundle_snapshot\.[A-Za-z0-9]{6}", d.name), d
+    return d
+
+
 def test_eval_launcher_local_bundle_is_evaluated_from_a_job_private_snapshot(fake: Dict[str, Path]) -> None:  # noqa: F811
     """Audit-7c P0-B (+ P0-A, P2-A on LOCAL_BUNDLE_DIR): the live directory is copied into WORK_ROOT/local_bundle_snapshot,
     verified there, and only that copy reaches the workers; training re-exporting the live dir after staging cannot change
@@ -2495,7 +2504,7 @@ def test_eval_launcher_local_bundle_is_evaluated_from_a_job_private_snapshot(fak
     r, work = _launch(live, EVAL_WORKERS="2", FAKE_WORKER_HASH_BUNDLE="1",
                       FAKE_WORKER_MUTATE_PATH=str(live / "policy_weights.safetensors"))
     assert r.returncode == 0, f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-3000:]}\nSTDERR:\n{r.stderr[-3000:]}"
-    snapdir = work / "local_bundle_snapshot"
+    snapdir = _snapshot_dir(r.stdout, work)
     assert f"job-private snapshot {snapdir}" in r.stdout and "REQUIRE_BEST_BUNDLE_READY=1" in r.stdout
     assert "[bundle] BEST_BUNDLE_READY verified: step=250" in r.stdout
     lines = _bundle_lines()
@@ -2534,7 +2543,7 @@ def test_eval_launcher_local_bundle_is_evaluated_from_a_job_private_snapshot(fak
     plain = _plain_eval_bundle(fake["tmp"] / "r5" / "final_bundle")
     r, work = _launch(plain)
     assert r.returncode == 0 and "REQUIRE_BEST_BUNDLE_READY=0" in r.stdout, r.stderr[-3000:]
-    assert (work / "local_bundle_snapshot" / "policy_weights.safetensors").is_file()
+    assert (_snapshot_dir(r.stdout, work) / "policy_weights.safetensors").is_file()
 
 
 def test_effective_stop_rule_rem_dist_requires_threshold_rule_and_finite_radius(fake: Dict[str, Path]) -> None:  # noqa: F811
@@ -2623,3 +2632,248 @@ def test_spatial_v2_explicit_training_stop_threshold_provenance_survives_cold_re
             (legacy / "nav_bridge_config.json").write_text(json.dumps(bc_old, indent=2) + "\n", encoding="utf-8")
             pol_old, _ = SpatialV2NavPolicy.load_bundle(legacy, device="cpu", param_dtype=torch.float32)
             assert pol_old.cfg.stop_threshold_explicit is False and abs(pol_old.cfg.stop_threshold - 0.35) < 1e-9
+
+
+# ============================================================================ 15. Astra audit #7d fixes
+
+
+def test_eval_launcher_local_bundle_dot_alias_root_symlink_and_realpath_admission(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """Audit-7d P0: `.../best_bundle/.`, a root symlink alias (with or without `/` or `/.`) and a symlinked parent that
+    hides `best_snapshots/` can never bypass REQUIRE_BEST_BUNDLE_READY=1: every one exits 3 before any worker starts."""
+    sb = _launcher_sandbox(fake)
+    n_run = [0]
+    n_start = lambda: fake["log"].read_text().count("WORKER_START") if fake["log"].is_file() else 0  # noqa: E731
+
+    def _launch(local: str) -> subprocess.CompletedProcess:
+        n_run[0] += 1
+        return _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / f"work7d_sym{n_run[0]}"), SLURM_JOB_ID=str(7300 + n_run[0]),
+                             MAX_EPISODES="2", GCS_BUNDLE_URI="", LOCAL_BUNDLE_DIR=local)
+
+    root = fake["tmp"] / "t7d"
+    best = _plain_eval_bundle(root / "run" / "best_bundle")  # an upload/export that stopped before READY
+    for local in (f"{best}/.", f"{best}/./", f"{best}//."):
+        r = _launch(local)
+        assert r.returncode == 3 and "REQUIRE_BEST_BUNDLE_READY=1" in r.stdout, (local, r.stdout[-2000:], r.stderr[-2000:])
+        assert "BEST_BUNDLE_READY.json is missing" in r.stderr, (local, r.stderr[-2000:])
+    alias = root / "plain_name"
+    alias.symlink_to(best, target_is_directory=True)
+    for local in (str(alias), f"{alias}/"):
+        r = _launch(local)
+        assert r.returncode == 3 and "is a symlink" in r.stderr, (local, r.stderr[-2000:])
+    r = _launch(f"{alias}/.")  # `-L` cannot see through `/.`; the normalized path is still the symlink
+    assert r.returncode == 3 and "normalizes to the symlink" in r.stderr, r.stderr[-2000:]
+    # A symlinked PARENT directory hides best_snapshots/ from the literal path; the realpath still names it
+    _plain_eval_bundle(root / "r3" / "best_snapshots" / "step_9_x")
+    lp = root / "lp"
+    lp.symlink_to(root / "r3" / "best_snapshots", target_is_directory=True)
+    r = _launch(str(lp / "step_9_x"))
+    assert r.returncode == 3 and "REQUIRE_BEST_BUNDLE_READY=1" in r.stdout and "BEST_BUNDLE_READY.json is missing" in r.stderr, r.stderr[-2000:]
+    assert f"-> canonical {os.path.realpath(lp / 'step_9_x')}" in r.stdout
+    assert n_start() == 0, "no eval worker may start for any aliased best bundle without READY"
+    # A READY best bundle reached through `/.` is admitted, verified and staged from its realpath
+    good = _eval_best_bundle(root / "run_ok" / "best_bundle", 250)
+    r = _launch(f"{good}/.")
+    assert r.returncode == 0, f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-3000:]}\nSTDERR:\n{r.stderr[-3000:]}"
+    assert "[bundle] BEST_BUNDLE_READY verified: step=250" in r.stdout
+    assert f"copying LOCAL_BUNDLE_DIR {os.path.realpath(good)} -> job-private snapshot" in r.stdout
+
+
+def test_eval_launcher_local_snapshot_dir_is_always_a_fresh_mktemp_dir(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """Audit-7d P1: the local bundle snapshot is ALWAYS `mktemp -d ${WORK_ROOT}/local_bundle_snapshot.XXXXXX` (never a
+    check-then-mkdir of a fixed name), so two launches sharing WORK_ROOT can never copy into the same directory."""
+    src = (WORK_DIR / "orchard_eval_nav_launch.sh").read_text(encoding="utf-8")
+    assert 'BUNDLE_DIR="$(mktemp -d "${WORK_ROOT}/local_bundle_snapshot.XXXXXX")"' in src
+    assert 'BUNDLE_DIR="${WORK_ROOT}/local_bundle_snapshot"' not in src
+    sb = _launcher_sandbox(fake)
+    plain = _plain_eval_bundle(fake["tmp"] / "r7d" / "final_bundle")
+    work = fake["tmp"] / "work7d_shared"
+    # A pre-existing fixed-name dir (e.g. another launch's) is never reused or written
+    (work / "local_bundle_snapshot").mkdir(parents=True)
+    (work / "local_bundle_snapshot" / "other_launch.txt").write_text("other", encoding="utf-8")
+    dirs = []
+    for i in range(2):  # two launches sharing one WORK_ROOT
+        r = _run_launcher(sb, WORK_ROOT=str(work), SLURM_JOB_ID=str(7400 + i), MAX_EPISODES="2", GCS_BUNDLE_URI="",
+                          LOCAL_BUNDLE_DIR=str(plain))
+        assert r.returncode == 0, f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-3000:]}\nSTDERR:\n{r.stderr[-3000:]}"
+        d = _snapshot_dir(r.stdout, work)
+        assert (d / "policy_weights.safetensors").read_bytes() == (plain / "policy_weights.safetensors").read_bytes()
+        dirs.append(d)
+    assert dirs[0] != dirs[1]
+    assert sorted(p.name for p in (work / "local_bundle_snapshot").iterdir()) == ["other_launch.txt"]
+
+
+def test_gcs_ls_r_parsers_skip_only_directory_headers_and_keep_objects_ending_in_colon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audit-7d P1: all three `gcloud storage ls -r` parsers skip only `^gs://.*/:$` directory headers; a stale object
+    named `tokenizer/stale:` is a real object, so the remote set check sees it and refuses READY."""
+    from train_nav_vla import _gcloud_ls_objects
+
+    fk = _fake_gcloud(tmp_path / "gcs_py", monkeypatch)
+    pre = fk["root"] / "fakebkt" / "lsrun"
+    (pre / "tokenizer").mkdir(parents=True)
+    (pre / "a.json").write_text("{}", encoding="utf-8")
+    (pre / "tokenizer" / "stale:").write_text("x", encoding="utf-8")
+    (pre / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+    ok, rels, err = _gcloud_ls_objects("gs://fakebkt/lsrun", 60.0)
+    assert ok and err == "" and rels == ["a.json", "tokenizer/stale:", "tokenizer/vocab.json"], (ok, rels, err)
+    raw = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "gcs_py" / "fake_gcloud.py"), "storage", "ls", "-r",
+                          "gs://fakebkt/lsrun/"], capture_output=True, text=True, env=os.environ.copy()).stdout
+    assert "gs://fakebkt/lsrun/tokenizer/:" in raw.splitlines() and "gs://fakebkt/lsrun/tokenizer/stale:" in raw.splitlines()
+    # Both training launchers' end-of-run publish: a stale `tokenizer/stale:` object fails closed (WRITING stays)
+    for sh in ("orchard_train_nav_vla.sh", "orchard_nav_s2_launch.sh"):
+        fk = _fake_gcloud(tmp_path / f"gcs_{sh}", monkeypatch)
+        fakebin = tmp_path / f"bin_{sh}"
+        fakebin.mkdir()
+        (fakebin / "gcloud").write_text(f'#!/usr/bin/env bash\nexec {os.environ["GCLOUD_BIN"]} "$@"\n', encoding="utf-8")
+        (fakebin / "gcloud").chmod(0o755)
+        run = "gs://fakebkt/colonrun"
+        r = _launcher_publish_best(sh, _tiny_ready_bundle(tmp_path / f"old_{sh}", 250), f"{run}/best_bundle", fakebin)
+        assert r.returncode == 0, r.stderr[-2000:]
+        remote = fk["root"] / "fakebkt/colonrun/best_bundle"
+        (remote / "tokenizer" / "stale:").write_text("x", encoding="utf-8")
+        newer = _tiny_ready_bundle(tmp_path / f"newer_{sh}", 500)
+        r = _launcher_publish_best(sh, newer, f"{run}/best_bundle", fakebin)
+        assert r.returncode != 0 and "extra=['tokenizer/stale:']" in r.stderr, (sh, r.stderr[-2000:])
+        assert json.loads((remote / BEST_BUNDLE_READY_NAME).read_text())["status"] == "WRITING"
+        # Without the stale object, the same headers-only listing publishes READY
+        os.replace(remote / "tokenizer" / "stale:", tmp_path / f"aside_{sh}")
+        assert _launcher_publish_best(sh, newer, f"{run}/best_bundle", fakebin).returncode == 0
+        assert verify_best_bundle_ready(remote)["step"] == 500
+
+
+def test_merge_refuses_non_bool_suppress_stop_and_uses_threshold_rule(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """Audit-7d P1: `suppress_stop` / `uses_threshold_rule` must be real bools; numeric 0/1 or strings never skip the
+    effective-rule validation (one shard or identical shards)."""
+    from test_nav_eval_orchard import _shard_all
+
+    P = evm.worker_ready_stop_rule_problems
+    base = {"stop_decision_mode": "rem_dist", "suppress_stop": False, "uses_threshold_rule": True, "stop_threshold": 0.5,
+            "stop_rem_dist_m": 1.0}
+    w = lambda **kw: [{"worker_idx": 0, "worker_ready": {**base, **kw}}]  # noqa: E731
+    assert P(w()) == []
+    for bad in (0, 1, 0.0, "false", "False", "0"):
+        probs = P(w(suppress_stop=bad, uses_threshold_rule=False, stop_rem_dist_m=None))
+        assert any("suppress_stop=" in x and "must be a bool" in x for x in probs), (bad, probs)
+        assert any("uses_threshold_rule=" in x and "must be a bool" in x for x in P(w(uses_threshold_rule=bad))), bad
+    for n in (1, 2):
+        out = fake["tmp"] / f"boolrule{n}"
+        _shard_all(fake, out, n)
+        for i in range(n):
+            m = json.loads((out / f"w{i}_meta.json").read_text())
+            m["worker_ready"].update(stop_decision_mode="rem_dist", suppress_stop=0, uses_threshold_rule=False, stop_rem_dist_m=None)
+            (out / f"w{i}_meta.json").write_text(json.dumps(m) + "\n", encoding="utf-8")
+        r = _run_eval(fake, out, "--merge-only", "--num-workers", str(n), check=False)
+        assert r.returncode != 0 and "MERGE_FAILED" in r.stderr and "suppress_stop=0" in r.stderr and "must be a bool" in r.stderr, r.stderr[-2000:]
+        assert not (out / "summary.json").exists()
+
+
+def test_eval_launcher_pointer_fields_are_newline_delimited_and_space_safe(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """Audit-7d P2: the pointer resolver emits one field per line and the launcher reads them with `IFS= read -r`, so a
+    run prefix with spaces keeps every pinned hash in place; a newline inside a pointer field exits 4."""
+    src = (WORK_DIR / "orchard_eval_nav_launch.sh").read_text(encoding="utf-8")
+    assert "IFS= read -r GCS_BUNDLE_URI" in src and "read -r GCS_BUNDLE_URI EXPECT_WEIGHTS_SHA256" not in src
+    sb = _launcher_sandbox(fake)
+    gcs = sb["gcs"]  # type: ignore[assignment]
+    run_rel = "bkt/nav e2e space/nav_e2e_N0_fake_v4_k2500_j12"
+    snap = _eval_best_bundle(gcs / run_rel / "best_snapshots" / "step_250_0123abcd4567", 250)  # type: ignore[operator]
+    ready_raw = (snap / BEST_BUNDLE_READY_NAME).read_bytes()
+    marker = json.loads(ready_raw)
+    ptr = {"schema": "nav_best_bundle_pointer_v2", "status": "READY", "step": 250, "attempt_uid": "0123abcd4567",
+           "gcs_uri": f"gs://{run_rel}/best_snapshots/step_250_0123abcd4567", "weights_file": marker["weights_file"],
+           "weights_sha256": marker["weights_sha256"], "ready_sha256": hashlib.sha256(ready_raw).hexdigest(),
+           "val_composite_score": 0.5}
+    ptr_path = gcs / run_rel / "best_bundle_pointer.json"  # type: ignore[operator]
+    ptr_path.write_text(json.dumps(ptr), encoding="utf-8")
+    n_run = [0]
+
+    def _launch() -> subprocess.CompletedProcess:
+        n_run[0] += 1
+        return _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / f"work7d_ptr{n_run[0]}"), SLURM_JOB_ID=str(7500 + n_run[0]),
+                             MAX_EPISODES="2", GCS_BUNDLE_URI=f"gs://{run_rel}/best_bundle_pointer.json")
+
+    r = _launch()
+    assert r.returncode == 0, f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-3000:]}\nSTDERR:\n{r.stderr[-3000:]}"
+    assert (f"[bundle] pointer -> gs://{run_rel}/best_snapshots/step_250_0123abcd4567 (step 250, policy_weights.safetensors "
+            f"sha256 {marker['weights_sha256']})") in r.stdout
+    assert "[bundle] BEST_BUNDLE_READY verified: step=250" in r.stdout
+    for upd in ({"gcs_uri": f"gs://{run_rel}/best_snapshots/step_250_0123abcd4567\nx"},
+                {"weights_file": "policy_weights.safetensors\n" + "0" * 64}):
+        ptr_path.write_text(json.dumps({**ptr, **upd}), encoding="utf-8")
+        r = _launch()
+        assert r.returncode == 4 and "not a valid READY pointer" in r.stderr and "contains a newline" in r.stderr, (upd, r.stderr[-2000:])
+
+
+def test_stop_rem_dist_zero_fails_fast_in_launcher_evaluator_and_worker(fake: Dict[str, Path]) -> None:  # noqa: F811
+    """Audit-7d P2: an unsuppressed `rem_dist` / `prob_or_rem_dist` rule with radius <= 0 (or non-finite) is refused at
+    launcher startup, evaluator argument parsing and worker startup, never only at merge."""
+    from nav_policy_worker import apply_stop_overrides
+
+    # Worker: overrides and the bundle's own radius
+    for mode in ("rem_dist", "prob_or_rem_dist"):
+        for bad in (0.0, float("inf")):
+            cfg = NavPolicyConfig(factorized_stop_head=True, use_rem_dist_head=True)
+            with pytest.raises(ValueError, match="stop.rem.dist.m"):
+                apply_stop_overrides(cfg, stop_rem_dist_m=bad, stop_decision_mode=mode)
+        cfg = NavPolicyConfig(factorized_stop_head=True, use_rem_dist_head=True, stop_decision_mode=mode, stop_rem_dist_m=0.0)
+        with pytest.raises(ValueError, match="finite stop_rem_dist_m > 0"):
+            apply_stop_overrides(cfg)
+        cfg = NavPolicyConfig(factorized_stop_head=True, use_rem_dist_head=True)  # suppressed STOP: radius unused
+        assert apply_stop_overrides(cfg, stop_rem_dist_m=0.0, stop_decision_mode=mode, suppress_stop=True)["suppress_stop"] is True
+    cfg = NavPolicyConfig(factorized_stop_head=True, use_rem_dist_head=True)  # `prob` never reads the radius
+    assert apply_stop_overrides(cfg, stop_rem_dist_m=0.0, stop_decision_mode="prob")["stop_decision_mode"] == "prob"
+    # Evaluator: argparse error (exit 2) before any worker or Habitat start
+    out = fake["tmp"] / "remzero_eval"
+    r = _run_eval(fake, out, "--stop-decision-mode", "rem_dist", "--stop-rem-dist-m", "0", check=False)
+    assert r.returncode == 2 and "needs a finite --stop-rem-dist-m > 0" in r.stderr, r.stderr[-2000:]
+    assert not (out / "w0_meta.json").exists()
+    # Launcher: exit 2 at startup (no bundle pull, no worker)
+    sb = _launcher_sandbox(fake)
+    for i, (mode, rad) in enumerate((("rem_dist", "0"), ("prob_or_rem_dist", "0.0"), ("rem_dist", "1e999"))):
+        (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+        r = _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / f"work7d_rz{i}"), SLURM_JOB_ID=str(7600 + i), MAX_EPISODES="2",
+                          STOP_DECISION_MODE=mode, STOP_REM_DIST_M=rad)
+        assert r.returncode == 2 and "needs a finite STOP_REM_DIST_M > 0" in r.stderr, (mode, rad, r.stderr[-2000:])
+        assert "final_bundle" not in (sb["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
+    assert not fake["log"].is_file() or "WORKER_START" not in fake["log"].read_text()
+
+
+def test_spatial_v2_model_config_only_calibration_persists_and_reloads_explicit(tmp_path: Path) -> None:
+    """Audit-7d P2: a Spatial-V2 bundle WITHOUT nav_bridge_config.json records the calibrated threshold's provenance in
+    model_config.json (`stop_threshold_explicit=True`) and cold reload reads it back; untouched bundles reload False."""
+    import shutil as _sh  # copytree only (no deletion)
+    from spatial_v2.train_stage2 import export_consolidated_bundle
+    from spatial_v2_nav_bridge import SpatialV2NavConfig, SpatialV2NavPolicy, is_spatial_v2_bundle, update_bundle_stop_threshold
+    from test_nav_s2_bridge import _build_qa_sealed_tiny_s2
+
+    sealed = tmp_path / "qa_sealed"
+    export_consolidated_bundle(sealed, _build_qa_sealed_tiny_s2(seed=773), is_dist=False, sharding="none", rank=0)
+    cfg = SpatialV2NavConfig(arm_name="V2_7D", image_size=64, history_frames=8, history_mode="hybrid_4g4r",
+                             stop_threshold=0.5, action_exit_layer=24, fast_deltanet_backend="reference", tiny=True)
+    pol, _ = SpatialV2NavPolicy.from_sealed_bundle(sealed, cfg=cfg, device="cpu", param_dtype=torch.float32,
+                                                   init_spatial_gate=0.1, offline=True)
+    full = tmp_path / "s2_full"
+    pol.export_consolidated_bundle(full, is_dist=False, sharding="none", rank=0, optimizer_steps=0)
+    nob = tmp_path / "s2_no_bridge"
+    _sh.copytree(str(full), str(nob), ignore=_sh.ignore_patterns("nav_bridge_config.json"))
+    assert not (nob / "nav_bridge_config.json").exists() and is_spatial_v2_bundle(nob)
+
+    def _load(b: Path):
+        return SpatialV2NavPolicy.load_bundle(b, device="cpu", param_dtype=torch.float32, allow_untrained_nav_head=True)
+
+    p0, m0 = _load(nob)
+    assert p0.cfg.stop_threshold_explicit is False and m0["bridge_config"]["stop_threshold_explicit"] is False
+    assert update_bundle_stop_threshold(nob, 0.42) == nob / "model_config.json"
+    mc = json.loads((nob / "model_config.json").read_text(encoding="utf-8"))
+    assert mc["stop_threshold_explicit"] is True and abs(mc["nav_v1_cfg"]["stop_threshold"] - 0.42) < 1e-9
+    p1, m1 = _load(nob)
+    assert p1.cfg.stop_threshold_explicit is True and m1["bridge_config"]["stop_threshold_explicit"] is True
+    assert abs(p1.cfg.stop_threshold - 0.42) < 1e-9
+    # Only a real JSON `true` counts
+    (nob / "model_config.json").write_text(json.dumps({**mc, "stop_threshold_explicit": 1}, indent=2) + "\n", encoding="utf-8")
+    assert _load(nob)[0].cfg.stop_threshold_explicit is False
+    # A bundle WITH nav_bridge_config.json keeps both files in agreement
+    assert update_bundle_stop_threshold(full, 0.37) == full / "nav_bridge_config.json"
+    assert json.loads((full / "model_config.json").read_text(encoding="utf-8"))["stop_threshold_explicit"] is True
+    p2, _ = _load(full)
+    assert p2.cfg.stop_threshold_explicit is True and abs(p2.cfg.stop_threshold - 0.37) < 1e-9
