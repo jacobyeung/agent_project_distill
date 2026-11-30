@@ -21,6 +21,7 @@ import argparse
 import collections
 import glob
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -651,6 +652,38 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
 # ---------------------------------------------------------------------------
 
 
+def _resolve_libero_module_file(libero_mod: Any, benchmark_mod: Any = None) -> str:
+    """Return a filesystem anchor for the imported `libero` package.
+
+    LIBERO-master and LIBERO-plus-main ship top-level `libero/` as a PEP-420 namespace package (no `__init__.py`), so
+    `libero.__file__` is None. Fallback order: `libero.__file__`, `libero.libero.__file__`, `benchmark.__file__`,
+    then the first `libero.__path__` entry (a directory). Fails closed when every candidate is None.
+    """
+    mod_file = getattr(libero_mod, "__file__", None)
+    if mod_file:
+        return str(mod_file)
+    inner = getattr(libero_mod, "libero", None)
+    if inner is None:
+        try:
+            inner = importlib.import_module(f"{libero_mod.__name__}.libero")
+        except ImportError:
+            inner = None
+    inner_file = getattr(inner, "__file__", None) if inner is not None else None
+    if inner_file:
+        return str(inner_file)
+    bench_file = getattr(benchmark_mod, "__file__", None) if benchmark_mod is not None else None
+    if bench_file:
+        return str(bench_file)
+    ns_path = list(getattr(libero_mod, "__path__", None) or [])
+    if ns_path and ns_path[0]:
+        return str(ns_path[0])
+    raise RuntimeError(
+        f"Cannot locate the imported libero package {getattr(libero_mod, '__name__', libero_mod)!r}: __file__, "
+        "libero.libero.__file__, benchmark.__file__ and __path__ are all empty — verify PYTHONPATH points to "
+        "LIBERO-master or LIBERO-plus-main!"
+    )
+
+
 def verify_libero_installation_binding(
     *,
     cell_spec: str,
@@ -674,8 +707,14 @@ def verify_libero_installation_binding(
         or `len(task_ids) != 376` when `limit_tasks == 0`, or missing LIBERO-Plus marker).
       - `--expected-libero-root` is provided and does not contain the imported `libero` package.
     """
+    if libero_module_file is None or str(libero_module_file).strip() == "":
+        raise RuntimeError(
+            f"LIBERO binding for {cell_spec!r}: libero_module_file is empty (namespace package without a resolved "
+            "anchor) — resolve it with _resolve_libero_module_file()!"
+        )
     mod_file = Path(libero_module_file).resolve()
-    pkg_root = mod_file.parent
+    # A module file (`.../__init__.py`) anchors its parent directory; a namespace `__path__` entry is the directory.
+    pkg_root = mod_file if mod_file.is_dir() else mod_file.parent
     bddl_root = Path(bddl_files_root).resolve()
     init_root = Path(init_states_root).resolve()
     tid_list = [int(t) for t in task_ids]
@@ -694,9 +733,16 @@ def verify_libero_installation_binding(
             ) from exc
 
     path_hint = f"{pkg_root} {bddl_root}".lower()
-    has_plus_tc = (pkg_root / "libero" / "benchmark" / "task_classification.json").is_file() or (
-        pkg_root / "benchmark" / "task_classification.json"
-    ).is_file()
+    # pkg_root is `<root>/libero` (top-level file or namespace dir), `<root>/libero/libero` (libero.libero.__file__)
+    # or `<root>/libero/libero/benchmark` (benchmark.__file__); task_classification.json lives in libero/libero/benchmark.
+    has_plus_tc = any(
+        p.is_file()
+        for p in (
+            pkg_root / "libero" / "benchmark" / "task_classification.json",
+            pkg_root / "benchmark" / "task_classification.json",
+            pkg_root / "task_classification.json",
+        )
+    )
 
     if is_plus_camera:
         if not tid_list:
@@ -1002,7 +1048,7 @@ def run_libero_cell(
         suite_n_tasks=int(suite.n_tasks),
         task_ids=task_ids,
         trials=trials,
-        libero_module_file=libero.__file__,
+        libero_module_file=_resolve_libero_module_file(libero, benchmark),
         bddl_files_root=get_libero_path("bddl_files"),
         init_states_root=get_libero_path("init_states"),
         limit_tasks=limit_tasks,

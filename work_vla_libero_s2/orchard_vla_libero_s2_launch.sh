@@ -251,6 +251,10 @@ orch_gl_default() {  # kit vl_env.sh sim_env: MUJOCO_GL from st/gl (whitespace s
   echo "${g:-egl}"
 }
 EVAL_HOME="${WORK_ROOT}/fake_home"  # robosuite/LIBERO/NVIDIA GL never touch the real ~/ (.libero, .cache, .nv)
+# kit/shims/sitecustomize.py redirects robosuite's FileHandler('/tmp/robosuite.log') to ${VLA_LOG_DIR}/robosuite.log
+# and falls back to a /scratch path that Orchard nodes lack; pin it to node-local WORK_ROOT before any eval import.
+export VLA_LOG_DIR="${VLA_LOG_DIR:-${WORK_ROOT}/logs}"
+mkdir -p "${VLA_LOG_DIR}"
 EVAL_CLIENT_PYTHONPATH="${PYTHONPATH}"
 # Interpreter identity = canonical parent dir + basename. Never follow the final python symlink: PEP-405 venvs
 # (e_lb/bin/python, e_sv/bin/python) symlink to the same base python3.10, yet each loads its own site-packages.
@@ -499,6 +503,9 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   export MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa"
   export __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nv_glcache"
   export PYTHONNOUSERSITE=1
+  # kit vl_env.sh:6: LIBERO's suite.get_task_init_states() torch.load()s numpy pickles, which torch 2.6 rejects by
+  # default (weights_only=True); the init_states files come from the pinned LIBERO trees.
+  export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
   mkdir -p "${MESA_SHADER_CACHE_DIR}" "${__GL_SHADER_DISK_CACHE_PATH}" "${EVAL_HOME}"
 
   COMMON_EVAL_ARGS=(

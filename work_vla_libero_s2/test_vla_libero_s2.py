@@ -1641,7 +1641,8 @@ exit 0
 
 
 def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool, env_over: Optional[Dict[str, str]] = None,
-                            env_drop: Tuple[str, ...] = (), py_lb_body: Optional[str] = None, st_gl: Optional[str] = None):
+                            env_drop: Tuple[str, ...] = (), py_lb_body: Optional[str] = None, st_gl: Optional[str] = None,
+                            kit_shim_files: Optional[Dict[str, str]] = None):
     import subprocess
 
     fake = tmp_path / "fake"
@@ -1669,6 +1670,8 @@ def _run_eval_only_launcher(tmp_path: Path, *, with_plus_ids: bool, env_over: Op
         (proj / "cfg" / kind).mkdir(parents=True)
         (proj / "cfg" / kind / "config.yaml").write_text(f"bddl_files: /x/{kind}/bddl\ninit_states: /x/{kind}/init\n")
     (proj / "kit" / "shims").mkdir(parents=True)
+    for name, body in (kit_shim_files or {}).items():
+        (proj / "kit" / "shims" / name).write_text(body)
     if st_gl is not None:
         (proj / "st").mkdir(parents=True)
         (proj / "st" / "gl").write_text(st_gl)
@@ -1889,3 +1892,284 @@ def test_orchard_launcher_split_env_when_venv_pythons_symlink_same_base(tmp_path
     assert "SPLIT_EVAL_ENV=0" in res.stdout, res.stdout[-3000:]
     log2 = shared2.read_text()
     assert "eval client OK" not in log2 and "--policy-python" not in log2, log2
+
+
+# ---------------------------------------------------------------------------
+# Orchard JOB 177435: kit/shims/sitecustomize.py redirects /tmp/robosuite.log to ${VLA_LOG_DIR}, whose fallback
+# (/scratch/...) does not exist on Orchard, so `import robosuite` failed whenever VLA_LOG_DIR was unset.
+# ---------------------------------------------------------------------------
+
+# Orchard's 9-line kit/shims/sitecustomize.py, verbatim except the fallback, which points at a path that must not exist.
+_ORCHARD_SHIM_SITECUSTOMIZE = '''# robosuite 1.4.0 hardcodes /tmp/robosuite.log, which another user owns on this shared node: redirect it.
+import logging, os
+_Orig = logging.FileHandler
+class _FH(_Orig):
+    def __init__(self, filename, *a, **k):
+        if str(filename) == "/tmp/robosuite.log":
+            filename = os.path.join(os.environ.get("VLA_LOG_DIR", "@FALLBACK@"), "robosuite.log")
+        super().__init__(filename, *a, **k)
+logging.FileHandler = _FH
+'''
+
+# Stub robosuite: like robosuite 1.4.0's log_utils it opens FileHandler('/tmp/robosuite.log') at import time. It refuses
+# to open the real /tmp file when the shim is not active, so a missing shim fails loudly instead of writing to /tmp.
+_STUB_ROBOSUITE = '''import logging, os
+__version__ = "1.4.0+stub"
+if logging.FileHandler.__name__ != "_FH":
+    raise ImportError("kit/shims/sitecustomize.py was not loaded: FileHandler is not the shim")
+_fh = logging.FileHandler("/tmp/robosuite.log")
+_log = logging.getLogger("robosuite_stub")
+_log.addHandler(_fh)
+_log.warning("stub robosuite import pid=%d tag=%s", os.getpid(), os.environ.get("STUB_ROBOSUITE_TAG", "?"))
+_fh.flush()
+LOG_FILE = _fh.baseFilename
+'''
+
+# Fake e_lb python: logs argv/env, then runs the REAL interpreter with stub mujoco/robosuite/bddl appended to PYTHONPATH
+# (kit/shims stays first, so site imports the shim). eval_spatial_v2_libero.py is replaced by a driver that imports
+# robosuite under the same env and writes eval_summary.json; the preflight `-c` script runs unchanged.
+_SHIM_LB_PY = r"""#!/usr/bin/env bash
+{ echo "ARGV $*"; echo "ENV PYTHONPATH=${PYTHONPATH:-} HOME=${HOME} VLA_LOG_DIR=${VLA_LOG_DIR-<unset>}"; } >> "${FAKE_PY_LOG}"
+export PYTHONPATH="${PYTHONPATH:-}:${STUB_MODS}"
+for a in "$@"; do
+  case "${a}" in
+    *eval_spatial_v2_libero.py)
+      exec "${REAL_PY}" -B -c '
+import json, os, sys
+os.environ["STUB_ROBOSUITE_TAG"] = "eval"
+import robosuite
+out = sys.argv[sys.argv.index("--out-dir") + 1]
+os.makedirs(out, exist_ok=True)
+json.dump({"cells": {}, "robosuite_log": robosuite.LOG_FILE}, open(os.path.join(out, "eval_summary.json"), "w"))
+print("[stub-eval] robosuite log ->", robosuite.LOG_FILE)
+' "$@" ;;
+  esac
+done
+STUB_ROBOSUITE_TAG=preflight exec "${REAL_PY}" "$@"
+"""
+
+
+def test_orchard_launcher_exports_vla_log_dir_for_kit_shim_robosuite_log(tmp_path: Path):
+    """VLA_LOG_DIR unset: the launcher exports ${WORK_ROOT}/logs, creates it, and preflight + both eval cells import
+    robosuite through the real kit shim without touching the shim's non-existent fallback (JOB 177435)."""
+    stubs = tmp_path / "stub_mods"
+    (stubs / "robosuite").mkdir(parents=True)
+    (stubs / "robosuite" / "__init__.py").write_text(_STUB_ROBOSUITE)
+    (stubs / "mujoco.py").write_text('__version__ = "3.1.0+stub"\n')
+    (stubs / "bddl.py").write_text('__version__ = "1.0.1+stub"\n')
+    fallback = tmp_path / "nonexistent_scratch" / "jjyeung" / "vla_env" / "logs"
+    shim = _ORCHARD_SHIM_SITECUSTOMIZE.replace("@FALLBACK@", str(fallback))
+    assert len(shim.splitlines()) == 9
+    common = dict(with_plus_ids=True, py_lb_body=_SHIM_LB_PY, kit_shim_files={"sitecustomize.py": shim})
+    base_env = {"REAL_PY": sys.executable, "STUB_MODS": str(stubs)}
+
+    # 1. VLA_LOG_DIR unset (Orchard's sbatch env): the default lands inside WORK_ROOT.
+    res, work, f = _run_eval_only_launcher(tmp_path / "unset", env_over=base_env, env_drop=("VLA_LOG_DIR",), **common)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    log_dir = work / "logs"
+    assert log_dir.is_dir() and not fallback.exists() and not fallback.parent.parent.parent.exists()
+    assert "[preflight] eval client OK" in res.stdout and "robosuite=1.4.0+stub" in res.stdout, res.stdout[-3000:]
+    pylog = f["py_log"].read_text().splitlines()
+    lb_envs = [e for e in pylog if e.startswith("ENV ") and "VLA_LOG_DIR=" in e]  # only the fake e_lb logs VLA_LOG_DIR
+    assert len(lb_envs) == 3, pylog  # 1 preflight + 2 eval cells
+    assert all(e.endswith(f"VLA_LOG_DIR={log_dir}") and f"{f['proj']}/kit/shims" in e for e in lb_envs), lb_envs
+    rlog = (log_dir / "robosuite.log").read_text()
+    assert rlog.count("stub robosuite import") == 3, rlog
+    assert rlog.count("tag=preflight") == 1 and rlog.count("tag=eval") == 2, rlog
+    summary = json.loads((f["gcs"] / "bkt" / "out" / "evalonly_test" / "eval" / "eval_summary.json").read_text())
+    assert summary["robosuite_log"] == str(log_dir / "robosuite.log")
+
+    # 2. An explicit VLA_LOG_DIR is honored (and created) instead of the WORK_ROOT default.
+    custom = tmp_path / "custom_logs" / "nested"
+    res, work, f = _run_eval_only_launcher(tmp_path / "set", env_over={**base_env, "VLA_LOG_DIR": str(custom)}, **common)
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    assert (custom / "robosuite.log").read_text().count("stub robosuite import") == 3
+    assert not (work / "logs" / "robosuite.log").exists() and not fallback.exists()
+
+
+# ---------------------------------------------------------------------------
+# Orchard JOB 177436: LIBERO-master and LIBERO-plus-main ship top-level libero/ as a PEP-420 namespace package
+# (only libero/libero/__init__.py), so libero.__file__ is None; torch 2.6 rejects LIBERO's init_states pickles unless
+# TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 (kit/vl_env.sh:6).
+# ---------------------------------------------------------------------------
+
+
+def _make_namespace_libero_tree(root: Path, *, plus: bool) -> Path:
+    """Orchard layout: <root>/libero/ has NO __init__.py; <root>/libero/libero/{__init__.py, benchmark/, ...}."""
+    inner = root / "libero" / "libero"
+    for d in ("benchmark", "bddl_files", "init_states"):
+        (inner / d).mkdir(parents=True, exist_ok=True)
+    (inner / "__init__.py").write_text("", encoding="utf-8")
+    (inner / "benchmark" / "__init__.py").write_text("", encoding="utf-8")
+    if plus:
+        (inner / "benchmark" / "task_classification.json").write_text("{}", encoding="utf-8")
+    assert not (root / "libero" / "__init__.py").exists()
+    return root
+
+
+_NS_BINDING_DRIVER = r"""
+import json, sys
+code_dir, cell, n_tasks, task_ids, trials, expected = sys.argv[1], sys.argv[2], int(sys.argv[3]), json.loads(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
+sys.path.append(code_dir)  # the LIBERO tree(s) come first through PYTHONPATH, as in the launcher
+import libero
+from libero.libero import benchmark
+import eval_spatial_v2_libero as e
+out = {"libero_file": libero.__file__, "ns_path": [str(p) for p in libero.__path__],
+       "inner_file": libero.libero.__file__}
+anchor = e._resolve_libero_module_file(libero, benchmark)
+out["anchor"] = anchor
+inner = libero.libero.__file__.rsplit("/", 1)[0]
+try:
+    r = e.verify_libero_installation_binding(
+        cell_spec=cell, suite_name="libero_spatial", is_plus_camera=cell.startswith("plus_camera:"),
+        suite_n_tasks=n_tasks, task_ids=task_ids, trials=trials, libero_module_file=anchor,
+        bddl_files_root=inner + "/bddl_files", init_states_root=inner + "/init_states",
+        expected_libero_root=expected or None)
+    out["receipt"] = {k: r[k] for k in ("installation_kind", "libero_pkg_root", "has_task_classification_json",
+                                         "total_planned_episodes")}
+except RuntimeError as exc:
+    out["error"] = str(exc)
+print("NSJSON" + json.dumps(out))
+"""
+
+
+def _run_ns_binding(pythonpath: str, cell: str, n_tasks: int, task_ids, trials: int, expected: str = "") -> dict:
+    import subprocess
+
+    res = subprocess.run(
+        [sys.executable, "-B", "-c", _NS_BINDING_DRIVER, str(THIS_DIR), cell, str(n_tasks), json.dumps(list(task_ids)),
+         str(trials), expected],
+        capture_output=True, text=True, check=False, env={**os.environ, "PYTHONPATH": pythonpath}, timeout=300,
+    )
+    lines = [ln for ln in res.stdout.splitlines() if ln.startswith("NSJSON")]
+    assert res.returncode == 0 and lines, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    return json.loads(lines[-1][len("NSJSON"):])
+
+
+def test_libero_namespace_package_binding_master_and_plus_fail_closed(tmp_path: Path):
+    """PEP-420 `libero` (__file__=None) binds LIBERO-master and LIBERO-plus-main by real import; cross-binding fails."""
+    master = _make_namespace_libero_tree(tmp_path / "LIBERO-master", plus=False)
+    plus = _make_namespace_libero_tree(tmp_path / "LIBERO-plus-main", plus=True)
+    cam_ids = list(range(100, 476))
+
+    # 1. Ordinary LIBERO-master cell, real namespace import.
+    r = _run_ns_binding(str(master), "libero_spatial:50", 10, range(10), 50, str(master))
+    assert r["libero_file"] is None and r["ns_path"] == [str(master / "libero")]
+    assert r["anchor"] == str(master / "libero" / "libero" / "__init__.py")
+    assert "error" not in r, r
+    assert r["receipt"]["installation_kind"] == "libero_master" and r["receipt"]["total_planned_episodes"] == 500
+    assert r["receipt"]["libero_pkg_root"] == str((master / "libero" / "libero").resolve())
+    assert r["receipt"]["has_task_classification_json"] is False
+
+    # 2. LIBERO-Plus +Cam cell: task_classification.json found at <libero/libero>/benchmark/.
+    r = _run_ns_binding(str(plus), "plus_camera:libero_spatial", 2400, cam_ids, 1, str(plus))
+    assert r["libero_file"] is None and "error" not in r, r
+    assert r["receipt"]["installation_kind"] == "libero_plus" and r["receipt"]["total_planned_episodes"] == 376
+    assert r["receipt"]["has_task_classification_json"] is True
+
+    # 3. Cross-binding fails closed.
+    r = _run_ns_binding(str(plus), "libero_spatial:50", 2400, range(2400), 50)  # ordinary cell -> LIBERO-plus-main
+    assert "accidentally imported LIBERO-Plus" in r.get("error", ""), r
+    r = _run_ns_binding(str(master), "plus_camera:libero_spatial", 10, cam_ids, 1)  # +Cam cell -> LIBERO-master
+    assert "binding error" in r.get("error", ""), r
+    r = _run_ns_binding(str(master), "libero_spatial:50", 10, range(10), 50, str(plus))  # wrong expected root
+    assert "NOT inside expected root" in r.get("error", ""), r
+    r = _run_ns_binding(str(plus), "plus_camera:libero_spatial", 2400, cam_ids, 1, str(master))
+    assert "NOT inside expected root" in r.get("error", ""), r
+    # A +Cam-sized suite without task_classification.json or a "plus" path marker still fails closed.
+    other = _make_namespace_libero_tree(tmp_path / "LIBERO-other", plus=False)
+    r = _run_ns_binding(str(other), "plus_camera:libero_spatial", 2400, cam_ids, 1)
+    assert "lacks both" in r.get("error", ""), r
+
+    # 4. Both trees on sys.path merge into one namespace; the anchor follows libero.libero, i.e. the FIRST tree.
+    r = _run_ns_binding(f"{plus}:{master}", "plus_camera:libero_spatial", 2400, cam_ids, 1, str(plus))
+    assert r["ns_path"] == [str(plus / "libero"), str(master / "libero")]
+    assert r["anchor"].startswith(str(plus)) and "error" not in r, r
+    r = _run_ns_binding(f"{plus}:{master}", "libero_spatial:50", 10, range(10), 50, str(master))
+    assert "NOT inside expected root" in r.get("error", ""), r
+
+
+def test_resolve_libero_module_file_fallback_chain_and_dir_anchor(tmp_path: Path):
+    import types
+
+    plus = _make_namespace_libero_tree(tmp_path / "LIBERO-plus-main", plus=True)
+    inner = plus / "libero" / "libero"
+    bench_file = str(inner / "benchmark" / "__init__.py")
+
+    reg = types.SimpleNamespace(__name__="libero", __file__="/x/libero/__init__.py")
+    assert eval_mod._resolve_libero_module_file(reg) == "/x/libero/__init__.py"
+    ns_inner = types.SimpleNamespace(__name__="libero", __file__=None, __path__=[str(plus / "libero")],
+                                     libero=types.SimpleNamespace(__file__=str(inner / "__init__.py")))
+    assert eval_mod._resolve_libero_module_file(ns_inner) == str(inner / "__init__.py")
+    # `libero.libero` not importable under this name -> benchmark.__file__, then the first __path__ entry.
+    ns_bad = dict(__name__="libero_ns_fixture_missing", __file__=None, __path__=[str(plus / "libero")])
+    assert eval_mod._resolve_libero_module_file(types.SimpleNamespace(**ns_bad),
+                                                types.SimpleNamespace(__file__=bench_file)) == bench_file
+    assert eval_mod._resolve_libero_module_file(types.SimpleNamespace(**ns_bad)) == str(plus / "libero")
+    with pytest.raises(RuntimeError, match="Cannot locate the imported libero package"):
+        eval_mod._resolve_libero_module_file(types.SimpleNamespace(__name__="libero_ns_fixture_missing", __file__=None,
+                                                                   __path__=[]), types.SimpleNamespace(__file__=None))
+    with pytest.raises(RuntimeError, match="libero_module_file is empty"):
+        eval_mod.verify_libero_installation_binding(
+            cell_spec="libero_spatial:50", suite_name="libero_spatial", is_plus_camera=False, suite_n_tasks=10,
+            task_ids=list(range(10)), trials=50, libero_module_file=None, bddl_files_root=inner / "bddl_files",
+            init_states_root=inner / "init_states")
+
+    # Every anchor form (namespace dir, libero.libero file, benchmark file) finds task_classification.json.
+    cam_ids = list(range(100, 476))
+    for anchor in (plus / "libero", inner / "__init__.py", inner / "benchmark" / "__init__.py"):
+        r = eval_mod.verify_libero_installation_binding(
+            cell_spec="plus_camera:libero_spatial", suite_name="libero_spatial", is_plus_camera=True,
+            suite_n_tasks=2400, task_ids=cam_ids, trials=1, libero_module_file=anchor,
+            bddl_files_root=inner / "bddl_files", init_states_root=inner / "init_states", expected_libero_root=plus)
+        assert r["has_task_classification_json"] is True, anchor
+        assert r["libero_pkg_root"] == str(anchor.resolve() if anchor.is_dir() else anchor.resolve().parent)
+
+
+_TORCH_ENV_LB_PY = r"""#!/usr/bin/env bash
+{ echo "ARGV $*"; echo "ENV TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=${TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD-<unset>}"; } >> "${FAKE_PY_LOG}"
+for a in "$@"; do
+  case "${a}" in
+    *eval_spatial_v2_libero.py)
+      # Mirror LIBERO's suite.get_task_init_states(): a bare torch.load of a numpy pickle under the client env.
+      "${REAL_PY}" -B -c 'import sys, torch; a = torch.load(sys.argv[1]); assert a.shape == (3, 9), a.shape; print("[stub-eval] init_states", a.shape)' "${INIT_STATES_FILE}" || exit 7
+      out=""; prev=""
+      for b in "$@"; do [ "${prev}" = "--out-dir" ] && out="${b}"; prev="${b}"; done
+      mkdir -p "${out}"; echo '{"cells": {}}' > "${out}/eval_summary.json"; exit 0 ;;
+  esac
+done
+exit 0
+"""
+
+
+def test_orchard_launcher_exports_torch_force_no_weights_only_load_to_eval_client(tmp_path: Path):
+    """Section 8 exports TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 to every e_lb eval client (kit vl_env.sh:6), so LIBERO's
+    torch.load of numpy init_states pickles works under torch 2.6 (JOB 177436)."""
+    import subprocess
+
+    init_file = tmp_path / "task0.pruned_init"
+    torch.save(np.arange(27, dtype=np.float64).reshape(3, 9), init_file)
+    # Under torch >= 2.6 the same bare torch.load fails without the variable: the failure the export fixes.
+    probe = subprocess.run(
+        [sys.executable, "-B", "-c", "import sys, torch; torch.load(sys.argv[1])", str(init_file)],
+        capture_output=True, text=True, check=False,
+        env={k: v for k, v in os.environ.items() if k != "TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"},
+    )
+    tv = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2])
+    if tv >= (2, 6):
+        assert probe.returncode != 0 and "weights_only" in probe.stderr, probe.stderr[-2000:]
+
+    res, work, f = _run_eval_only_launcher(
+        tmp_path / "run", with_plus_ids=True, py_lb_body=_TORCH_ENV_LB_PY,
+        env_over={"REAL_PY": sys.executable, "INIT_STATES_FILE": str(init_file)},
+        env_drop=("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD",))
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    lines = f["py_log"].read_text().splitlines()
+    eval_envs = [e for a, e in zip(lines, lines[1:]) if a.startswith("ARGV") and "eval_spatial_v2_libero.py" in a]
+    assert len(eval_envs) == 2, lines  # libero_spatial + plus_camera cells
+    assert all(e == "ENV TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1" for e in eval_envs), eval_envs
+    assert res.stdout.count("[stub-eval] init_states (3, 9)") == 2, res.stdout[-3000:]
+    launcher = (THIS_DIR / "orchard_vla_libero_s2_launch.sh").read_text()
+    sec8 = launcher[launcher.index("# 8. Closed-loop pose-free evaluation"):]
+    assert sec8.index('export MESA_SHADER_CACHE_DIR=') < sec8.index("export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1") \
+        < sec8.index("COMMON_EVAL_ARGS=(")
