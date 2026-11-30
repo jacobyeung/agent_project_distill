@@ -17,7 +17,9 @@ other prints are redirected to stderr):
   <- {"ok": true, "action_chunk": [[7] x chunk], "latency_ms": float, "diag": {...}}
   -> {"cmd": "ping"}  <- {"ok": true, "event": "pong"}
   -> {"cmd": "quit"}  <- {"ok": true, "event": "quit"}
-  Any failure -> {"ok": false, "error": "<traceback>"}; the client raises.
+  Any failure -> {"ok": false, "error": "<traceback>", "nonfinite_action_chunk": bool}; the client raises
+  (a NaN/Inf chunk raises `NonFiniteActionChunkError` and counts toward `nonfinite_action_chunks`).
+  `--warmup-calls N` (default 1) runs N untimed dummy forwards before `ready`; `ready["warmup"]` records them.
 """
 from __future__ import annotations
 
@@ -100,6 +102,8 @@ def main() -> None:
     ap.add_argument("--pos-scale-m", type=float, default=None)
     ap.add_argument("--tokenizer-path", type=str, default="")
     ap.add_argument("--no-unmirror-x", action="store_true")
+    ap.add_argument("--warmup-calls", type=int, default=1,
+                    help="Untimed dummy forwards before `ready` (Triton JIT / CUDA init stay out of timed samples)")
     args = ap.parse_args()
 
     proto = _claim_protocol_stdout()
@@ -132,6 +136,7 @@ def main() -> None:
         if policy.model.canonical_contact_conditioning and policy.geo_to_base_mode != "learned_se3":
             raise RuntimeError(f"canonical contact bundle without learned SE(3) aligner: {policy.geo_to_base_mode}")
         chunk_size, action_dim = policy.chunk_shape
+        warmup = policy.warmup(calls=args.warmup_calls)
         try:
             import transformers
 
@@ -161,6 +166,7 @@ def main() -> None:
                 "pose_free_inference": True,
                 "external_tools": 0,
                 "load_s": round(time.time() - t0, 3),
+                "warmup": warmup,
                 **ckpt,
             },
         )
@@ -199,8 +205,9 @@ def main() -> None:
                     "diag": diag,
                 },
             )
-        except Exception:  # noqa: BLE001 - every failure goes back to the client, which fails closed
-            _emit(proto, {"ok": False, "error": traceback.format_exc()})
+        except Exception as exc:  # noqa: BLE001 - every failure goes back to the client, which fails closed
+            _emit(proto, {"ok": False, "error": traceback.format_exc(),
+                          "nonfinite_action_chunk": isinstance(exc, ev.NonFiniteActionChunkError)})
 
 
 if __name__ == "__main__":

@@ -73,6 +73,36 @@ WORKER_SCRIPT = THIS_DIR / "libero_policy_worker.py"
 IPC_PREFIX = "IPC_JSON:"
 
 
+class NonFiniteActionChunkError(RuntimeError):
+    """A predicted action chunk held NaN/Inf. The eval fails closed: the episode is never stepped or recorded."""
+
+
+def check_action_chunk_finite(policy: Any, chunk: np.ndarray, source: str) -> np.ndarray:
+    """Count every predicted chunk on `policy`; a non-finite one bumps `nonfinite_action_chunks`, then raises."""
+    policy.action_chunks_total = int(getattr(policy, "action_chunks_total", 0)) + 1
+    if not bool(np.isfinite(np.asarray(chunk, dtype=np.float64)).all()):
+        policy.nonfinite_action_chunks = int(getattr(policy, "nonfinite_action_chunks", 0)) + 1
+        raise NonFiniteActionChunkError(
+            f"non-finite action chunk from {source} (chunk #{policy.action_chunks_total}, "
+            f"{int((~np.isfinite(np.asarray(chunk, dtype=np.float64))).sum())} non-finite values)"
+        )
+    return chunk
+
+
+def latency_stats(vals: Sequence[float]) -> Dict[str, Any]:
+    """count / mean / p50 / p95 / p99 (ms) over raw per-call samples; None fields when empty."""
+    if len(vals) == 0:
+        return {"count": 0, "mean_ms": None, "p50_ms": None, "p95_ms": None, "p99_ms": None}
+    a = np.asarray(vals, dtype=np.float64)
+    return {
+        "count": int(a.size),
+        "mean_ms": round(float(a.mean()), 3),
+        "p50_ms": round(float(np.percentile(a, 50)), 3),
+        "p95_ms": round(float(np.percentile(a, 95)), 3),
+        "p99_ms": round(float(np.percentile(a, 99)), 3),
+    }
+
+
 def robot_state_from_obs(obs: Dict[str, Any]) -> np.ndarray:
     """Exact 8-D LIBERO robot proprioception matching `orchard_kit/kit/vl_eval.py::robot_state`."""
     return np.concatenate(
@@ -228,6 +258,9 @@ class SpatialV2LiberoPolicy:
         self._chunk_buf: Optional[np.ndarray] = None
         self._chunk_idx: int = 0
         self.latencies_ms: List[float] = []
+        self.action_chunks_total = 0
+        self.nonfinite_action_chunks = 0
+        self.warmup_receipt: Dict[str, Any] = {"calls": 0}
 
         print(
             f"[LIBERO Eval Policy] bundle={self.bundle_dir} geo_to_base_mode={self.geo_to_base_mode} "
@@ -359,6 +392,7 @@ class SpatialV2LiberoPolicy:
         assert dist_out is not None and dist_out.actions_mean is not None
         raw_pred = dist_out.actions_mean[0].float().cpu().numpy()  # [chunk_size, 7]
         env_chunk = self.action_norm.unnormalize_for_env(raw_pred)
+        check_action_chunk_finite(self, env_chunk, source="in-process policy")
         diag = {
             "has_canonical_contact": dist_out.p_target_base is not None,
             "geo_to_base_mode": str(align_diag.get("geo_to_base_mode", "disabled")),
@@ -393,6 +427,34 @@ class SpatialV2LiberoPolicy:
         act = self._chunk_buf[self._chunk_idx]
         self._chunk_idx += 1
         return act
+
+    @torch.inference_mode()
+    def warmup(self, calls: int = 1, seed: int = 0) -> Dict[str, Any]:
+        """Untimed dummy forwards (same shapes as a rollout replan) so Triton JIT / CUDA init never lands in the
+        timed samples. Restores the latency list, chunk counters and replan state afterwards."""
+        calls = max(0, int(calls))
+        if calls == 0:
+            self.warmup_receipt = {"calls": 0}
+            return self.warmup_receipt
+        rng = np.random.default_rng(seed)
+        saved = (list(self.latencies_ms), self.action_chunks_total, self.nonfinite_action_chunks, self._lang)
+        warm_ms: List[float] = []
+        finite = True
+        for i in range(calls):
+            w_img = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+            a_img = rng.integers(0, 256, size=(256, 256, 3), dtype=np.uint8)
+            prop = np.array([-0.15 + 0.01 * i, 0.10, 1.05, 3.14, 0.0, 0.0, 0.038, -0.038], dtype=np.float32)
+            try:
+                _, lat, _ = self.predict_action_chunk(w_img, a_img, prop, lang=LIBERO_SPATIAL_INSTRUCTIONS[0],
+                                                      gripper_vel=np.zeros(3, dtype=np.float32))
+                warm_ms.append(round(float(lat), 3))
+            except NonFiniteActionChunkError:
+                finite = False  # random-noise inputs only; the timed rollout chunks are still checked one by one
+        self.latencies_ms, self.action_chunks_total, self.nonfinite_action_chunks, lang = saved
+        self.reset(lang)
+        self.warmup_receipt = {"calls": calls, "latency_ms": warm_ms, "dummy_chunks_finite": finite}
+        print(f"[LIBERO Eval Policy] warmup: {json.dumps(self.warmup_receipt)}", flush=True)
+        return self.warmup_receipt
 
     def latency_summary(self) -> Dict[str, Any]:
         if not self.latencies_ms:
@@ -466,6 +528,7 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
         startup_timeout_s: float = 3600.0,
         call_timeout_s: float = 900.0,
         worker_script: Optional[str | Path] = None,
+        warmup_calls: int = 1,
     ) -> None:
         import atexit
         import queue
@@ -484,6 +547,8 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
         self._chunk_idx = 0
         self.latencies_ms: List[float] = []
         self.ipc_roundtrip_ms: List[float] = []
+        self.action_chunks_total = 0
+        self.nonfinite_action_chunks = 0
         self._queue: "queue.Queue[Optional[str]]" = queue.Queue()
 
         script = Path(worker_script) if worker_script else WORKER_SCRIPT
@@ -499,6 +564,7 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
             "--fast-deltanet-backend", str(fast_deltanet_backend),
             "--replan-steps", str(self.replan_steps),
             "--pos-scale-m", repr(self.pos_scale_m),
+            "--warmup-calls", str(max(0, int(warmup_calls))),
         ]
         if action_exit_layer is not None:
             cmd += ["--action-exit-layer", str(int(action_exit_layer))]
@@ -537,6 +603,7 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
         self._chunk_shape = (int(ready["chunk_size"]), int(ready["action_dim"]))
         self.fast_deltanet_backend = ready.get("fast_deltanet_backend")
         self.action_exit_layer = ready.get("action_exit_layer")
+        self.warmup_receipt = dict(ready.get("warmup") or {"calls": 0})
         if not ready.get("single_checkpoint_verified"):
             self.close()
             raise RuntimeError(f"libero_policy_worker did not verify the single checkpoint: {ready}")
@@ -576,6 +643,10 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
                 continue
             msg = json.loads(line[len(IPC_PREFIX):])
             if msg.get("ok") is False:
+                if msg.get("nonfinite_action_chunk"):
+                    self.action_chunks_total += 1
+                    self.nonfinite_action_chunks += 1
+                    raise NonFiniteActionChunkError(f"libero_policy_worker non-finite action chunk: {msg.get('error')}")
                 raise RuntimeError(f"libero_policy_worker error: {msg.get('error')}")
             return msg
 
@@ -616,11 +687,16 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
         reply = self._recv(timeout_s=self.call_timeout_s)
         self.ipc_roundtrip_ms.append((time.perf_counter() - t0) * 1000.0)
         chunk = np.asarray(reply["action_chunk"], dtype=np.float32)
-        if chunk.shape != tuple(self._chunk_shape) or not np.all(np.isfinite(chunk)):
+        if chunk.shape != tuple(self._chunk_shape):
             raise RuntimeError(f"worker returned a bad action chunk: shape={chunk.shape}, expected {self._chunk_shape}")
         lat_ms = float(reply["latency_ms"])
         self.latencies_ms.append(lat_ms)
+        check_action_chunk_finite(self, chunk, source="libero_policy_worker reply")
         return chunk, lat_ms, dict(reply.get("diag") or {})
+
+    def warmup(self, calls: int = 1, seed: int = 0) -> Dict[str, Any]:
+        """The worker already ran `--warmup-calls` untimed forwards before it reported ready."""
+        return self.warmup_receipt
 
     def latency_summary(self) -> Dict[str, Any]:
         out = super().latency_summary()
@@ -990,6 +1066,229 @@ def plus_camera_ids_provenance(plus_ids_path: Optional[Path]) -> Dict[str, Any]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Per-worker shards (`w{i}.jsonl` + `w{i}_meta.json`) and the deterministic cell / eval-summary merge
+# ---------------------------------------------------------------------------
+
+WORKER_META_SCHEMA = "libero_eval_worker_meta_v1"
+LATENCY_POOLING_NOTE = (
+    "exact: percentiles over the concatenated raw per-call forward latencies (ms) of every worker run in the pooled "
+    "cells; post_warmup also drops each process's first timed call (after the untimed startup warmup forwards); "
+    "headline count/mean/p50/p95/p99 = post_warmup"
+)
+
+
+def libero_cell_dir(out_dir: str | Path, cell_spec: str) -> Path:
+    head, _, tail = str(cell_spec).partition(":")
+    return Path(out_dir) / (f"plus_camera_{tail}" if head == "plus_camera" else head)
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
+    tmp.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _numbered_files(cell_dir: Path, pattern: str) -> List[Tuple[int, Path]]:
+    rx = re.compile(pattern)
+    out = []
+    for fp in Path(cell_dir).iterdir() if Path(cell_dir).is_dir() else []:
+        m = rx.fullmatch(fp.name)
+        if m and fp.is_file():
+            out.append((int(m.group(1)), fp))
+    return sorted(out)
+
+
+def worker_meta_files(cell_dir: Path) -> List[Tuple[int, Path]]:
+    return _numbered_files(cell_dir, r"w(\d+)_meta\.json")
+
+
+def worker_jsonl_files(cell_dir: Path) -> List[Tuple[int, Path]]:
+    return _numbered_files(cell_dir, r"w(\d+)\.jsonl")
+
+
+def _load_worker_meta(path: Path, *, cell_spec: str, worker: int, workers: int) -> Dict[str, Any]:
+    """Existing meta (resume) keeps its earlier runs; a different cell or sharding fails closed."""
+    if not path.is_file():
+        return {}
+    prev = json.loads(path.read_text(encoding="utf-8"))
+    if prev.get("cell") != cell_spec or int(prev.get("worker", -1)) != int(worker) or int(prev.get("workers", -1)) != int(workers):
+        raise RuntimeError(
+            f"{path} was written for cell={prev.get('cell')!r} worker={prev.get('worker')}/{prev.get('workers')}, not "
+            f"cell={cell_spec!r} worker={worker}/{workers}; resume with the same sharding or use a fresh --out-dir"
+        )
+    return prev
+
+
+def pooled_latency(metas: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Pool raw per-call latencies from worker metas (one or many cells) into one exact latency block."""
+    all_l: List[float] = []
+    post_l: List[float] = []
+    ipc_all: List[float] = []
+    ipc_post: List[float] = []
+    static: Dict[str, Any] = {}
+    runs = 0
+    warm = set()
+    for m in metas:
+        if not static:
+            static = dict(m.get("latency_static") or {})
+        for r in m.get("runs") or []:
+            lat = [float(x) for x in r.get("latencies_ms") or []]
+            ipc = [float(x) for x in r.get("ipc_roundtrip_ms") or []]
+            drop = 1 if r.get("first_call_of_process") else 0
+            all_l += lat
+            post_l += lat[drop:]
+            ipc_all += ipc
+            ipc_post += ipc[drop:]
+            runs += 1
+            warm.add(int((r.get("warmup") or {}).get("calls", 0)))
+    allc, post = latency_stats(all_l), latency_stats(post_l)
+    head = post if post["count"] else allc
+    p95 = head["p95_ms"]
+    out: Dict[str, Any] = {
+        "count": head["count"],
+        "mean_ms": head["mean_ms"],
+        "p50_ms": head["p50_ms"],
+        "p95_ms": p95,
+        "p99_ms": head["p99_ms"],
+        "gate_le_150ms": None if p95 is None else bool(p95 <= 150.0),
+        "target_le_140ms": None if p95 is None else bool(p95 <= 140.0),
+        **static,
+        "all_calls": allc,
+        "post_warmup": post,
+        "worker_runs_pooled": runs,
+        "startup_warmup_calls": sorted(warm),
+        "pooling": LATENCY_POOLING_NOTE,
+    }
+    if ipc_all:
+        ipc_head = latency_stats(ipc_post if ipc_post else ipc_all)
+        out["ipc_roundtrip_p50_ms"] = ipc_head["p50_ms"]
+        out["ipc_roundtrip_p95_ms"] = ipc_head["p95_ms"]
+        out["ipc_roundtrip_all_calls"] = latency_stats(ipc_all)
+        out["ipc_roundtrip_post_warmup"] = latency_stats(ipc_post)
+    return out
+
+
+def _parse_cell_spec(cell_spec: str) -> Tuple[str, Optional[str]]:
+    head, _, tail = str(cell_spec).partition(":")
+    return (tail, "Camera Viewpoints") if head == "plus_camera" else (head, None)
+
+
+def aggregate_libero_cell(
+    cell_dir: Path,
+    cell_spec: str,
+    *,
+    strict: bool,
+    expected_workers: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Aggregate every `w{i}.jsonl` + `w{i}_meta.json` in `cell_dir` into `summary.json` (deterministic order).
+
+    Always fails closed on duplicate `(task_id, trial)` rows and on any non-finite action chunk (after writing the
+    summary that records it). `strict=True` (`--merge-only`) also requires metas for exactly workers `0..W-1` with
+    one sharding, every worker's last run completed, each worker's rows inside its own shard, disjoint shards whose
+    union is the planned episode set, and rows covering that set exactly (`episodes == 500` / `376` for full cells).
+    """
+    cell_dir = Path(cell_dir)
+    metas = [(w, json.loads(fp.read_text(encoding="utf-8"))) for w, fp in worker_meta_files(cell_dir)]
+    rows_by_worker = {
+        w: [json.loads(l) for l in fp.read_text(encoding="utf-8").splitlines() if l.strip()]
+        for w, fp in worker_jsonl_files(cell_dir)
+    }
+    all_rows = [r for w in sorted(rows_by_worker) for r in rows_by_worker[w]]
+    keys = [(int(r["task_id"]), int(r["trial"])) for r in all_rows]
+    dups = sorted(k for k, c in collections.Counter(keys).items() if c > 1)
+    if dups:
+        raise RuntimeError(f"{cell_dir}: {len(dups)} duplicate (task_id, trial) rows across w*.jsonl, e.g. {dups[:5]}")
+
+    binding: Optional[Dict[str, Any]] = dict(metas[0][1].get("libero_binding") or {}) if metas else None
+    expected: Optional[set] = None
+    if binding and binding.get("task_ids") is not None:
+        expected = {(int(t), k) for t in binding["task_ids"] for k in range(int(binding["trials_per_task"]))}
+    n_workers_set = {int(m.get("workers", 1)) for _, m in metas}
+
+    if strict:
+        if not metas:
+            raise RuntimeError(f"--merge-only: no w*_meta.json in {cell_dir} (did the --no-merge workers run?)")
+        if len(n_workers_set) != 1:
+            raise RuntimeError(f"--merge-only: {cell_dir} mixes shardings workers={sorted(n_workers_set)}")
+        n_w = next(iter(n_workers_set))
+        if expected_workers is not None and n_w != int(expected_workers):
+            raise RuntimeError(f"--merge-only --workers {expected_workers} but {cell_dir} metas say workers={n_w}")
+        got = [w for w, _ in metas]
+        if got != list(range(n_w)):
+            raise RuntimeError(f"--merge-only: {cell_dir} has metas for workers {got}, expected {list(range(n_w))}")
+        stray = sorted(set(rows_by_worker) - set(range(n_w)))
+        if stray:
+            raise RuntimeError(f"--merge-only: {cell_dir} has w*.jsonl for workers {stray} outside 0..{n_w - 1}")
+        sha0 = (binding or {}).get("episode_keys_sha256")
+        shard_union: set = set()
+        shard_total = 0
+        for w, m in metas:
+            if m.get("cell") != cell_spec:
+                raise RuntimeError(f"--merge-only: {cell_dir}/w{w}_meta.json is for cell {m.get('cell')!r}, not {cell_spec!r}")
+            if (m.get("libero_binding") or {}).get("episode_keys_sha256") != sha0:
+                raise RuntimeError(f"--merge-only: worker {w} planned a different episode set (episode_keys_sha256)")
+            last = (m.get("runs") or [{}])[-1]
+            if not last.get("completed"):
+                raise RuntimeError(f"--merge-only: worker {w} last run did not complete ({last.get('error')})")
+            shard = {(int(t), int(k)) for t, k in m.get("worker_pairs") or []}
+            shard_union |= shard
+            shard_total += len(shard)
+            outside = {(int(r["task_id"]), int(r["trial"])) for r in rows_by_worker.get(w, [])} - shard
+            if outside:
+                raise RuntimeError(f"--merge-only: w{w}.jsonl has {len(outside)} rows outside its shard, e.g. {sorted(outside)[:5]}")
+        if expected is None or shard_union != expected or shard_total != len(expected):
+            raise RuntimeError(f"--merge-only: worker shards ({shard_total} pairs, {len(shard_union)} unique) do not "
+                               f"partition the planned {None if expected is None else len(expected)} episodes")
+        if set(keys) != expected:
+            miss, extra = expected - set(keys), set(keys) - expected
+            raise RuntimeError(f"--merge-only: {cell_dir} rows cover {len(keys)} of {len(expected)} planned episodes "
+                               f"(missing {len(miss)}, e.g. {sorted(miss)[:5]}; extra {len(extra)})")
+
+    per_task = collections.defaultdict(lambda: [0, 0])
+    for r in all_rows:
+        per_task[int(r["task_id"])][0] += int(bool(r["success"]))
+        per_task[int(r["task_id"])][1] += 1
+    succ = sum(v[0] for v in per_task.values())
+    n_eps = len(all_rows)
+    suite_name, category = _parse_cell_spec(cell_spec)
+    meta0 = metas[0][1] if metas else {}
+    if binding is not None and len(metas) > 1:
+        binding["worker_planned_episodes_by_worker"] = {
+            str(w): int((m.get("libero_binding") or {}).get("worker_planned_episodes", 0)) for w, m in metas
+        }
+    nonfinite = sum(int(r.get("nonfinite_action_chunks") or 0) for _, m in metas for r in m.get("runs") or [])
+    chunks = sum(int(r.get("action_chunks") or 0) for _, m in metas for r in m.get("runs") or [])
+    summary = {
+        "cell": cell_spec,
+        "suite": meta0.get("suite", suite_name),
+        "category": meta0.get("category", category),
+        "episodes": n_eps,
+        "success": succ,
+        "rate": round(succ / float(max(n_eps, 1)), 5),
+        "rate_pct": round(100.0 * succ / float(max(n_eps, 1)), 2),
+        "per_task": {str(k): v for k, v in sorted(per_task.items())},
+        "geo_to_base_mode": meta0.get("geo_to_base_mode"),
+        "libero_binding": binding,
+        "pose_free_inference": True,
+        "external_tools": 0,
+        "expected_episodes": None if expected is None else len(expected),
+        "complete": None if expected is None else bool(set(keys) == expected),
+        "duplicate_episode_rows": 0,
+        "eval_workers": next(iter(n_workers_set)) if len(n_workers_set) == 1 else sorted(n_workers_set),
+        "workers_merged": [w for w, _ in metas],
+        "merge_mode": "merge_only_strict" if strict else "single_process",
+        "action_chunks": int(chunks),
+        "nonfinite_action_chunks": int(nonfinite),
+        "action_chunks_all_finite": bool(nonfinite == 0),
+        "latency": pooled_latency([m for _, m in metas]) if metas else None,
+    }
+    _atomic_write_json(cell_dir / "summary.json", summary)
+    if nonfinite:
+        raise NonFiniteActionChunkError(f"{cell_dir}: {nonfinite} non-finite action chunks recorded by the workers")
+    return summary
+
+
 def run_libero_cell(
     policy: SpatialV2LiberoPolicy,
     cell_spec: str,
@@ -1003,11 +1302,16 @@ def run_libero_cell(
     plus_ids_path: Optional[Path] = None,
     expected_libero_root: Optional[str | Path] = None,
     max_episodes_per_task: int = 0,
+    write_summary: bool = True,
 ) -> Dict[str, Any]:
     """Run one closed-loop LIBERO or LIBERO-Plus +Cam cell with per-episode JSONL resume & binding receipt.
 
     `limit_tasks` keeps the first N task ids and `max_episodes_per_task` caps the trials per task (smoke runs only;
     both default to 0 = the full 500-episode LIBERO-Spatial / 376-episode +Cam cell).
+
+    Worker `worker` of `workers` runs `pairs[worker::workers]` and writes only its own `w{worker}.jsonl` and
+    `w{worker}_meta.json` (raw per-call latencies, action-chunk counts, binding, runtime). `write_summary=False`
+    (`--no-merge`) stops there so parallel workers never race on `summary.json`; `--merge-only` aggregates later.
     """
     import libero
     from libero.libero import benchmark, get_libero_path
@@ -1018,13 +1322,13 @@ def run_libero_cell(
         suite_name = tail
         plus_category = "Camera Viewpoints"
         trials = 1
-        cell_dir = out_dir / f"plus_camera_{suite_name}"
+        cell_dir = libero_cell_dir(out_dir, cell_spec)
         task_ids = _load_plus_camera_task_ids(suite_name, plus_ids_path)
     else:
         suite_name = head
         plus_category = ""
         trials = int(tail)
-        cell_dir = out_dir / suite_name
+        cell_dir = libero_cell_dir(out_dir, cell_spec)
         suite_tmp = benchmark.get_benchmark_dict()[suite_name]()
         task_ids = list(range(suite_tmp.n_tasks))
 
@@ -1035,6 +1339,8 @@ def run_libero_cell(
 
     cell_dir.mkdir(parents=True, exist_ok=True)
     jsonl_path = cell_dir / f"w{worker}.jsonl"
+    if not (int(workers) >= 1 and 0 <= int(worker) < int(workers)):
+        raise ValueError(f"need workers >= 1 and 0 <= worker < workers, got worker={worker} workers={workers}")
 
     suite = benchmark.get_benchmark_dict()[suite_name]()
     pairs = [(t, k) for t in task_ids for k in range(trials)]
@@ -1075,91 +1381,121 @@ def run_libero_cell(
     init_states = None
     max_steps = MAX_STEPS_BY_SUITE.get(suite_name, 220)
 
-    with jsonl_path.open("a", encoding="utf-8") as fh:
-        for task_id, trial in todo:
-            task = suite.get_task(task_id)
-            if env_task != task_id:
-                if env is not None:
-                    env.close()
-                bddl = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
-                env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256)
-                env.seed(seed)
-                env_task = task_id
-                init_states = suite.get_task_init_states(task_id)
-
-            lang = re.sub(r" view [\d ]+initstate \d+$", "", task.language) if plus_category else task.language
-            policy.reset(lang)
-            env.reset()
-            obs = env.set_init_state(init_states[trial])
-
-            t0 = time.perf_counter()
-            t_sim, step, success = 0, 0, False
-            ep_lat_start = len(policy.latencies_ms)
-            while t_sim < max_steps + wait_steps:
-                if t_sim < wait_steps:
-                    obs, _, _, _ = env.step(DUMMY_ACTION)
-                    t_sim += 1
-                    continue
-                agent_img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
-                wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
-                prop = robot_state_from_obs(obs)
-                # step_env_action records EEF pos EVERY simulator step -> exact dt=1 velocity at every replan!
-                action = policy.step_env_action(wrist_img, agent_img, prop, lang=lang)
-                obs, _, done_flag, _ = env.step(action.tolist())
-                if done_flag:
-                    success = True
-                    break
-                t_sim += 1
-                step += 1
-
-            ep_lats = policy.latencies_ms[ep_lat_start:]
-            rec = {
-                "suite": suite_name,
-                "category": plus_category or None,
-                "task_id": int(task_id),
-                "task": str(task.name),
-                "lang": lang,
-                "policy": "spatial_v2_single_ckpt",
-                "geo_to_base_mode": policy.geo_to_base_mode,
-                "libero_pkg_root": binding_receipt["libero_pkg_root"],
-                "pose_free_inference": True,
-                "trial": int(trial),
-                "success": bool(success),
-                "steps": int(step),
-                "seconds": round(time.perf_counter() - t0, 2),
-                "latency_ms_p50": round(float(np.percentile(ep_lats, 50)), 3) if ep_lats else None,
-                "latency_ms_p95": round(float(np.percentile(ep_lats, 95)), 3) if ep_lats else None,
-            }
-            fh.write(json.dumps(rec) + "\n")
-            fh.flush()
-
-    if env is not None:
-        env.close()
-
-    # Aggregate all worker JSONLs in `cell_dir`
-    all_rows = [json.loads(l) for fp in sorted(cell_dir.glob("w*.jsonl")) for l in fp.read_text().splitlines() if l.strip()]
-    per_task = collections.defaultdict(lambda: [0, 0])
-    for r in all_rows:
-        per_task[int(r["task_id"])][0] += int(bool(r["success"]))
-        per_task[int(r["task_id"])][1] += 1
-    succ = sum(v[0] for v in per_task.values())
-    n_eps = len(all_rows)
-    summary = {
-        "cell": cell_spec,
-        "suite": suite_name,
-        "category": plus_category or None,
-        "episodes": n_eps,
-        "success": succ,
-        "rate": round(succ / float(max(n_eps, 1)), 5),
-        "rate_pct": round(100.0 * succ / float(max(n_eps, 1)), 2),
-        "per_task": {str(k): v for k, v in sorted(per_task.items())},
-        "geo_to_base_mode": policy.geo_to_base_mode,
-        "libero_binding": binding_receipt,
-        "pose_free_inference": True,
-        "external_tools": 0,
+    meta_path = cell_dir / f"w{worker}_meta.json"
+    meta = _load_worker_meta(meta_path, cell_spec=cell_spec, worker=worker, workers=workers)
+    lat0 = len(policy.latencies_ms)
+    ipc0 = len(getattr(policy, "ipc_roundtrip_ms", []) or [])
+    chunks0 = int(getattr(policy, "action_chunks_total", 0))
+    nonfin0 = int(getattr(policy, "nonfinite_action_chunks", 0))
+    run_rec: Dict[str, Any] = {
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "pid": int(os.getpid()),
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "first_call_of_process": bool(lat0 == 0),
+        "warmup": dict(getattr(policy, "warmup_receipt", None) or {"calls": 0}),
+        "episodes_resumed": int(len(done & set(pairs))),
+        "episodes_todo": int(len(todo)),
+        "episodes_written": 0,
+        "completed": False,
+        "error": None,
     }
-    (cell_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return summary
+    meta.update(
+        schema=WORKER_META_SCHEMA,
+        cell=cell_spec,
+        suite=suite_name,
+        category=plus_category or None,
+        worker=int(worker),
+        workers=int(workers),
+        worker_pairs=[[int(t), int(k)] for t, k in pairs],
+        libero_binding=binding_receipt,
+        bundle_dir=str(getattr(policy, "bundle_dir", "")),
+        geo_to_base_mode=getattr(policy, "geo_to_base_mode", None),
+        fp32_receipt=getattr(policy, "fp32_receipt", None),
+        policy_runtime=getattr(policy, "runtime_receipt", {"mode": "in_process"}),
+        latency_static={
+            "fast_deltanet_backend": getattr(policy, "fast_deltanet_backend", None),
+            "action_exit_layer": getattr(policy, "action_exit_layer", None),
+            "policy_runtime": "subprocess_worker" if hasattr(policy, "ipc_roundtrip_ms") else "in_process",
+        },
+    )
+    meta.setdefault("runs", []).append(run_rec)
+
+    try:
+        with jsonl_path.open("a", encoding="utf-8") as fh:
+            for task_id, trial in todo:
+                task = suite.get_task(task_id)
+                if env_task != task_id:
+                    if env is not None:
+                        env.close()
+                    bddl = pathlib.Path(get_libero_path("bddl_files")) / task.problem_folder / task.bddl_file
+                    env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256)
+                    env.seed(seed)
+                    env_task = task_id
+                    init_states = suite.get_task_init_states(task_id)
+
+                lang = re.sub(r" view [\d ]+initstate \d+$", "", task.language) if plus_category else task.language
+                policy.reset(lang)
+                env.reset()
+                obs = env.set_init_state(init_states[trial])
+
+                t0 = time.perf_counter()
+                t_sim, step, success = 0, 0, False
+                ep_lat_start = len(policy.latencies_ms)
+                while t_sim < max_steps + wait_steps:
+                    if t_sim < wait_steps:
+                        obs, _, _, _ = env.step(DUMMY_ACTION)
+                        t_sim += 1
+                        continue
+                    agent_img = np.ascontiguousarray(obs["agentview_image"][::-1, ::-1])
+                    wrist_img = np.ascontiguousarray(obs["robot0_eye_in_hand_image"][::-1, ::-1])
+                    prop = robot_state_from_obs(obs)
+                    # step_env_action records EEF pos EVERY simulator step -> exact dt=1 velocity at every replan!
+                    action = policy.step_env_action(wrist_img, agent_img, prop, lang=lang)
+                    obs, _, done_flag, _ = env.step(action.tolist())
+                    if done_flag:
+                        success = True
+                        break
+                    t_sim += 1
+                    step += 1
+
+                ep_lats = policy.latencies_ms[ep_lat_start:]
+                rec = {
+                    "suite": suite_name,
+                    "category": plus_category or None,
+                    "task_id": int(task_id),
+                    "task": str(task.name),
+                    "lang": lang,
+                    "policy": "spatial_v2_single_ckpt",
+                    "geo_to_base_mode": policy.geo_to_base_mode,
+                    "libero_pkg_root": binding_receipt["libero_pkg_root"],
+                    "pose_free_inference": True,
+                    "trial": int(trial),
+                    "success": bool(success),
+                    "steps": int(step),
+                    "seconds": round(time.perf_counter() - t0, 2),
+                    "latency_ms_p50": round(float(np.percentile(ep_lats, 50)), 3) if ep_lats else None,
+                    "latency_ms_p95": round(float(np.percentile(ep_lats, 95)), 3) if ep_lats else None,
+                }
+                fh.write(json.dumps(rec) + "\n")
+                fh.flush()
+                run_rec["episodes_written"] += 1
+        run_rec["completed"] = True
+    except BaseException as exc:
+        run_rec["error"] = f"{type(exc).__name__}: {exc}"[:2000]
+        raise
+    finally:
+        if env is not None:
+            env.close()
+        run_rec["latencies_ms"] = [round(float(x), 4) for x in policy.latencies_ms[lat0:]]
+        run_rec["ipc_roundtrip_ms"] = [round(float(x), 4) for x in (getattr(policy, "ipc_roundtrip_ms", []) or [])[ipc0:]]
+        run_rec["action_chunks"] = int(getattr(policy, "action_chunks_total", 0)) - chunks0
+        run_rec["nonfinite_action_chunks"] = int(getattr(policy, "nonfinite_action_chunks", 0)) - nonfin0
+        _atomic_write_json(meta_path, meta)
+
+    if not write_summary:
+        return {"cell": cell_spec, "suite": suite_name, "worker": int(worker), "workers": int(workers),
+                "worker_jsonl": str(jsonl_path), "worker_meta": str(meta_path), "merged": False}
+    return aggregate_libero_cell(cell_dir, cell_spec, strict=False)
 
 
 def run_offline_pose_free_smoke(
@@ -1242,6 +1578,9 @@ def merge_eval_summary(out_dir: Path, new_receipt: Dict[str, Any]) -> Dict[str, 
     with the same `--out-dir`; each call keeps every earlier cell, overwrites only the cells it re-ran, and recomputes
     `paired_cam_drop_pp` over the combined cells. A summary from a different bundle fails closed. A non-cell summary
     (offline smoke) is kept as `eval_summary.pre_cells.json`, then replaced.
+
+    `latency_by_cell[k]` is cell k's pooled latency; top-level `latency` pools the raw per-call samples of every
+    cell's `w*_meta.json` (see `LATENCY_POOLING_NOTE`). `nonfinite_action_chunks` sums over all cells.
     """
     path = Path(out_dir) / "eval_summary.json"
     merged = dict(new_receipt)
@@ -1260,10 +1599,32 @@ def merge_eval_summary(out_dir: Path, new_receipt: Dict[str, Any]) -> Dict[str, 
     new_cells = dict(new_receipt.get("cells") or {})
     cells.update(new_cells)
     for k in new_cells:
-        latency_by_cell[k] = new_receipt.get("latency")
+        latency_by_cell[k] = new_cells[k].get("latency") or new_receipt.get("latency")
     drop, by_suite = paired_cam_drops(cells)
     merged.update(cells=cells, paired_cam_drop_pp=drop, paired_cam_drop_pp_by_suite=by_suite,
                   latency_by_cell=latency_by_cell)
+    # Top-level latency pools the raw per-call samples of EVERY cell in --out-dir (not only this call's last cell).
+    pool: List[Dict[str, Any]] = []
+    pooled_cells, missing = [], []
+    for k in cells:
+        ms = [json.loads(fp.read_text(encoding="utf-8")) for _, fp in worker_meta_files(libero_cell_dir(out_dir, k))]
+        if ms:
+            pool += ms
+            pooled_cells.append(k)
+        else:
+            missing.append(k)
+    if pool:
+        lat = pooled_latency(pool)
+        lat["cells_pooled"] = pooled_cells
+        if missing:
+            lat["cells_without_raw_samples"] = missing
+        merged["latency"] = lat
+    nonfinite = sum(int(v.get("nonfinite_action_chunks") or 0) for v in cells.values() if isinstance(v, Mapping))
+    merged.update(
+        action_chunks=sum(int(v.get("action_chunks") or 0) for v in cells.values() if isinstance(v, Mapping)),
+        nonfinite_action_chunks=nonfinite,
+        action_chunks_all_finite=bool(nonfinite == 0),
+    )
     return merged
 
 
@@ -1283,8 +1644,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--fast-deltanet-backend", type=str, default="solve_triangular", choices=["reference", "solve_triangular", "triton_fwdsub"])
     ap.add_argument("--action-exit-layer", type=int, default=None)
     ap.add_argument("--replan-steps", type=int, default=8)
-    ap.add_argument("--worker", type=int, default=0)
-    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--worker", type=int, default=0, help="This process's shard: runs pairs[worker::workers]")
+    ap.add_argument("--workers", type=int, default=1, help="Total parallel eval workers per cell (launcher EVAL_WORKERS)")
+    ap.add_argument("--no-merge", action="store_true",
+                    help="Parallel worker: write only w{worker}.jsonl + w{worker}_meta.json (no summary.json / eval_summary.json)")
+    ap.add_argument("--merge-only", action="store_true",
+                    help="Load no policy; strictly merge w0..w{workers-1} shards of --cells into summary.json + eval_summary.json")
+    ap.add_argument("--warmup-calls", type=int, default=1,
+                    help="Untimed dummy forwards at policy startup (in the worker for --policy-python)")
     ap.add_argument("--limit-tasks", "--max-tasks", dest="limit_tasks", type=int, default=0,
                     help="Smoke only: keep the first N task ids per cell (0 = all)")
     ap.add_argument("--max-episodes-per-task", type=int, default=0,
@@ -1301,7 +1668,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--smoke-steps", type=int, default=8)
     ap.add_argument("--compare-b0", type=str, default="", help="Optional B0 eval dir for paired Holm 95% CI")
     ap.add_argument("--compare-b1", type=str, default="", help="Optional B1 eval dir for paired Holm 95% CI")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.workers < 1 or not (0 <= args.worker < args.workers):
+        ap.error(f"need --workers >= 1 and 0 <= --worker < --workers (got worker={args.worker}, workers={args.workers})")
+    if args.merge_only and (args.no_merge or args.offline_smoke):
+        ap.error("--merge-only excludes --no-merge and --offline-smoke")
+    if args.warmup_calls < 0:
+        ap.error("--warmup-calls must be >= 0")
+    return args
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -1309,6 +1683,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.merge_only:  # no policy, no GPU, no LIBERO import: aggregate the --no-merge worker shards only
+        _run_eval(args, None, out_dir)
+        return
     if args.policy_python:
         policy = RemoteSpatialV2LiberoPolicy(
             bundle_dir=args.bundle_dir,
@@ -1323,6 +1700,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                                else os.environ.get("POLICY_PYTHONPATH")),
             startup_timeout_s=args.policy_startup_timeout,
             call_timeout_s=args.policy_call_timeout,
+            warmup_calls=args.warmup_calls,
         )
     else:
         policy = SpatialV2LiberoPolicy(
@@ -1353,28 +1731,58 @@ def resolve_dtype(name: str) -> Optional[torch.dtype]:
 
 def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
     if args.offline_smoke:
+        if hasattr(policy, "warmup"):
+            policy.warmup(args.warmup_calls)
         receipt = run_offline_pose_free_smoke(policy, out_dir=out_dir, num_steps=args.smoke_steps, seed=args.seed)
         print(json.dumps(receipt, indent=2), flush=True)
         return
 
     plus_ids = Path(args.plus_camera_ids_json) if args.plus_camera_ids_json else None
     cells = [c.strip() for c in args.cells.split(",") if c.strip()]
-    if any(c.startswith("plus_camera:") for c in cells) and plus_ids is not None and not plus_ids.is_file():
-        raise FileNotFoundError(f"plus_camera cell requested but --plus-camera-ids {plus_ids} does not exist")
     cell_summaries: Dict[str, Any] = {}
-    for cell in cells:
-        cell_summaries[cell] = run_libero_cell(
-            policy,
-            cell_spec=cell,
-            out_dir=out_dir,
-            worker=args.worker,
-            workers=args.workers,
-            seed=args.seed,
-            limit_tasks=args.limit_tasks,
-            plus_ids_path=plus_ids,
-            expected_libero_root=args.expected_libero_root or None,
-            max_episodes_per_task=args.max_episodes_per_task,
-        )
+    if args.merge_only:
+        metas0: Dict[str, Any] = {}
+        for cell in cells:
+            cell_summaries[cell] = aggregate_libero_cell(
+                libero_cell_dir(out_dir, cell), cell, strict=True, expected_workers=args.workers
+            )
+            for _, fp in worker_meta_files(libero_cell_dir(out_dir, cell)):
+                m = json.loads(fp.read_text(encoding="utf-8"))
+                if str(Path(m.get("bundle_dir") or "")) != str(Path(args.bundle_dir)):
+                    raise RuntimeError(f"{fp} was written for bundle {m.get('bundle_dir')!r}, not {args.bundle_dir!r}")
+                metas0 = metas0 or m
+        geo_to_base_mode = metas0.get("geo_to_base_mode")
+        fp32_receipt = metas0.get("fp32_receipt")
+        policy_runtime = {**dict(metas0.get("policy_runtime") or {}), "eval_workers": int(args.workers),
+                          "merged_by": "--merge-only"}
+        latency = None  # merge_eval_summary pools every cell's raw samples
+    else:
+        if any(c.startswith("plus_camera:") for c in cells) and plus_ids is not None and not plus_ids.is_file():
+            raise FileNotFoundError(f"plus_camera cell requested but --plus-camera-ids {plus_ids} does not exist")
+        if hasattr(policy, "warmup"):
+            policy.warmup(args.warmup_calls)
+        for cell in cells:
+            cell_summaries[cell] = run_libero_cell(
+                policy,
+                cell_spec=cell,
+                out_dir=out_dir,
+                worker=args.worker,
+                workers=args.workers,
+                seed=args.seed,
+                limit_tasks=args.limit_tasks,
+                plus_ids_path=plus_ids,
+                expected_libero_root=args.expected_libero_root or None,
+                max_episodes_per_task=args.max_episodes_per_task,
+                **({"write_summary": False} if args.no_merge else {}),
+            )
+        if args.no_merge:  # parallel shard: the launcher's single --merge-only pass writes the summaries
+            print(json.dumps({"no_merge_worker": int(args.worker), "workers": int(args.workers), "cells": cell_summaries},
+                             indent=2), flush=True)
+            return
+        geo_to_base_mode = policy.geo_to_base_mode
+        fp32_receipt = policy.fp32_receipt
+        policy_runtime = getattr(policy, "runtime_receipt", {"mode": "in_process"})
+        latency = policy.latency_summary()
 
     # Paired +Cam drop over this call's cells; merge_eval_summary recomputes it over every cell in --out-dir.
     cam_drop_pp, _ = paired_cam_drops(cell_summaries)
@@ -1388,19 +1796,19 @@ def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
 
     final_receipt = {
         "bundle_dir": str(args.bundle_dir),
-        "geo_to_base_mode": policy.geo_to_base_mode,
+        "geo_to_base_mode": geo_to_base_mode,
         "pose_free_inference": True,
         "external_tools": 0,
-        "fp32_receipt": policy.fp32_receipt,
+        "fp32_receipt": fp32_receipt,
         "cells": cell_summaries,
         "paired_cam_drop_pp": cam_drop_pp,
-        "latency": policy.latency_summary(),
-        "policy_runtime": getattr(policy, "runtime_receipt", {"mode": "in_process"}),
+        "latency": latency,
+        "policy_runtime": policy_runtime,
         "smoke_caps": {"max_tasks": int(args.limit_tasks), "max_episodes_per_task": int(args.max_episodes_per_task)},
         "holm_comparison": holm_cmp,
     }
     final_receipt = merge_eval_summary(out_dir, final_receipt)
-    (out_dir / "eval_summary.json").write_text(json.dumps(final_receipt, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(out_dir / "eval_summary.json", final_receipt)
     print(json.dumps(final_receipt, indent=2), flush=True)
 
 

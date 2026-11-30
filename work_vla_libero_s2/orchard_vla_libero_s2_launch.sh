@@ -35,7 +35,10 @@
 # Eval-only mode (no Stage-3 bundle, no dataset staging, no training): EVAL_ONLY_BUNDLE_GCS=<gs://.../vla_consolidated_bundle>
 #   downloads that exported Stage-4 bundle into ${EXPORT_BUNDLE_DIR}, verifies its config + weights, forces RUN_EVAL=1
 #   and runs Section 8 + the eval upload. EVAL_MAX_TASKS / EVAL_MAX_EPISODES_PER_TASK cap each cell for smoke runs
-#   (unset = the full 500-episode LIBERO-Spatial + 376-episode +Cam cells). 3-minute MuJoCo smoke on both installations:
+#   (unset = the full 500-episode LIBERO-Spatial + 376-episode +Cam cells). EVAL_WORKERS=N (default 1) runs N client+worker
+#   pairs per cell on GPUs 0..N-1 (`--workers N --worker w --no-merge`), fails closed if any exits non-zero, then one
+#   `--merge-only` pass writes summary.json + eval_summary.json; full 876-episode runs use EVAL_WORKERS=4.
+#   3-minute MuJoCo smoke on both installations:
 #   EVAL_ONLY_BUNDLE_GCS=gs://cmu-gpucloud-jjyeung/vla_libero/spatial_v2/s4_vla2_smoke20_r5/vla_consolidated_bundle \
 #     EVAL_CELLS=libero_spatial:1,plus_camera:libero_spatial EVAL_MAX_TASKS=1 EVAL_MAX_EPISODES_PER_TASK=1 \
 #     SBATCH_EXTRA="-J a15_vla2_evsm --gpus-per-node=1 --time=01:00:00" spatial_v2/orchard_submit_gcs.sh vla_libero_s2
@@ -68,6 +71,7 @@ EVAL_CELLS="${EVAL_CELLS:-libero_spatial:50,plus_camera:libero_spatial}"
 EVAL_ONLY_BUNDLE_GCS="${EVAL_ONLY_BUNDLE_GCS:-}"
 EVAL_MAX_TASKS="${EVAL_MAX_TASKS:-}"
 EVAL_MAX_EPISODES_PER_TASK="${EVAL_MAX_EPISODES_PER_TASK:-}"
+EVAL_WORKERS="${EVAL_WORKERS:-1}"   # parallel eval client+worker pairs per cell, one GPU each (validated below)
 if [ -n "${EVAL_ONLY_BUNDLE_GCS}" ]; then
   EVAL_ONLY=1
   RUN_EVAL=1
@@ -195,6 +199,7 @@ if [ "${FREE_TMP_GIB:-0}" -lt "${MIN_TMP_GIB}" ] && [ "${SKIP_TMP_SPACE_CHECK:-0
 fi
 
 fatal() { echo "FATAL: $*" >&2; exit 1; }
+[[ "${EVAL_WORKERS}" =~ ^[1-9][0-9]*$ ]] || fatal "EVAL_WORKERS=${EVAL_WORKERS} must be a positive integer >= 1"
 extract_archive() {
   local archive="$1" dest="$2"
   mkdir -p "${dest}"
@@ -544,6 +549,87 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
   fi
   echo "[$(date -u +%FT%TZ)] Eval: cells=${EVAL_CELLS} MUJOCO_GL=${MUJOCO_GL} max_tasks=${EVAL_MAX_TASKS:-all} max_eps_per_task=${EVAL_MAX_EPISODES_PER_TASK:-all} plus_ids=${PLUS_CAMERA_IDS_JSON}"
 
+  # One eval client process: GPU, robosuite log dir and fake HOME are per process; an empty cell root/cfg keeps
+  # the inherited PYTHONPATH root / LIBERO_CONFIG_PATH. `env` execs python, so a backgrounded $! is the client pid.
+  eval_client_cmd() {  # <cell_root> <cell_cfg> <gpu> <log_dir> <home> <glcache_suffix> <eval args...>
+    local root="$1" cfg="$2" gpu="$3" logd="$4" home="$5" sfx="$6"
+    shift 6
+    mkdir -p "${logd}" "${home}"
+    EVAL_CMD=(env CUDA_VISIBLE_DEVICES="${gpu}" VLA_LOG_DIR="${logd}" HOME="${home}")
+    if [ -n "${sfx}" ]; then
+      mkdir -p "${CACHE_ROOT}/mesa/${sfx}" "${CACHE_ROOT}/nv_glcache/${sfx}" "${TRITON_CACHE_DIR}/${sfx}"
+      EVAL_CMD+=(MESA_SHADER_CACHE_DIR="${CACHE_ROOT}/mesa/${sfx}" __GL_SHADER_DISK_CACHE_PATH="${CACHE_ROOT}/nv_glcache/${sfx}"
+                 TRITON_CACHE_DIR="${TRITON_CACHE_DIR}/${sfx}" OMP_NUM_THREADS="${EVAL_WORKER_OMP_THREADS}")
+    fi
+    if [ -n "${root}" ]; then
+      EVAL_CMD+=(PYTHONPATH="${root}:${EVAL_CLIENT_PYTHONPATH}" LIBERO_HOME="${root}")
+    else
+      EVAL_CMD+=(PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}")
+    fi
+    if [ -n "${cfg}" ]; then EVAL_CMD+=(LIBERO_CONFIG_PATH="${cfg}"); fi
+    EVAL_CMD+=("${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "$@")
+  }
+  # GPU for worker w: the w-th entry of the inherited CUDA_VISIBLE_DEVICES (Slurm's allocation), else w.
+  EVAL_GPU_LIST=()
+  if [ "${EVAL_WORKERS}" -gt 1 ]; then
+    IFS=',' read -r -a EVAL_GPU_LIST <<< "${EVAL_GPUS:-${CUDA_VISIBLE_DEVICES:-}}"
+    if [ "${#EVAL_GPU_LIST[@]}" -gt 0 ]; then
+      [ "${#EVAL_GPU_LIST[@]}" -ge "${EVAL_WORKERS}" ] \
+        || fatal "EVAL_WORKERS=${EVAL_WORKERS} but only ${#EVAL_GPU_LIST[@]} GPU(s) visible (${EVAL_GPUS:-${CUDA_VISIBLE_DEVICES:-}})"
+    elif [ "${EVAL_SKIP_GPU_COUNT_CHECK:-0}" != "1" ] && command -v nvidia-smi >/dev/null 2>&1; then
+      _ngpu="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU ' || true)"
+      [ "${_ngpu:-0}" -ge "${EVAL_WORKERS}" ] || fatal "EVAL_WORKERS=${EVAL_WORKERS} but nvidia-smi lists ${_ngpu:-0} GPU(s)"
+    fi
+  fi
+  # Parallel shards split the job's CPUs: one client + one policy worker per shard (32 CPUs, 4 shards -> 4 threads each).
+  _eval_cpus="${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || echo 8)}"
+  EVAL_WORKER_OMP_THREADS="${EVAL_WORKER_OMP_THREADS:-$(( _eval_cpus / (2 * EVAL_WORKERS) > 0 ? _eval_cpus / (2 * EVAL_WORKERS) : 1 ))}"
+  eval_gpu_for() { if [ "${#EVAL_GPU_LIST[@]}" -gt 0 ]; then echo "${EVAL_GPU_LIST[$1]// /}"; else echo "$1"; fi; }
+  # EVAL_WORKERS=1: one client on GPU 0 (unchanged). EVAL_WORKERS=N: N shard clients in parallel (GPU w, logs/w<w>,
+  # fake_home/w<w>), fail closed (stopping the rest) when any exits non-zero, then one --merge-only pass.
+  run_eval_cell() {  # <label> <cell_root> <cell_cfg> <eval args...>
+    local label="$1" root="$2" cfg="$3"
+    shift 3
+    if [ "${EVAL_WORKERS}" = "1" ]; then
+      eval_client_cmd "${root}" "${cfg}" 0 "${VLA_LOG_DIR}" "${EVAL_HOME}" "" "$@"
+      "${EVAL_CMD[@]}"
+      return
+    fi
+    local w gpu failed="" alive rc
+    local -a pids=()
+    echo "[$(date -u +%FT%TZ)] Eval ${label}: ${EVAL_WORKERS} parallel workers"
+    for ((w = 0; w < EVAL_WORKERS; w++)); do
+      gpu="$(eval_gpu_for "${w}")"
+      eval_client_cmd "${root}" "${cfg}" "${gpu}" "${WORK_ROOT}/logs/w${w}" "${EVAL_HOME}/w${w}" "w${w}" \
+        "$@" --workers "${EVAL_WORKERS}" --worker "${w}" --no-merge
+      echo "[$(date -u +%FT%TZ)] Eval ${label}: worker ${w} -> CUDA_VISIBLE_DEVICES=${gpu} VLA_LOG_DIR=${WORK_ROOT}/logs/w${w} HOME=${EVAL_HOME}/w${w}"
+      "${EVAL_CMD[@]}" > >(sed -u "s/^/[w${w}] /") 2> >(sed -u "s/^/[w${w}] /" >&2) &
+      pids+=("$!")
+      if [ "${EVAL_WORKER_STAGGER_S:-0}" != "0" ] && [ "${w}" -lt "$((EVAL_WORKERS - 1))" ]; then sleep "${EVAL_WORKER_STAGGER_S}"; fi
+    done
+    while :; do
+      alive=0
+      for w in "${!pids[@]}"; do
+        [ -n "${pids[$w]}" ] || continue
+        if kill -0 "${pids[$w]}" 2>/dev/null; then alive=$((alive + 1)); continue; fi
+        rc=0
+        wait "${pids[$w]}" || rc=$?
+        pids[$w]=""
+        if [ "${rc}" != "0" ]; then failed="${failed} w${w}(rc=${rc})"; fi
+      done
+      if [ -n "${failed}" ]; then
+        for w in "${!pids[@]}"; do if [ -n "${pids[$w]}" ]; then kill -TERM "${pids[$w]}" 2>/dev/null || true; fi; done
+        for w in "${!pids[@]}"; do if [ -n "${pids[$w]}" ]; then wait "${pids[$w]}" 2>/dev/null || true; fi; done
+        fatal "Eval ${label}: worker(s)${failed} exited non-zero; stopped the other workers and skipped --merge-only"
+      fi
+      [ "${alive}" = "0" ] && break
+      sleep "${EVAL_WORKER_POLL_S:-5}"
+    done
+    echo "[$(date -u +%FT%TZ)] Eval ${label}: all ${EVAL_WORKERS} workers exited 0; merging shards"
+    eval_client_cmd "${root}" "${cfg}" "" "${VLA_LOG_DIR}" "${EVAL_HOME}" "" "$@" --workers "${EVAL_WORKERS}" --merge-only
+    "${EVAL_CMD[@]}"
+  }
+
   if [ "${SYNTHETIC_SMOKE:-0}" = "1" ]; then
     CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
       "${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --offline-smoke --smoke-steps 8
@@ -562,20 +648,12 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
       fi
       [ -s "${CELL_CFG}/config.yaml" ] || fatal "No LIBERO config for cell ${cell} at ${CELL_CFG}/config.yaml"
       CELL_ARGS=("${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --cells "${cell}")
-      echo "[$(date -u +%FT%TZ)] Eval cell ${cell}: LIBERO root ${CELL_ROOT:-<env>} cfg ${CELL_CFG}"
-      if [ -n "${CELL_ROOT}" ]; then
-        CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}")
-        CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${CELL_ROOT}:${EVAL_CLIENT_PYTHONPATH}" LIBERO_HOME="${CELL_ROOT}" \
-          LIBERO_CONFIG_PATH="${CELL_CFG}" \
-          "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
-      else
-        CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" LIBERO_CONFIG_PATH="${CELL_CFG}" \
-          "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" "${CELL_ARGS[@]}"
-      fi
+      echo "[$(date -u +%FT%TZ)] Eval cell ${cell}: LIBERO root ${CELL_ROOT:-<env>} cfg ${CELL_CFG} workers ${EVAL_WORKERS}"
+      if [ -n "${CELL_ROOT}" ]; then CELL_ARGS+=(--expected-libero-root "${CELL_ROOT}"); fi
+      run_eval_cell "cell ${cell}" "${CELL_ROOT}" "${CELL_CFG}" "${CELL_ARGS[@]}"
     done
   else
-    CUDA_VISIBLE_DEVICES=0 HOME="${EVAL_HOME}" PYTHONPATH="${EVAL_CLIENT_PYTHONPATH}" "${EVAL_PYTHON_BIN}" -B "${SCRIPT_DIR}/eval_spatial_v2_libero.py" \
-      "${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --cells "${EVAL_CELLS}"
+    run_eval_cell "cells ${EVAL_CELLS}" "" "" "${COMMON_EVAL_ARGS[@]}" ${POLICY_ARGS[@]+"${POLICY_ARGS[@]}"} --cells "${EVAL_CELLS}"
   fi
 
   if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ]; then

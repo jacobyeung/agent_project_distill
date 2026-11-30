@@ -1519,6 +1519,9 @@ def test_libero_policy_worker_subprocess_roundtrip_matches_in_process(tmp_path: 
         assert rd["single_checkpoint_verified"] is True and rd["da3_metric_exported"] is False
         assert rd["model_weight_files"] and rd["extra_safetensors"] == [] and rd["has_geo_to_base_aligner"] is True
         assert rd["geo_to_base_mode"] == "learned_se3" and rd["external_tools"] == 0
+        # One untimed startup warmup forward ran in the worker; the timed lists start empty
+        assert rd["warmup"]["calls"] == 1 and len(rd["warmup"]["latency_ms"]) == 1 and remote.latencies_ms == []
+        assert remote.warmup() == rd["warmup"] and remote.nonfinite_action_chunks == 0
         assert remote.chunk_shape == local.chunk_shape == (8, 7)
         assert remote.fp32_receipt == local.fp32_receipt
         rng = np.random.default_rng(3)
@@ -2173,3 +2176,365 @@ def test_orchard_launcher_exports_torch_force_no_weights_only_load_to_eval_clien
     sec8 = launcher[launcher.index("# 8. Closed-loop pose-free evaluation"):]
     assert sec8.index('export MESA_SHADER_CACHE_DIR=') < sec8.index("export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1") \
         < sec8.index("COMMON_EVAL_ARGS=(")
+
+
+
+# ---------------------------------------------------------------------------
+# Stage-4a full eval: EVAL_WORKERS parallel shards (--no-merge) + one strict --merge-only pass, exact pooled latency
+# across cells, startup warmup, and fail-closed nonfinite_action_chunks.
+# ---------------------------------------------------------------------------
+
+
+def _install_fake_libero(monkeypatch, root: Path, *, plus: bool) -> None:
+    """In-process stand-in for LIBERO-master / LIBERO-plus-main: 10 (or 40) tasks, a cheap scripted env."""
+    import types
+
+    inner = root / "libero" / "libero"
+    (inner / "benchmark").mkdir(parents=True, exist_ok=True)
+    (inner / "__init__.py").write_text("", encoding="utf-8")
+    if plus:
+        (inner / "benchmark" / "task_classification.json").write_text("{}", encoding="utf-8")
+    n_tasks = 40 if plus else 10
+
+    class _Suite:
+        def __init__(self):
+            self.n_tasks = n_tasks
+
+        def get_task(self, i):
+            lang = f"pick up object {i}" + (" view 1 2 initstate 0" if plus else "")
+            return types.SimpleNamespace(name=f"task{i}", language=lang, problem_folder="p", bddl_file=f"t{i}.bddl")
+
+        def get_task_init_states(self, i):
+            return [np.full(4, float(i * 100 + k)) for k in range(50)]
+
+    class _Env:
+        def __init__(self, bddl_file_name, **kw):
+            self.bddl = bddl_file_name
+            self.t = 0
+            self.goal = None
+
+        def seed(self, s):
+            pass
+
+        def reset(self):
+            self.t = 0
+
+        def _obs(self):
+            img = np.full((8, 8, 3), 7, dtype=np.uint8)
+            return {"agentview_image": img, "robot0_eye_in_hand_image": img,
+                    "robot0_eef_pos": np.array([0.0, 0.0, 1.0]) + 0.001 * self.t,
+                    "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]), "robot0_gripper_qpos": np.array([0.04, -0.04])}
+
+        def set_init_state(self, st):
+            v = int(np.asarray(st).reshape(-1)[0])
+            self.goal = 14 if (v // 100 + v % 100) % 2 == 0 else None  # (task + trial) even -> success at step 14
+            return self._obs()
+
+        def step(self, action):
+            self.t += 1
+            return self._obs(), 0.0, bool(self.goal is not None and self.t >= self.goal), {}
+
+        def close(self):
+            pass
+
+    lib = types.ModuleType("libero")
+    lib.__file__ = None
+    lib.__path__ = [str(root / "libero")]
+    libl = types.ModuleType("libero.libero")
+    libl.__file__ = str(inner / "__init__.py")
+    libl.get_libero_path = lambda k: str(inner / k)
+    bm = types.ModuleType("libero.libero.benchmark")
+    bm.__file__ = str(inner / "benchmark" / "__init__.py")
+    bm.get_benchmark_dict = lambda: {"libero_spatial": _Suite}
+    envs = types.ModuleType("libero.libero.envs")
+    envs.OffScreenRenderEnv = _Env
+    libl.benchmark, libl.envs, lib.libero = bm, envs, libl
+    for name, mod in (("libero", lib), ("libero.libero", libl), ("libero.libero.benchmark", bm),
+                      ("libero.libero.envs", envs)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+class _ShardStubPolicy(eval_mod.SpatialV2LiberoPolicy):
+    """Real replan/velocity/warmup code; scripted forward: first-ever call is a 400 ms 'cold JIT' call."""
+
+    nan_on_timed_call: Optional[int] = None
+
+    def __init__(self, bundle_dir, **kw):
+        self.bundle_dir = Path(bundle_dir)
+        self.replan_steps = 8
+        self.pos_scale_m = data_mod.DEFAULT_POS_SCALE_M
+        self._vel_tracker = eval_mod.AdjacentFrameVelocityTracker(pos_scale_m=self.pos_scale_m)
+        self._lang, self._chunk_buf, self._chunk_idx, self.last_gripper_vel = "", None, 0, None
+        self.latencies_ms = []
+        self.action_chunks_total = 0
+        self.nonfinite_action_chunks = 0
+        self.warmup_receipt = {"calls": 0}
+        self.geo_to_base_mode = "learned_se3"
+        self.fp32_receipt = {"deltanet_fp32_count": 72}
+        self.fast_deltanet_backend = "solve_triangular"
+        self.action_exit_layer = None
+        self._ever = 0
+
+    @property
+    def chunk_shape(self):
+        return (8, 7)
+
+    def predict_action_chunk(self, wrist_rgb_u8, agent_rgb_u8, proprio, lang=None, *, gripper_vel=None):
+        self._ever += 1
+        lat = 400.0 if self._ever == 1 else 100.0 + float(len(self.latencies_ms) % 7)
+        self.latencies_ms.append(lat)
+        chunk = np.zeros((8, 7), dtype=np.float32)
+        chunk[:, 6] = -1.0
+        if self.nan_on_timed_call is not None and len(self.latencies_ms) == self.nan_on_timed_call:
+            chunk[2, 3] = np.nan
+        eval_mod.check_action_chunk_finite(self, chunk, source="shard stub")
+        return chunk, lat, {}
+
+
+def _meta_samples(cell_dir: Path, post: bool):
+    out = []
+    for _, fp in eval_mod.worker_meta_files(cell_dir):
+        for r in json.loads(fp.read_text())["runs"]:
+            lat = r["latencies_ms"]
+            out += lat[1:] if (post and r["first_call_of_process"]) else lat
+    return out
+
+
+def test_eval_workers_no_merge_then_merge_only_union_pooled_latency_and_nonfinite_fail_closed(tmp_path: Path, monkeypatch):
+    """`--workers 2 --worker 0/1 --no-merge` + `--merge-only`: exact episode union (0 duplicates), pooled top-level
+    latency over both cells, nonfinite_action_chunks == 0; a NaN chunk fails closed; EVAL_WORKERS=1 still works."""
+    monkeypatch.delenv("LIBERO_HOME", raising=False)
+    monkeypatch.setattr(eval_mod, "SpatialV2LiberoPolicy", _ShardStubPolicy)
+    master, plus = tmp_path / "LIBERO-master", tmp_path / "LIBERO-plus-main"
+    ids_json = tmp_path / "plus_camera_ids.json"
+    ids_json.write_text(json.dumps({"ids": {"libero_spatial": [3, 7, 11, 19, 23]}}), encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    out = tmp_path / "eval"
+    base = ["--bundle-dir", str(bundle), "--out-dir", str(out), "--device", "cpu", "--plus-camera-ids", str(ids_json)]
+    ord_cell = ["--cells", "libero_spatial:50", "--max-tasks", "2", "--max-episodes-per-task", "3"]
+    cam_cell = ["--cells", "plus_camera:libero_spatial", "--max-tasks", "5"]
+    ord_dir, cam_dir = out / "libero_spatial", out / "plus_camera_libero_spatial"
+
+    with pytest.raises(SystemExit):
+        eval_mod.parse_args(base + ["--workers", "2", "--worker", "2"])
+    with pytest.raises(SystemExit):
+        eval_mod.parse_args(base + ["--merge-only", "--no-merge"])
+
+    # 1. Ordinary cell: worker 0 (default 1 startup warmup) then worker 1 (--warmup-calls 0: its cold call is timed)
+    _install_fake_libero(monkeypatch, master, plus=False)
+    eval_mod.main(base + ord_cell + ["--workers", "2", "--worker", "0", "--no-merge"])
+    assert not (ord_dir / "summary.json").exists() and not (out / "eval_summary.json").exists()
+    with pytest.raises(RuntimeError, match=r"metas for workers \[0\], expected \[0, 1\]"):
+        eval_mod.main(base + ord_cell + ["--workers", "2", "--merge-only"])
+    eval_mod.main(base + ord_cell + ["--workers", "2", "--worker", "1", "--no-merge", "--warmup-calls", "0"])
+    assert not (ord_dir / "summary.json").exists() and not (out / "eval_summary.json").exists()
+    m0 = json.loads((ord_dir / "w0_meta.json").read_text())
+    m1 = json.loads((ord_dir / "w1_meta.json").read_text())
+    assert m0["worker_pairs"] == [[0, 0], [0, 2], [1, 1]] and m1["worker_pairs"] == [[0, 1], [1, 0], [1, 2]]
+    assert m0["runs"][0]["warmup"]["calls"] == 1 and m1["runs"][0]["warmup"]["calls"] == 0
+    assert max(m0["runs"][0]["latencies_ms"]) < 400.0 and m1["runs"][0]["latencies_ms"][0] == 400.0
+    eval_mod.main(base + ord_cell + ["--workers", "2", "--merge-only"])
+    s_ord = json.loads((ord_dir / "summary.json").read_text())
+    rows = [json.loads(l) for w in (0, 1) for l in (ord_dir / f"w{w}.jsonl").read_text().splitlines() if l.strip()]
+    keys = sorted((r["task_id"], r["trial"]) for r in rows)
+    assert keys == [(t, k) for t in range(2) for k in range(3)] and len(set(keys)) == len(keys) == 6
+    assert s_ord["episodes"] == s_ord["expected_episodes"] == 6 and s_ord["complete"] is True
+    assert s_ord["duplicate_episode_rows"] == 0 and s_ord["workers_merged"] == [0, 1] and s_ord["eval_workers"] == 2
+    assert s_ord["success"] == 3 and s_ord["rate_pct"] == 50.0  # (task + trial) even succeeds
+    assert s_ord["nonfinite_action_chunks"] == 0 and s_ord["action_chunks_all_finite"] is True
+    assert s_ord["action_chunks"] == len(_meta_samples(ord_dir, post=False)) > 0
+    lat_o = s_ord["latency"]
+    assert lat_o["all_calls"]["count"] == len(_meta_samples(ord_dir, post=False))
+    assert lat_o["count"] == lat_o["post_warmup"]["count"] == lat_o["all_calls"]["count"] - 2  # 1st call of each process
+    # worker 1's cold 400 ms call is in all_calls only; worker 0's was absorbed by its untimed startup warmup
+    assert _meta_samples(ord_dir, post=False).count(400.0) == 1 and 400.0 not in _meta_samples(ord_dir, post=True)
+    assert lat_o["all_calls"]["mean_ms"] > lat_o["post_warmup"]["mean_ms"] and lat_o["post_warmup"]["p99_ms"] < 110.0
+    assert s_ord["libero_binding"]["worker_planned_episodes_by_worker"] == {"0": 3, "1": 3}
+
+    # 2. +Cam cell (LIBERO-plus-main) with the same two-worker flow; the merge pools both cells
+    _install_fake_libero(monkeypatch, plus, plus=True)
+    for w in (0, 1):
+        eval_mod.main(base + cam_cell + ["--workers", "2", "--worker", str(w), "--no-merge"])
+    eval_mod.main(base + cam_cell + ["--workers", "2", "--merge-only"])
+    s_cam = json.loads((cam_dir / "summary.json").read_text())
+    assert s_cam["episodes"] == s_cam["expected_episodes"] == 5 and s_cam["complete"] is True
+    assert s_cam["libero_binding"]["installation_kind"] == "libero_plus" and s_cam["nonfinite_action_chunks"] == 0
+    ev = json.loads((out / "eval_summary.json").read_text())
+    assert set(ev["cells"]) == {"libero_spatial:50", "plus_camera:libero_spatial"}
+    assert ev["paired_cam_drop_pp"] == round(s_ord["rate_pct"] - s_cam["rate_pct"], 2)
+    assert ev["nonfinite_action_chunks"] == 0 and ev["action_chunks_all_finite"] is True
+    assert ev["action_chunks"] == s_ord["action_chunks"] + s_cam["action_chunks"]
+    assert ev["policy_runtime"]["eval_workers"] == 2 and ev["fp32_receipt"] == {"deltanet_fp32_count": 72}
+    top, by_cell = ev["latency"], ev["latency_by_cell"]
+    assert set(by_cell) == set(ev["cells"]) and by_cell["plus_camera:libero_spatial"] == s_cam["latency"]
+    pooled_post = _meta_samples(ord_dir, post=True) + _meta_samples(cam_dir, post=True)
+    pooled_all = _meta_samples(ord_dir, post=False) + _meta_samples(cam_dir, post=False)
+    assert top["count"] == len(pooled_post) == by_cell["libero_spatial:50"]["count"] + by_cell["plus_camera:libero_spatial"]["count"]
+    assert top["all_calls"]["count"] == len(pooled_all)
+    assert top["p50_ms"] == round(float(np.percentile(pooled_post, 50)), 3)
+    assert top["p95_ms"] == round(float(np.percentile(pooled_post, 95)), 3)
+    assert top["mean_ms"] == round(float(np.mean(pooled_post)), 3)
+    assert top["cells_pooled"] == ["libero_spatial:50", "plus_camera:libero_spatial"] and "exact" in top["pooling"]
+    assert top != by_cell["plus_camera:libero_spatial"]  # not the last cell repeated
+
+    # 3. A duplicated (task_id, trial) row fails the merge closed
+    dup = (ord_dir / "w0.jsonl").read_text().splitlines()[0]
+    with (ord_dir / "w1.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(dup + "\n")
+    with pytest.raises(RuntimeError, match="duplicate"):
+        eval_mod.main(base + ord_cell + ["--workers", "2", "--merge-only"])
+
+    # 4. NaN action chunk: the worker raises NonFiniteActionChunkError before stepping it, records the count, and
+    #    neither the strict merge nor the lenient aggregate lets the cell through
+    out_nan = tmp_path / "eval_nan"
+    base_nan = ["--bundle-dir", str(bundle), "--out-dir", str(out_nan), "--device", "cpu", "--plus-camera-ids", str(ids_json)]
+    _install_fake_libero(monkeypatch, master, plus=False)
+    monkeypatch.setattr(_ShardStubPolicy, "nan_on_timed_call", 3)
+    with pytest.raises(eval_mod.NonFiniteActionChunkError, match="non-finite action chunk"):
+        eval_mod.main(base_nan + ord_cell + ["--workers", "2", "--worker", "0", "--no-merge"])
+    monkeypatch.setattr(_ShardStubPolicy, "nan_on_timed_call", None)
+    eval_mod.main(base_nan + ord_cell + ["--workers", "2", "--worker", "1", "--no-merge"])
+    mn = json.loads((out_nan / "libero_spatial" / "w0_meta.json").read_text())
+    assert mn["runs"][0]["nonfinite_action_chunks"] == 1 and mn["runs"][0]["completed"] is False
+    assert "NonFiniteActionChunkError" in mn["runs"][0]["error"]
+    with pytest.raises(RuntimeError, match="did not complete"):
+        eval_mod.main(base_nan + ord_cell + ["--workers", "2", "--merge-only"])
+    with pytest.raises(eval_mod.NonFiniteActionChunkError):
+        eval_mod.aggregate_libero_cell(out_nan / "libero_spatial", "libero_spatial:50", strict=False)
+    s_nan = json.loads((out_nan / "libero_spatial" / "summary.json").read_text())
+    assert s_nan["nonfinite_action_chunks"] == 1 and s_nan["action_chunks_all_finite"] is False
+    assert not (out_nan / "eval_summary.json").exists()
+
+    # 5. Remote client: a worker NaN reply / worker-side NaN error both count and raise NonFiniteActionChunkError
+    import queue as _queue
+
+    rem = eval_mod.RemoteSpatialV2LiberoPolicy.__new__(eval_mod.RemoteSpatialV2LiberoPolicy)
+    rem._chunk_shape, rem.latencies_ms, rem.ipc_roundtrip_ms = (8, 7), [], []
+    rem.action_chunks_total, rem.nonfinite_action_chunks, rem._lang = 0, 0, "x"
+    rem._vel_tracker, rem.call_timeout_s = eval_mod.AdjacentFrameVelocityTracker(), 5.0
+    bad = np.zeros((8, 7)).tolist()
+    bad[0][0] = float("nan")
+    rem._send = lambda payload: None
+    rem._recv = lambda timeout_s: {"ok": True, "action_chunk": bad, "latency_ms": 101.0, "diag": {}}
+    img = np.zeros((8, 8, 3), dtype=np.uint8)
+    with pytest.raises(eval_mod.NonFiniteActionChunkError):
+        rem.predict_action_chunk(img, img, np.zeros(8, dtype=np.float32), gripper_vel=np.zeros(3, dtype=np.float32))
+    assert rem.nonfinite_action_chunks == 1 and rem.action_chunks_total == 1
+    del rem._recv
+    rem._queue = _queue.Queue()
+    rem._queue.put(eval_mod.IPC_PREFIX + json.dumps({"ok": False, "error": "NonFiniteActionChunkError", "nonfinite_action_chunk": True}))
+    with pytest.raises(eval_mod.NonFiniteActionChunkError):
+        eval_mod.RemoteSpatialV2LiberoPolicy._recv(rem, timeout_s=5.0)
+    assert rem.nonfinite_action_chunks == 2 and rem.action_chunks_total == 2
+
+    # 6. EVAL_WORKERS=1 (no shard flags): one process writes w0 shard + summary.json + eval_summary.json as before
+    out1 = tmp_path / "eval_single"
+    _install_fake_libero(monkeypatch, master, plus=False)
+    eval_mod.main(["--bundle-dir", str(bundle), "--out-dir", str(out1), "--device", "cpu", "--plus-camera-ids",
+                   str(ids_json)] + ord_cell)
+    s1 = json.loads((out1 / "libero_spatial" / "summary.json").read_text())
+    assert s1["episodes"] == 6 and s1["complete"] is True and s1["merge_mode"] == "single_process"
+    assert sorted(p.name for p in (out1 / "libero_spatial").iterdir()) == ["summary.json", "w0.jsonl", "w0_meta.json"]
+    ev1 = json.loads((out1 / "eval_summary.json").read_text())
+    assert ev1["nonfinite_action_chunks"] == 0 and ev1["latency"]["count"] == s1["latency"]["count"]
+    assert ev1["latency"]["startup_warmup_calls"] == [1] and ev1["latency"]["all_calls"]["p99_ms"] < 110.0
+
+
+# Fake e_lb python for the EVAL_WORKERS launcher test: one log line per call (parallel-safe), scripted worker exits.
+_EVAL_WORKERS_LB_PY = r"""#!/usr/bin/env bash
+args="$*"
+echo "CALL ${args} || ENV CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-<unset>} VLA_LOG_DIR=${VLA_LOG_DIR-} HOME=${HOME} MESA=${MESA_SHADER_CACHE_DIR-} TRITON=${TRITON_CACHE_DIR-} OMP=${OMP_NUM_THREADS-} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH-}" >> "${FAKE_PY_LOG}"
+case "${args}" in *eval_spatial_v2_libero.py*) ;; *) exit 0 ;; esac
+out=""; prev=""
+for a in "$@"; do [ "${prev}" = "--out-dir" ] && out="${a}"; prev="${a}"; done
+if [[ "${args}" == *--no-merge* ]]; then
+  w="$(sed -E 's/.*--worker ([0-9]+).*/\1/' <<< "${args}")"
+  if [ -n "${FAIL_WORKER:-}" ]; then
+    if [ "${w}" = "${FAIL_WORKER}" ]; then echo "EXIT w${w} rc=7" >> "${FAKE_PY_LOG}"; exit 7; fi
+    exec sleep 60
+  fi
+  [ "${w}" = "0" ] && sleep 1
+  echo "EXIT w${w} rc=0" >> "${FAKE_PY_LOG}"
+  exit 0
+fi
+mkdir -p "${out}"; echo '{"cells": {}}' > "${out}/eval_summary.json"
+exit 0
+"""
+
+
+def test_orchard_launcher_eval_workers_parallel_isolated_fail_closed_then_merge_only(tmp_path: Path):
+    """EVAL_WORKERS=2: per cell, two shard clients on CUDA_VISIBLE_DEVICES=0/1 with their own VLA_LOG_DIR, HOME and
+    GL/Triton caches; --merge-only runs only after both exit 0; a failing worker 1 stops the rest and skips the merge."""
+    import subprocess
+    import time as _time
+
+    launcher = THIS_DIR / "orchard_vla_libero_s2_launch.sh"
+    assert subprocess.run(["bash", "-n", str(launcher)], check=False).returncode == 0
+    common = {"EVAL_SKIP_GPU_COUNT_CHECK": "1", "EVAL_WORKER_POLL_S": "0.2", "CUDA_VISIBLE_DEVICES": "",
+              "SLURM_CPUS_PER_TASK": "32"}
+
+    # 1. Success: 2 cells x (2 workers + 1 merge)
+    res, work, f = _run_eval_only_launcher(tmp_path / "ok", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                           env_over={**common, "EVAL_WORKERS": "2"})
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    log = f["py_log"].read_text().splitlines()
+    ev = [ln for ln in log if "eval_spatial_v2_libero.py" in ln]
+    assert len(ev) == 6, log
+    for cell, cfg in (("--cells libero_spatial:1", "libero_cfg_master"), ("--cells plus_camera:libero_spatial", "libero_cfg_plus")):
+        cell_calls = [ln for ln in ev if cell in ln]
+        assert len(cell_calls) == 3, cell_calls
+        for w in (0, 1):
+            (wl,) = [ln for ln in cell_calls if f"--workers 2 --worker {w} --no-merge" in ln]
+            env = wl.split(" || ENV ")[1]
+            assert f"CUDA_VISIBLE_DEVICES={w} " in env and f"VLA_LOG_DIR={work}/logs/w{w} " in env
+            assert f"HOME={work}/fake_home/w{w} " in env and f"MESA={work}/cache/mesa/w{w} " in env
+            assert f"TRITON={work}/cache/triton/w{w} " in env and env.endswith(cfg)
+            assert " OMP=8 " in env  # 32 CPUs / (2 processes x 2 shards)
+            assert "--max-tasks 1" in wl and f"--policy-python {f['py_sv']}" in wl
+        (ml,) = [ln for ln in cell_calls if "--merge-only" in ln]
+        assert "--workers 2 --merge-only" in ml and "--no-merge" not in ml and "--worker " not in ml
+        assert "CUDA_VISIBLE_DEVICES= " in ml and f"VLA_LOG_DIR={work}/logs " in ml and f"HOME={work}/fake_home " in ml
+    # --merge-only for each cell comes after BOTH of that cell's workers exited 0 (worker 0 is the slow one)
+    merges = [i for i, ln in enumerate(log) if "--merge-only" in ln]
+    exits = [i for i, ln in enumerate(log) if ln.startswith("EXIT w")]
+    assert len(merges) == 2 and len(exits) == 4 and all(log[i].endswith("rc=0") for i in exits)
+    assert exits[1] < merges[0] < exits[2] < exits[3] < merges[1]
+    assert log[exits[1]] == "EXIT w0 rc=0"
+    for w in (0, 1):
+        assert (work / "logs" / f"w{w}").is_dir() and (work / "fake_home" / f"w{w}").is_dir()
+    assert "[w0] " in res.stdout or "parallel workers" in res.stdout
+    assert (f["gcs"] / "bkt" / "out" / "evalonly_test" / "eval" / "eval_summary.json").is_file()
+
+    # 2. Slurm-style CUDA_VISIBLE_DEVICES list: worker w gets the w-th allocated GPU; too few GPUs fails closed
+    res, work, f = _run_eval_only_launcher(tmp_path / "slurm", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                           env_over={**common, "EVAL_WORKERS": "2", "CUDA_VISIBLE_DEVICES": "4,6"})
+    assert res.returncode == 0, res.stderr[-3000:]
+    wl = [ln for ln in f["py_log"].read_text().splitlines() if "--no-merge" in ln]
+    assert sorted(ln.split("CUDA_VISIBLE_DEVICES=")[1].split()[0] for ln in wl) == ["4", "4", "6", "6"]
+    res, _, f = _run_eval_only_launcher(tmp_path / "fewgpu", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                        env_over={**common, "EVAL_WORKERS": "2", "CUDA_VISIBLE_DEVICES": "0"})
+    assert res.returncode != 0 and "only 1 GPU(s) visible" in res.stderr
+    for bad in ("0", "abc", "-1"):
+        res, _, f = _run_eval_only_launcher(tmp_path / f"bad{bad}", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                            env_over={**common, "EVAL_WORKERS": bad})
+        assert res.returncode != 0 and "must be a positive integer" in res.stderr, res.stderr[-2000:]
+        assert not f["py_log"].is_file() or "eval_spatial_v2_libero.py" not in f["py_log"].read_text()
+
+    # 3. Worker 1 exits 7 while worker 0 is still running: the launcher stops worker 0, never merges, never uploads
+    t0 = _time.monotonic()
+    res, work, f = _run_eval_only_launcher(tmp_path / "fail", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                           env_over={**common, "EVAL_WORKERS": "2", "FAIL_WORKER": "1"})
+    assert _time.monotonic() - t0 < 45.0  # worker 0 sleeps 60 s unless the launcher stops it
+    assert res.returncode != 0 and "worker(s) w1(rc=7) exited non-zero" in res.stderr, res.stderr[-3000:]
+    log = f["py_log"].read_text()
+    assert "--merge-only" not in log and "--cells plus_camera" not in log  # the second cell never started
+    assert log.count("--no-merge") == 2 and "EXIT w1 rc=7" in log
+    assert not (f["gcs"] / "bkt" / "out" / "evalonly_test" / "eval").exists()
+
+    # 4. Default EVAL_WORKERS=1: unchanged single-process calls (no shard flags, GPU 0, shared logs/fake_home)
+    res, work, f = _run_eval_only_launcher(tmp_path / "one", with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY, env_drop=("VLA_LOG_DIR",),
+                                           env_over=common)
+    assert res.returncode == 0, res.stderr[-3000:]
+    ev = [ln for ln in f["py_log"].read_text().splitlines() if "eval_spatial_v2_libero.py" in ln]
+    assert len(ev) == 2 and not any(x in ln for ln in ev for x in ("--workers", "--no-merge", "--merge-only"))
+    assert all(f"CUDA_VISIBLE_DEVICES=0 VLA_LOG_DIR={work}/logs HOME={work}/fake_home " in ln for ln in ev), ev
