@@ -21,6 +21,12 @@ Modes:
     `episode_id`s and covers exactly the selected manifest episodes, then writes pooled
     `summary.json`, merged `episodes.jsonl`, `eval_meta.json`, `eval_summary.json`, `EVAL_COMPLETE`.
 
+Blank-frame guard: an all-black RGB frame (max == 0) at any episode reset, or 3 consecutive all-black step frames,
+raises `RuntimeError` (broken EGL / renderer or scene reload); isolated dark frames are counted in `blank_frames_seen`.
+Renderer provenance (`habitat_gpu_mode`, `libgl_always_software`, `egl_vendor_files`, `habitat_numba`,
+`lp_num_threads`, `blank_frames_seen`) is written to every meta / summary file; `--merge-only` refuses shards
+rendered with different EGL backends.
+
 Paths: `--navrun-root` > `$NAVRUN_ROOT` > the trinity-2-28 default. `navrun/paths.py` resolves
 `navrun_inputs` as the sibling of the navrun project directory.
 """
@@ -415,6 +421,41 @@ def _check_mesa_llvm_isolation(gpu_device_id: int) -> None:
         )
 
 
+BLANK_STREAK_LIMIT = 3  # consecutive all-black step frames that abort the run (a reset frame aborts at once)
+
+
+def _rgb_is_blank(rgb: object) -> bool:
+    a = np.asarray(rgb)
+    return a.size == 0 or int(a.max()) == 0
+
+
+def _blank_frame_error(ep: object, step: int, streak: int, habitat_gpu_mode: Optional[str] = None) -> RuntimeError:
+    where = (
+        "at episode reset (step 0)"
+        if step == 0
+        else f"for {streak} consecutive steps (steps {step - streak + 1}..{step})"
+    )
+    return RuntimeError(
+        f"Blank RGB frame rendered {where}: episode_id={getattr(ep, 'episode_id', '?')} "
+        f"scene={getattr(ep, 'scene', '?')} (all pixels 0). The EGL renderer or scene load is broken "
+        f"(habitat_gpu_mode={habitat_gpu_mode!r}, "
+        f"__EGL_VENDOR_LIBRARY_FILENAMES={os.environ.get('__EGL_VENDOR_LIBRARY_FILENAMES')!r}); "
+        "refusing to score blank frames"
+    )
+
+
+def renderer_provenance(habitat_gpu_mode: Optional[str], blank_frames_seen: int) -> dict:
+    """How this Habitat process rendered (EGL backend + numba stub state); identical across pooled shards."""
+    return {
+        "habitat_gpu_mode": habitat_gpu_mode or None,
+        "libgl_always_software": os.environ.get("LIBGL_ALWAYS_SOFTWARE"),
+        "egl_vendor_files": os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES"),
+        "habitat_numba": getattr(sys.modules.get("numba"), "__version__", None),
+        "lp_num_threads": os.environ.get("LP_NUM_THREADS"),
+        "blank_frames_seen": int(blank_frames_seen),
+    }
+
+
 class _HabitatGpuProxy:
     """Delegates to `habitat_sim` but pins `SimulatorConfiguration().gpu_device_id` (CUDA device id matched against
     each EGL device's EGL_CUDA_DEVICE_NV; -1 = Magnum's default EGL device, selectable with MAGNUM_DEVICE)."""
@@ -553,6 +594,7 @@ def evaluate_closed_loop(
     num_workers: int = 1,
     habitat_gpu_device_id: Optional[int] = None,
     worker_cuda_visible_devices: Optional[str] = None,
+    habitat_gpu_mode: Optional[str] = None,
 ) -> dict:
     sharded = worker_idx is not None
     if habitat_gpu_device_id is not None and int(habitat_gpu_device_id) < -1:
@@ -592,6 +634,7 @@ def evaluate_closed_loop(
     all_policy_ms: List[float] = []
     all_total_step_ms: List[float] = []
     action_counts = {name: 0 for name in ACTION_NAMES}
+    blank_frames_seen = 0
 
     # Group by scene to avoid repeated GLB reloads while keeping deterministic episode_id order per scene
     by_scene: Dict[str, List[object]] = {}
@@ -641,6 +684,10 @@ def evaluate_closed_loop(
             for idx, ep in enumerate(ordered_eps, start=1):
                 t_ep = time.time()
                 rgb = env.reset(ep)
+                if _rgb_is_blank(rgb):  # broken EGL init or broken in-process scene reload
+                    blank_frames_seen += 1
+                    raise _blank_frame_error(ep, 0, 1, habitat_gpu_mode)
+                blank_streak = 0
                 start_pos = env.position.copy()
                 start_heading = float(env.heading)
                 client.reset(ep.episode_id, ep.instruction)
@@ -684,6 +731,13 @@ def evaluate_closed_loop(
 
                     pos_before = env.position.copy()
                     rgb = env.step(act_name)
+                    if _rgb_is_blank(rgb):
+                        blank_frames_seen += 1
+                        blank_streak += 1
+                        if blank_streak >= BLANK_STREAK_LIMIT:
+                            raise _blank_frame_error(ep, step_i + 1, blank_streak, habitat_gpu_mode)
+                    else:
+                        blank_streak = 0
                     pos_after = env.position.copy()
                     step_disp = float(np.linalg.norm(pos_after - pos_before))
                     if act_id == 1:
@@ -778,6 +832,7 @@ def evaluate_closed_loop(
         "min_stop_steps": int(min_stop_steps),
         "navrun_root": str(Path(navrun_paths.ROOT)),
         "navrun_inputs": str(Path(navrun_paths.INPUTS)),
+        **renderer_provenance(habitat_gpu_mode, blank_frames_seen),
     }
 
     if sharded:
@@ -798,9 +853,6 @@ def evaluate_closed_loop(
                 else os.environ.get("CUDA_VISIBLE_DEVICES")
             ),
             "magnum_device": os.environ.get("MAGNUM_DEVICE"),
-            "egl_vendor_files": os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES"),
-            "libgl_always_software": os.environ.get("LIBGL_ALWAYS_SOFTWARE"),
-            "habitat_numba": getattr(sys.modules.get("numba"), "__version__", None),
             "shm_path": str(shm_path),
             "action_counts": action_counts,
             "elapsed_s": elapsed_s,
@@ -830,7 +882,19 @@ def evaluate_closed_loop(
     return summary
 
 
-MERGE_EQUAL_META_KEYS = ("max_steps", "image_size", "hfov_deg", "temperature", "min_stop_steps")
+MERGE_EQUAL_META_KEYS = (
+    "max_steps",
+    "image_size",
+    "hfov_deg",
+    "temperature",
+    "min_stop_steps",
+    # renderer provenance: pooling shards rendered on different EGL backends / numba stub states is invalid
+    "habitat_gpu_mode",
+    "libgl_always_software",
+    "egl_vendor_files",
+    "habitat_numba",
+)
+MERGE_PROVENANCE_KEYS = ("habitat_gpu_mode", "libgl_always_software", "egl_vendor_files", "habitat_numba")
 MERGE_EQUAL_READY_KEYS = ("fast_deltanet_backend", "action_exit_layer")
 
 
@@ -934,6 +998,17 @@ def merge_worker_outputs(
     if problems:
         raise RuntimeError("MERGE_FAILED (fail-closed): " + "; ".join(problems))
 
+    lp_threads = sorted({str(m.get("lp_num_threads")) for m in worker_meta})
+    provenance = {
+        **{k: worker_meta[0].get(k) for k in MERGE_PROVENANCE_KEYS},
+        "lp_num_threads": (
+            worker_meta[0].get("lp_num_threads")
+            if len(lp_threads) == 1
+            else [m.get("lp_num_threads") for m in worker_meta]
+        ),
+        "blank_frames_seen": int(sum(int(m.get("blank_frames_seen") or 0) for m in worker_meta)),
+    }
+
     order = {eid: i for i, eid in enumerate(expected_ids)}
     merged = sorted(all_rows, key=lambda r: order[str(r["episode_id"])])
     if sum(1 for r in merged if r.get("steps", 0) > 0) and len(policy_ms) != sum(int(r["steps"]) for r in merged):
@@ -955,6 +1030,7 @@ def merge_worker_outputs(
         "hfov_deg": worker_meta[0].get("hfov_deg"),
         "temperature": worker_meta[0].get("temperature"),
         "min_stop_steps": worker_meta[0].get("min_stop_steps"),
+        **provenance,
         "worker_ready": [m.get("worker_ready") for m in worker_meta],
         **build_summary(merged, policy_ms, e2e_ms, action_counts),
         "elapsed_s_max_worker": max(float(m.get("elapsed_s", 0.0)) for m in worker_meta),
@@ -969,6 +1045,7 @@ def merge_worker_outputs(
         "num_episodes_expected": len(expected_ids),
         "num_episodes_merged": len(merged),
         "duplicates": 0,
+        **provenance,
         "workers": worker_meta,
     }
     with (out_dir / "episodes.jsonl").open("w", encoding="utf-8") as jf:
@@ -1038,6 +1115,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="CUDA_VISIBLE_DEVICES for the nav_policy_worker.py subprocess only (default $NAV_WORKER_CUDA_VISIBLE_DEVICES, "
         "else inherit); the Habitat process keeps its own CUDA_VISIBLE_DEVICES",
     )
+    ap.add_argument(
+        "--habitat-gpu-mode",
+        type=str,
+        default=os.environ.get("HABITAT_GPU_MODE") or None,
+        choices=["auto", "index", "cvd", "scan", "default", "mesa"],
+        help="Launcher-resolved Habitat EGL mode (recorded as renderer provenance; default $HABITAT_GPU_MODE)",
+    )
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument(
         "--allow-untrained-nav-head",
@@ -1087,6 +1171,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         num_workers=args.num_workers,
         habitat_gpu_device_id=args.habitat_gpu_device_id,
         worker_cuda_visible_devices=args.worker_cuda_visible_devices,
+        habitat_gpu_mode=args.habitat_gpu_mode,
     )
 
 

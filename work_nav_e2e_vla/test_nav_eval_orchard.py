@@ -125,9 +125,10 @@ class Environment:
         gid, raw_cvd, env = int(sc.gpu_device_id), os.environ.get('CUDA_VISIBLE_DEVICES'), os.environ
         if env.get('FAKE_SIM_LOG'):
             with open(env['FAKE_SIM_LOG'], 'a') as f:
-                f.write('SIM_LOAD gid=%d cvd=%s magnum=%s vendor=%s sw=%s\\n' % (
+                f.write('SIM_LOAD gid=%d cvd=%s magnum=%s vendor=%s sw=%s lp=%s\\n' % (
                     gid, '<unset>' if raw_cvd is None else raw_cvd, env.get('MAGNUM_DEVICE', ''),
-                    env.get('__EGL_VENDOR_LIBRARY_FILENAMES', ''), env.get('LIBGL_ALWAYS_SOFTWARE', '')))
+                    env.get('__EGL_VENDOR_LIBRARY_FILENAMES', ''), env.get('LIBGL_ALWAYS_SOFTWARE', ''),
+                    env.get('LP_NUM_THREADS', '<unset>')))
         # FAKE_EGL_MODE: physical = EGL_CUDA_DEVICE_NV reports physical ids, reachable only with CVD unset;
         # default = no CUDA id matches, gpu_device_id=-1 renders on MAGNUM_DEVICE in FAKE_EGL_MAGNUM_OK;
         # mesa = only software Mesa EGL renders; off = nothing renders.
@@ -173,8 +174,12 @@ class Environment:
         return self._heading
 
     def frame(self):
-        rng = np.random.default_rng(1000 * self.steps + int(self.episode.episode_id))
         px = int(self.config.rgb_px)
+        # FAKE_SIM_BLANK="<episode_id>:<step>,...": all-black frames (step 0 = the reset frame)
+        blank = [x for x in os.environ.get('FAKE_SIM_BLANK', '').split(',') if x]
+        if '%s:%d' % (self.episode.episode_id, self.steps) in blank:
+            return np.zeros((px, px, 3), dtype=np.uint8)
+        rng = np.random.default_rng(1000 * self.steps + int(self.episode.episode_id))
         return rng.integers(0, 255, size=(px, px, 3), dtype=np.uint8)
 
     def step(self, action):
@@ -240,7 +245,7 @@ for raw in sys.stdin:
         instr, step = req["instruction"], 0; emit({"ok": True}); continue
     time.sleep(float(os.environ.get("FAKE_WORKER_STEP_SLEEP", "0")))
     frame_sum = int(np.asarray(buf, dtype=np.int64).sum())
-    assert frame_sum > 0, "memmap RGB buffer is empty"
+    assert frame_sum > 0 or os.environ.get("FAKE_SIM_BLANK"), "memmap RGB buffer is empty"
     h = int(hashlib.sha256(f"{instr}|{step}".encode()).hexdigest(), 16)
     stop_at = 3 + int(hashlib.sha256(instr.encode()).hexdigest(), 16) % 6
     act = 0 if step >= stop_at else (1 if h % 3 else 2 + h % 2)
@@ -694,6 +699,9 @@ case "${cmd}" in
     ;;
   ls)
     [ "${FAKE_GCLOUD_LS_FAIL:-0}" = 1 ] && { echo "ERROR: (gcloud.storage.ls) injected transient failure" >&2; exit 1; }
+    if [ -n "${FAKE_GCLOUD_LS_FAIL_MATCH:-}" ] && [[ "${args[0]}" == *"${FAKE_GCLOUD_LS_FAIL_MATCH}"* ]]; then
+      echo "ERROR: (gcloud.storage.ls) injected transient failure: 503 Service Unavailable" >&2; exit 1
+    fi
     p="$(map "${args[0]}")"; [ -e "${p}" ] || { echo "One or more URLs matched no objects." >&2; exit 1; }
     if [ -d "${p}" ]; then
       for e in "${p%/}"/*; do n="${e##*/}"; if [ -d "${e}" ]; then echo "${args[0]%/}/${n}/"; else echo "${args[0]%/}/${n}"; fi; done
@@ -774,7 +782,8 @@ def _launcher_sandbox(fake: Dict[str, Path]) -> Dict[str, object]:
     gcfg.mkdir(exist_ok=True)
     (gcfg / "credentials.db").write_text("fake", encoding="utf-8")
     env = os.environ.copy()
-    for k in ("CLOUDSDK_CONFIG", "GCS_LIVE_LOG_URI", "CODE_ROOT", "LOCAL_BUNDLE_DIR", "PYTHON_BIN", "ORCH_MIRROR_PID"):
+    for k in ("CLOUDSDK_CONFIG", "GCS_LIVE_LOG_URI", "CODE_ROOT", "LOCAL_BUNDLE_DIR", "PYTHON_BIN", "ORCH_MIRROR_PID",
+              "LP_NUM_THREADS", "HABITAT_GPU_MODE", "MESA_EGL_VENDOR_JSON", "MESA_LLVMPIPE_DIR", "MESA_LLVMPIPE_TAR"):
         env.pop(k, None)
     env.update(
         {
@@ -794,6 +803,7 @@ def _launcher_sandbox(fake: Dict[str, Path]) -> Dict[str, object]:
             "IMAGE_SIZE": "32",
             "MAX_STEPS": "12",
             "SLURM_JOB_ID": "4242",
+            "SLURM_CPUS_PER_TASK": "32",
             "CUDA_VISIBLE_DEVICES": "0,1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -1207,7 +1217,7 @@ def test_launcher_egl_falls_back_to_gpu_id_minus1_default_then_mesa(fake: Dict[s
     assert f"HABITAT_GPU_MODE=mesa scan_ids= magnum_devices= mesa_json={mesa_json}" in r2.stdout
     for w in range(2):
         assert (f"[launch] w{w} CUDA_VISIBLE_DEVICES={w} habitat_gpu_device_id=-1 habitat_mode=mesa habitat_env=[-u "
-                f"CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={mesa_json} LIBGL_ALWAYS_SOFTWARE=1] "
+                f"CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={mesa_json} LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=8] "
                 f"worker_cuda_visible_devices={w}") in r2.stdout
     assert _worker_cvds(fake["log"]) == ["0", "1", "0", "1"]
     stub_dir = LAUNCHER.parent / "habitat_numba_stub"
@@ -1377,7 +1387,8 @@ def test_launcher_mesa_uses_shipped_llvmpipe_from_gcs_dir_or_host(fake: Dict[str
     assert f"HABITAT_GPU_MODE=mesa scan_ids= magnum_devices= mesa_json={vjson}" in r.stdout
     assert "[stage] sha256 OK nav_mesa_llvmpipe_26.3.1.tar.zst" in r.stdout
     for w in range(2):
-        assert (f"habitat_env=[-u CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={vjson} LIBGL_ALWAYS_SOFTWARE=1] "
+        assert (f"habitat_env=[-u CUDA_VISIBLE_DEVICES __EGL_VENDOR_LIBRARY_FILENAMES={vjson} LIBGL_ALWAYS_SOFTWARE=1 "
+                f"LP_NUM_THREADS=8] "
                 f"worker_cuda_visible_devices={w} habitat_pythonpath_prefix={stub_dir}") in r.stdout
     assert _worker_cvds(fake["log"]) == ["0", "1"]
     m1 = json.loads((_local_out(wr) / "w1_meta.json").read_text())
@@ -1403,3 +1414,223 @@ def test_launcher_mesa_uses_shipped_llvmpipe_from_gcs_dir_or_host(fake: Dict[str
     assert "not found; mesa mode uses the host Mesa" in r3.stdout, _launcher_out(r3)
     assert not (wr3 / "mesa_llvmpipe" / "50_mesa.json").exists()
 
+
+
+def _mesa_vendor(fake: Dict[str, Path]) -> Path:
+    mesa_json = fake["tmp"] / "vendor" / "50_mesa.json"
+    mesa_json.parent.mkdir(parents=True, exist_ok=True)
+    mesa_json.write_text('{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_mesa.so.0"}}\n', encoding="utf-8")
+    return mesa_json
+
+
+def _sim_lps(simlog: Path) -> List[str]:
+    return [ln.split(" lp=")[1].strip() for ln in simlog.read_text().splitlines() if ln.startswith("SIM_LOAD")]
+
+
+def _no_worker_started(fake: Dict[str, Path]) -> bool:
+    return not fake["log"].exists() or "WORKER_START" not in fake["log"].read_text()
+
+
+MESA_COMMON = dict(EVAL_WORKERS="2", CUDA_VISIBLE_DEVICES="0,1", MAX_EPISODES="2", FAKE_EGL_HONORS_CVD="0",
+                   FAKE_EGL_ENUM_COUNT="9")
+
+
+def test_blank_frame_guard_fails_on_reset_and_three_consecutive_allows_isolated(fake: Dict[str, Path]) -> None:
+    """All-black reset frame (ep 101 = first episode after the in-process reload to sceneB) or 3 consecutive black step
+    frames raise; 1-2 dark mid-episode frames pass and are counted in every meta / summary file."""
+    out1 = fake["tmp"] / "blank_reset"
+    r = _run_eval(fake, out1, check=False, FAKE_SIM_BLANK="101:0")
+    assert r.returncode != 0 and "RuntimeError: Blank RGB frame rendered at episode reset (step 0)" in r.stderr, r.stderr[-2000:]
+    assert "episode_id=101 scene=sceneB" in r.stderr and not (out1 / "EVAL_COMPLETE").exists()
+    r = _run_eval(fake, fake["tmp"] / "blank_reset_w", "--worker-idx", "1", "--num-workers", "2", check=False,
+                  FAKE_SIM_BLANK="101:0")
+    assert r.returncode != 0 and "Blank RGB frame rendered at episode reset" in r.stderr, r.stderr[-2000:]
+    assert not (fake["tmp"] / "blank_reset_w" / "w1_meta.json").exists()
+
+    out2 = fake["tmp"] / "blank_streak"
+    r = _run_eval(fake, out2, check=False, FAKE_SIM_BLANK="101:1,101:2,101:3")
+    assert r.returncode != 0 and "Blank RGB frame rendered for 3 consecutive steps (steps 1..3)" in r.stderr, r.stderr[-2000:]
+    assert not (out2 / "EVAL_COMPLETE").exists()
+
+    isolated = "101:1,101:2,101:4,100:3"  # max streak 2; ep 100 -> w0, ep 101 -> w1; every episode takes >= 4 steps
+    out3 = fake["tmp"] / "blank_ok"
+    _run_eval(fake, out3, FAKE_SIM_BLANK=isolated)
+    assert json.loads((out3 / "eval_summary.json").read_text())["blank_frames_seen"] == 4
+    out4 = fake["tmp"] / "blank_ok_sharded"
+    for w in range(2):
+        _run_eval(fake, out4, "--worker-idx", str(w), "--num-workers", "2", FAKE_SIM_BLANK=isolated)
+    per_w = [json.loads((out4 / f"w{w}_meta.json").read_text())["blank_frames_seen"] for w in range(2)]
+    assert sum(per_w) == 4 and min(per_w) > 0, per_w
+    _run_eval(fake, out4, "--merge-only", "--num-workers", "2")
+    for name in ("summary.json", "eval_summary.json", "eval_meta.json"):
+        assert json.loads((out4 / name).read_text())["blank_frames_seen"] == 4, name
+    clean = fake["tmp"] / "blank_none"
+    _run_eval(fake, clean)
+    assert json.loads((clean / "eval_summary.json").read_text())["blank_frames_seen"] == 0
+
+
+def test_renderer_provenance_recorded_and_merge_rejects_mixed_renderers(fake: Dict[str, Path]) -> None:
+    prov = {"LIBGL_ALWAYS_SOFTWARE": "1", "__EGL_VENDOR_LIBRARY_FILENAMES": "/opt/mesa/50_mesa.json", "LP_NUM_THREADS": "4"}
+    want = {"habitat_gpu_mode": "mesa", "libgl_always_software": "1", "egl_vendor_files": "/opt/mesa/50_mesa.json",
+            "lp_num_threads": "4", "blank_frames_seen": 0}
+    single = fake["tmp"] / "prov_single"
+    _run_eval(fake, single, HABITAT_GPU_MODE="mesa", **prov)  # flag default = $HABITAT_GPU_MODE
+    s1 = json.loads((single / "eval_summary.json").read_text())
+    assert {k: s1.get(k) for k in want} == want and "habitat_numba" in s1, s1
+
+    out = fake["tmp"] / "prov_shards"
+    for w in range(2):
+        _run_eval(fake, out, "--worker-idx", str(w), "--num-workers", "2", "--habitat-gpu-mode", "mesa", **prov)
+    _run_eval(fake, out, "--merge-only", "--num-workers", "2")
+    for name in ("summary.json", "eval_summary.json", "eval_meta.json", "w0_meta.json", "w1_meta.json"):
+        d = json.loads((out / name).read_text())
+        assert {k: d.get(k) for k in want} == want and "habitat_numba" in d, (name, d)
+
+    # real shards rendered differently: other gpu mode, NVIDIA (no LIBGL_ALWAYS_SOFTWARE), other vendor file
+    for key, args, env in (
+        ("habitat_gpu_mode", ["--habitat-gpu-mode", "index"], prov),
+        ("libgl_always_software", ["--habitat-gpu-mode", "mesa"], {k: v for k, v in prov.items() if k != "LIBGL_ALWAYS_SOFTWARE"}),
+        ("egl_vendor_files", ["--habitat-gpu-mode", "mesa"],
+         dict(prov, __EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json")),
+    ):
+        mix = fake["tmp"] / f"prov_mix_{key}"
+        _run_eval(fake, mix, "--worker-idx", "0", "--num-workers", "2", "--habitat-gpu-mode", "mesa", **prov)
+        _run_eval(fake, mix, "--worker-idx", "1", "--num-workers", "2", *args, **env)
+        r = _run_eval(fake, mix, "--merge-only", "--num-workers", "2", check=False)
+        assert r.returncode != 0 and f"workers disagree on {key}" in r.stderr, (key, r.stderr[-2000:])
+        assert not (mix / "summary.json").exists()
+    # numba stub in one shard only (tampered meta)
+    base1 = json.loads((out / "w1_meta.json").read_text())
+    (out / "w1_meta.json").write_text(json.dumps(dict(base1, habitat_numba="0.60.0")) + "\n", encoding="utf-8")
+    r = _run_eval(fake, out, "--merge-only", "--num-workers", "2", check=False)
+    assert r.returncode != 0 and "workers disagree on habitat_numba" in r.stderr, r.stderr[-2000:]
+
+
+def test_launcher_explicit_mesa_runs_probe_and_fails_closed_before_bundle(fake: Dict[str, Path]) -> None:
+    """HABITAT_GPU_MODE=mesa runs egl_probe.py with the exact worker env and exits 4 on failure before the bundle pull,
+    the policy-worker launch or any shard; on success provenance reaches w{i}_meta, eval_meta and summary.json."""
+    sb = _launcher_sandbox(fake)
+    mesa_json = _mesa_vendor(fake)
+    wr = fake["tmp"] / "work_mesa_off"
+    r = _run_launcher(sb, WORK_ROOT=str(wr), HABITAT_GPU_MODE="mesa", FAKE_EGL_MODE="off",
+                      MESA_EGL_VENDOR_JSON=str(mesa_json), **MESA_COMMON)
+    assert r.returncode == 4 and "HABITAT_GPU_MODE=mesa but the Mesa EGL render probe failed" in r.stderr, _launcher_out(r)
+    assert "final_bundle" not in (sb["tmp"] / "gcloud.log").read_text()  # type: ignore[operator]
+    assert "[launch]" not in r.stdout and _no_worker_started(fake)
+    plog = (_local_out(wr) / "logs" / "egl_probe.log").read_text()
+    assert (f"gpu_device_id=-1 __EGL_VENDOR_LIBRARY_FILENAMES={mesa_json} LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=8"
+            in plog), plog[-2000:]
+
+    (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+    wr2 = fake["tmp"] / "work_mesa_ok"
+    simlog = fake["tmp"] / "sim_mesa_ok.log"
+    r2 = _run_launcher(sb, WORK_ROOT=str(wr2), HABITAT_GPU_MODE="mesa", FAKE_EGL_MODE="mesa",
+                       MESA_EGL_VENDOR_JSON=str(mesa_json), FAKE_SIM_LOG=str(simlog), **MESA_COMMON)
+    assert r2.returncode == 0, _launcher_out(r2)
+    local = _local_out(wr2)
+    plog2 = (local / "logs" / "egl_probe.log").read_text()
+    assert "EGL_PROBE_OK gpu_device_id=-1" in plog2 and "LP_NUM_THREADS=8" in plog2
+    sims = simlog.read_text().splitlines()
+    assert len(sims) >= 3 and all(f"gid=-1 cvd=<unset> magnum= vendor={mesa_json} sw=1 lp=8" in ln for ln in sims), sims
+    want = {"habitat_gpu_mode": "mesa", "libgl_always_software": "1", "egl_vendor_files": str(mesa_json),
+            "habitat_numba": "0.0.0+mesa_cpu_stub", "lp_num_threads": "8", "blank_frames_seen": 0}
+    for name in ("summary.json", "eval_meta.json", "w0_meta.json", "w1_meta.json"):
+        d = json.loads((local / name).read_text())
+        assert {k: d.get(k) for k in want} == want, (name, d)
+
+
+def test_launcher_mesa_lp_num_threads_bounded_default_and_explicit_wins(fake: Dict[str, Path]) -> None:
+    sb = _launcher_sandbox(fake)
+    mesa_json = _mesa_vendor(fake)
+    base = dict(MESA_COMMON, HABITAT_GPU_MODE="mesa", FAKE_EGL_MODE="mesa", MESA_EGL_VENDOR_JSON=str(mesa_json))
+    for tag, extra, want in (("cpu6", {"SLURM_CPUS_PER_TASK": "6"}, "3"),
+                             ("cpu1", {"SLURM_CPUS_PER_TASK": "1"}, "1"),
+                             ("explicit", {"LP_NUM_THREADS": "12"}, "12")):
+        simlog = fake["tmp"] / f"sim_lp_{tag}.log"
+        wr = fake["tmp"] / f"work_lp_{tag}"
+        r = _run_launcher(sb, WORK_ROOT=str(wr), FAKE_SIM_LOG=str(simlog), **dict(base, **extra))
+        assert r.returncode == 0, (tag, _launcher_out(r))
+        assert f"lp_num_threads={want}" in r.stdout and r.stdout.count(f"LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS={want}]") == 2
+        assert ("[egl] mesa LP_NUM_THREADS=" in r.stdout) == (tag != "explicit"), tag
+        lps = _sim_lps(simlog)
+        assert len(lps) >= 3 and set(lps) == {want}, (tag, lps)  # probe + both workers
+        assert json.loads((_local_out(wr) / "summary.json").read_text())["lp_num_threads"] == want
+    env = dict(sb["env"])  # type: ignore[arg-type]
+    env.pop("SLURM_CPUS_PER_TASK", None)  # nproc fallback, still <= 8
+    sb2 = dict(sb, env=env)
+    simlog = fake["tmp"] / "sim_lp_nproc.log"
+    r = _run_launcher(sb2, WORK_ROOT=str(fake["tmp"] / "work_lp_nproc"), FAKE_SIM_LOG=str(simlog), **base)
+    assert r.returncode == 0, _launcher_out(r)
+    lps = set(_sim_lps(simlog))
+    assert len(lps) == 1 and 1 <= int(next(iter(lps))) <= 8, lps
+    r = _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / "work_lp_bad"), LP_NUM_THREADS="0", **base)
+    assert r.returncode == 2 and "LP_NUM_THREADS must be a positive integer" in r.stderr
+
+
+def _run_launcher_in(sb: Dict[str, object], cwd: Path, **extra: str) -> subprocess.CompletedProcess:
+    env = dict(sb["env"])  # type: ignore[arg-type]
+    env.update(extra, PWD=str(cwd))
+    return subprocess.run(["bash", str(LAUNCHER)], env=env, capture_output=True, text=True, timeout=600, cwd=str(cwd))
+
+
+def test_launcher_mesa_relative_paths_resolve_and_missing_paths_fail_closed(fake: Dict[str, Path]) -> None:
+    sb = _launcher_sandbox(fake)
+    mesa_json = _mesa_vendor(fake)
+    src = fake["tmp"] / "mesasrc_rel"
+    (src / "nav_mesa_llvmpipe" / "lib").mkdir(parents=True, exist_ok=True)
+    (src / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").write_bytes(b"fake")
+    base = dict(MESA_COMMON, HABITAT_GPU_MODE="mesa", FAKE_EGL_MODE="mesa")
+    cwd = fake["tmp"]
+    r = _run_launcher_in(sb, cwd, WORK_ROOT=str(cwd / "work_rel_json"), MESA_EGL_VENDOR_JSON="vendor/50_mesa.json", **base)
+    assert r.returncode == 0 and f"mesa_json={mesa_json} " in r.stdout, _launcher_out(r)
+    r = _run_launcher_in(sb, cwd, WORK_ROOT=str(cwd / "work_rel_dir"), MESA_LLVMPIPE_DIR="mesasrc_rel/nav_mesa_llvmpipe", **base)
+    assert r.returncode == 0, _launcher_out(r)
+    lib = json.loads((cwd / "work_rel_dir" / "mesa_llvmpipe" / "50_mesa.json").read_text())["ICD"]["library_path"]
+    assert lib == str((src / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").resolve())
+
+    (src / "empty_mesa").mkdir(exist_ok=True)
+    n_started = fake["log"].read_text().count("WORKER_START")
+    for tag, extra, msg in (
+        ("json_typo", {"MESA_EGL_VENDOR_JSON": "vendor/typo_50_mesa.json"}, f"MESA_EGL_VENDOR_JSON={cwd}/vendor/typo_50_mesa.json does not exist"),
+        ("json_typo_auto", {"MESA_EGL_VENDOR_JSON": "vendor/typo_50_mesa.json", "HABITAT_GPU_MODE": "auto"}, "does not exist"),
+        ("dir_missing", {"MESA_LLVMPIPE_DIR": "mesasrc_rel/nope"}, "does not exist or lacks lib/libEGL_mesa.so.0"),
+        ("dir_no_lib", {"MESA_LLVMPIPE_DIR": "mesasrc_rel/empty_mesa"}, "lacks lib/libEGL_mesa.so.0"),
+    ):
+        (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+        r = _run_launcher_in(sb, cwd, WORK_ROOT=str(cwd / f"work_{tag}"), **dict(base, **extra))
+        assert r.returncode == 4 and msg in r.stderr, (tag, _launcher_out(r))
+        assert (sb["tmp"] / "gcloud.log").read_text() == "", tag  # type: ignore[operator]
+        assert fake["log"].read_text().count("WORKER_START") == n_started, tag
+
+
+def test_launcher_shipped_mesa_ls_error_and_partial_extract_fail_closed(fake: Dict[str, Path]) -> None:
+    """A non-NotFound `gcloud storage ls` error on the shipped Mesa tar, or a failed extraction (even one that already
+    wrote libEGL_mesa.so.0), exits 4 inside `auto && probe_mesa` and explicit mesa mode; NotFound still falls back."""
+    sb = _launcher_sandbox(fake)
+    tar_path = sb["assets_dir"] / "nav_mesa_llvmpipe_26.3.1.tar.zst"  # type: ignore[operator]
+    src = fake["tmp"] / "mesasrc_ship"
+    (src / "nav_mesa_llvmpipe" / "lib").mkdir(parents=True, exist_ok=True)
+    (src / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").write_bytes(b"fake")
+    (src / "nav_mesa_llvmpipe" / "lib" / "libLLVM_big.so").write_bytes(np.random.default_rng(0).bytes(2 << 20))
+    _tar_zst(src, ["nav_mesa_llvmpipe"], tar_path)
+    base = dict(MESA_COMMON, FAKE_EGL_MODE="mesa")
+    for mode in ("auto", "mesa"):
+        (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+        r = _run_launcher(sb, WORK_ROOT=str(fake["tmp"] / f"work_lsfail_{mode}"), HABITAT_GPU_MODE=mode,
+                          FAKE_GCLOUD_LS_FAIL_MATCH="nav_mesa_llvmpipe", **base)
+        assert r.returncode == 4 and "503 Service Unavailable" in r.stderr, (mode, _launcher_out(r))
+        assert "refusing to guess whether the shipped Mesa exists" in r.stderr and "host Mesa" not in r.stdout
+        assert "final_bundle" not in (sb["tmp"] / "gcloud.log").read_text() and _no_worker_started(fake)  # type: ignore[operator]
+
+    # truncated (sha-consistent) tar: libEGL_mesa.so.0 lands before the stream breaks inside libLLVM_big.so
+    blob = tar_path.read_bytes()
+    tar_path.write_bytes(blob[: int(len(blob) * 0.6)])
+    (tar_path.parent / (tar_path.name + ".sha256")).write_text(
+        f"{hashlib.sha256(tar_path.read_bytes()).hexdigest()}  {tar_path.name}\n", encoding="utf-8")
+    for mode in ("auto", "mesa"):
+        (sb["tmp"] / "gcloud.log").write_text("", encoding="utf-8")  # type: ignore[operator]
+        wr = fake["tmp"] / f"work_partial_{mode}"
+        r = _run_launcher(sb, WORK_ROOT=str(wr), HABITAT_GPU_MODE=mode, **base)
+        assert r.returncode == 4 and "extracting shipped Mesa" in r.stderr, (mode, _launcher_out(r))
+        assert (wr / "stage" / "nav_mesa_llvmpipe" / "lib" / "libEGL_mesa.so.0").is_file()  # the dangerous partial state
+        assert "final_bundle" not in (sb["tmp"] / "gcloud.log").read_text() and _no_worker_started(fake)  # type: ignore[operator]

@@ -39,9 +39,11 @@
 #      HFOV_DEG (90), TEMPERATURE (0), FAST_DELTANET_BACKEND / ACTION_EXIT_LAYER (Spatial-V2 inference overrides,
 #      unset = bundle defaults), HABITAT_GPU_MODE (auto|index|cvd|scan|default|mesa), HABITAT_GPU_IDS (scan-mode
 #      gpu_device_id list, skips the scan), HABITAT_EGL_SCAN_MAX (8), PROBE_IMAGE_SIZE (128), PROBE_TIMEOUT_S (300),
-#      MESA_EGL_VENDOR_JSON (50_mesa.json override), MESA_LLVMPIPE_DIR (pre-staged shipped Mesa: <dir>/lib/libEGL_mesa.so.0),
-#      MESA_LLVMPIPE_TAR (shipped Mesa, fetched only when mesa mode is reached; default
-#      ${GCS_EVAL_ASSETS}/nav_mesa_llvmpipe_26.3.1.tar.zst; a missing object falls back to host Mesa), READY_TIMEOUT_S (1800),
+#      MESA_EGL_VENDOR_JSON (50_mesa.json override), MESA_LLVMPIPE_DIR (pre-staged shipped Mesa: <dir>/lib/libEGL_mesa.so.0;
+#      both resolved against the submit dir, a missing path exits 4), MESA_LLVMPIPE_TAR (shipped Mesa, fetched only when
+#      mesa mode is reached; default ${GCS_EVAL_ASSETS}/nav_mesa_llvmpipe_26.3.1.tar.zst; a missing object falls back to
+#      host Mesa, any other `gcloud storage ls` error exits 4), LP_NUM_THREADS (mesa llvmpipe threads per Habitat process;
+#      default SLURM_CPUS_PER_TASK (else nproc) / EVAL_WORKERS clamped to 1..8), READY_TIMEOUT_S (1800),
 #      RUN_ID, GCS_DST, GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
 # ==============================================================================
 
@@ -94,6 +96,22 @@ LOCAL_HAB_ENV="$(abs_path "${LOCAL_HAB_ENV:-}")"
 [ -z "${SPLIT_MANIFEST:-}" ] || SPLIT_MANIFEST="$(abs_path "${SPLIT_MANIFEST}")"
 [ -z "${CODE_ROOT:-}" ] || CODE_ROOT="$(abs_path "${CODE_ROOT}")"
 [ -z "${WORK_ROOT:-}" ] || WORK_ROOT="$(abs_path "${WORK_ROOT}")"
+# Explicit Mesa overrides: resolve here (before the cd) and fail closed on a missing path, never fall back silently.
+[ -z "${MESA_EGL_VENDOR_JSON:-}" ] || MESA_EGL_VENDOR_JSON="$(abs_path "${MESA_EGL_VENDOR_JSON}")"
+[ -z "${MESA_LLVMPIPE_DIR:-}" ] || MESA_LLVMPIPE_DIR="$(abs_path "${MESA_LLVMPIPE_DIR}")"
+if [ -n "${MESA_EGL_VENDOR_JSON:-}" ] && [ ! -f "${MESA_EGL_VENDOR_JSON}" ]; then
+  echo "FATAL: MESA_EGL_VENDOR_JSON=${MESA_EGL_VENDOR_JSON} does not exist" >&2
+  exit 4
+fi
+if [ -n "${MESA_LLVMPIPE_DIR:-}" ] && [ ! -f "${MESA_LLVMPIPE_DIR}/lib/libEGL_mesa.so.0" ]; then
+  echo "FATAL: MESA_LLVMPIPE_DIR=${MESA_LLVMPIPE_DIR} does not exist or lacks lib/libEGL_mesa.so.0" >&2
+  exit 4
+fi
+LP_NUM_THREADS="${LP_NUM_THREADS:-}"
+case "${LP_NUM_THREADS}" in
+  '') ;;
+  *[!0-9]*|0*) echo "FATAL: LP_NUM_THREADS must be a positive integer, got '${LP_NUM_THREADS}'" >&2; exit 2 ;;
+esac
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 if [ -n "${GCS_BUNDLE_URI}" ]; then
@@ -254,7 +272,7 @@ echo "[gpus] GPU_LIST=${GPU_LIST[*]} GPU_IDX=${GPU_IDX[*]:-}"
 extract_zst_tar() {
   local archive="$1" dest="$2"
   mkdir -p "${dest}"
-  zstd -dc "${archive}" | tar -xf - -C "${dest}"
+  zstd -dc "${archive}" | tar -xf - -C "${dest}"   # pipefail: a zstd or tar failure is this function's rc
 }
 # Download <uri> and <uri>.sha256 into <dir>; fail closed on any mismatch.
 fetch_verified() {
@@ -508,29 +526,42 @@ NUMBA_STUB_DIR="${CODE_DIR}/habitat_numba_stub"
 MESA_LLVMPIPE_TAR="${MESA_LLVMPIPE_TAR:-${GCS_EVAL_ASSETS}/nav_mesa_llvmpipe_26.3.1.tar.zst}"
 SHIPPED_MESA_JSON=""
 stage_shipped_mesa() {  # sets SHIPPED_MESA_JSON to a vendor file naming the shipped libEGL_mesa by absolute path
-  local d="${MESA_LLVMPIPE_DIR:-}"
+  # Every failure here exits explicitly: callers run inside `if ... && probe_mesa`, where bash suspends `set -e`.
+  local d="${MESA_LLVMPIPE_DIR:-}" ls_out ls_rc tarball
   [ -z "${SHIPPED_MESA_JSON}" ] && [ -z "${MESA_EGL_VENDOR_JSON:-}" ] || return 0   # explicit vendor file wins
   if [ -z "${d}" ] && [ -n "${MESA_LLVMPIPE_TAR}" ]; then
-    if gcloud storage ls "${MESA_LLVMPIPE_TAR}" >/dev/null 2>&1; then
+    set +e; ls_out="$(gcloud storage ls "${MESA_LLVMPIPE_TAR}" 2>&1)"; ls_rc=$?; set -e
+    if [ "${ls_rc}" -eq 0 ]; then
       fetch_verified "${MESA_LLVMPIPE_TAR}" "${STAGE_ROOT}/dl"
-      extract_zst_tar "${STAGE_ROOT}/dl/$(basename "${MESA_LLVMPIPE_TAR}")" "${STAGE_ROOT}"
+      tarball="${STAGE_ROOT}/dl/$(basename "${MESA_LLVMPIPE_TAR}")"
+      extract_zst_tar "${tarball}" "${STAGE_ROOT}" \
+        || { echo "FATAL: extracting shipped Mesa ${tarball} failed (partial extraction is never used)" >&2; exit 4; }
       d="${STAGE_ROOT}/nav_mesa_llvmpipe"
-    else
+    elif printf '%s' "${ls_out}" | grep -Eiq 'matched no objects|not found|does not exist|404'; then
       echo "[egl] shipped Mesa ${MESA_LLVMPIPE_TAR} not found; mesa mode uses the host Mesa" | tee -a "${EGL_PROBE_LOG}"
+    else
+      printf '%s\n' "${ls_out}" >&2
+      echo "FATAL: gcloud storage ls ${MESA_LLVMPIPE_TAR} failed rc=${ls_rc} (error above, not a missing object);" \
+        "refusing to guess whether the shipped Mesa exists" >&2
+      exit 4
     fi
   fi
   [ -n "${d}" ] || return 0
   [ -f "${d}/lib/libEGL_mesa.so.0" ] || { echo "FATAL: shipped Mesa ${d} lacks lib/libEGL_mesa.so.0" >&2; exit 4; }
-  d="$(cd "${d}" && pwd -P)"
-  mkdir -p "${WORK_ROOT}/mesa_llvmpipe"
+  d="$(cd "${d}" && pwd -P)" || { echo "FATAL: cannot resolve shipped Mesa dir ${d}" >&2; exit 4; }
+  mkdir -p "${WORK_ROOT}/mesa_llvmpipe" || exit 4
   printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s"}}\n' "${d}/lib/libEGL_mesa.so.0" \
-    >"${WORK_ROOT}/mesa_llvmpipe/50_mesa.json"
+    >"${WORK_ROOT}/mesa_llvmpipe/50_mesa.json" || { echo "FATAL: cannot write the shipped Mesa vendor file" >&2; exit 4; }
   SHIPPED_MESA_JSON="${WORK_ROOT}/mesa_llvmpipe/50_mesa.json"
   echo "[egl] shipped Mesa llvmpipe at ${d} (vendor file ${SHIPPED_MESA_JSON})" | tee -a "${EGL_PROBE_LOG}"
 }
 find_mesa_json() {
   local f
-  for f in "${MESA_EGL_VENDOR_JSON:-}" "${SHIPPED_MESA_JSON}" "${HAB_ENV}/share/glvnd/egl_vendor.d/50_mesa.json" \
+  if [ -n "${MESA_EGL_VENDOR_JSON:-}" ]; then  # explicit override: that file or nothing (checked to exist at start)
+    [ -f "${MESA_EGL_VENDOR_JSON}" ] && printf '%s' "${MESA_EGL_VENDOR_JSON}"
+    return 0
+  fi
+  for f in "${SHIPPED_MESA_JSON}" "${HAB_ENV}/share/glvnd/egl_vendor.d/50_mesa.json" \
     /usr/share/glvnd/egl_vendor.d/50_mesa.json /etc/glvnd/egl_vendor.d/50_mesa.json; do
     if [ -n "${f}" ] && [ -f "${f}" ]; then printf '%s' "${f}"; return 0; fi
   done
@@ -551,11 +582,26 @@ probe_default() {  # gpu_device_id=-1: every MAGNUM_DEVICE EGL index that render
   [ "${#HAB_EGL_DEVS[@]}" -gt 0 ] && return 0
   egl_probe - -1
 }
-probe_mesa() {  # software EGL: only after every NVIDIA / default EGL device failed
+# llvmpipe spawns min(nproc, 32) raster threads per process by default; EVAL_WORKERS Habitat processes share the
+# job's CPUs, so an unset LP_NUM_THREADS becomes cpus / EVAL_WORKERS clamped to [1, 8]. An explicit value wins.
+set_mesa_lp_threads() {
+  local cpus
+  [ -z "${LP_NUM_THREADS}" ] || return 0
+  cpus="${SLURM_CPUS_PER_TASK:-$(nproc 2>/dev/null || echo 8)}"
+  is_uint "${cpus}" || cpus=8
+  LP_NUM_THREADS=$((cpus / EVAL_WORKERS))
+  [ "${LP_NUM_THREADS}" -ge 1 ] || LP_NUM_THREADS=1
+  [ "${LP_NUM_THREADS}" -le 8 ] || LP_NUM_THREADS=8
+  echo "[egl] mesa LP_NUM_THREADS=${LP_NUM_THREADS} (cpus=${cpus} / EVAL_WORKERS=${EVAL_WORKERS}, clamped to 1..8)" \
+    | tee -a "${EGL_PROBE_LOG}"
+}
+probe_mesa() {  # software EGL render probe with the exact mesa-worker env (stub numba, vendor file, LP_NUM_THREADS)
+  set_mesa_lp_threads
   stage_shipped_mesa
   MESA_JSON="$(find_mesa_json)"
   [ -n "${MESA_JSON}" ] || { echo "[egl_probe] mesa: no 50_mesa.json vendor file found" >>"${EGL_PROBE_LOG}"; return 1; }
-  PROBE_PP_PREFIX="${NUMBA_STUB_DIR}" egl_probe - -1 "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1
+  PROBE_PP_PREFIX="${NUMBA_STUB_DIR}" egl_probe - -1 "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1 \
+    "LP_NUM_THREADS=${LP_NUM_THREADS}"
 }
 if [ "${HABITAT_GPU_MODE}" = "auto" ]; then
   if [ -n "${PROBE_W}" ]; then
@@ -590,9 +636,12 @@ elif [ "${HABITAT_GPU_MODE}" = "scan" ]; then
     exit 4
   fi
 elif [ "${HABITAT_GPU_MODE}" = "mesa" ]; then
-  stage_shipped_mesa
-  MESA_JSON="$(find_mesa_json)"
-  [ -n "${MESA_JSON}" ] || { echo "FATAL: HABITAT_GPU_MODE=mesa but no 50_mesa.json vendor file found" >&2; exit 4; }
+  if ! probe_mesa; then
+    echo "FATAL: HABITAT_GPU_MODE=mesa but the Mesa EGL render probe failed (vendor file '${MESA_JSON:-<none>}');" \
+      "see ${EGL_PROBE_LOG}" >&2
+    tail -n 60 "${EGL_PROBE_LOG}" >&2 || true
+    exit 4
+  fi
 fi
 if [ "${HABITAT_GPU_MODE}" = "index" ]; then
   for w in $(seq 0 $((EVAL_WORKERS - 1))); do
@@ -600,7 +649,7 @@ if [ "${HABITAT_GPU_MODE}" = "index" ]; then
   done
 fi
 echo "[egl] HABITAT_GPU_MODE=${HABITAT_GPU_MODE} scan_ids=${HAB_SCAN_IDS[*]:-} magnum_devices=${HAB_EGL_DEVS[*]:-}" \
-  "mesa_json=${MESA_JSON:-}"
+  "mesa_json=${MESA_JSON:-} lp_num_threads=${LP_NUM_THREADS:-<unset>}"
 case "${HABITAT_GPU_MODE}" in
   scan) [ "${#HAB_SCAN_IDS[@]}" -ge "${EVAL_WORKERS}" ] \
           || echo "WARNING: ${#HAB_SCAN_IDS[@]} rendering EGL id(s) for ${EVAL_WORKERS} workers; shards share EGL devices" >&2 ;;
@@ -790,7 +839,8 @@ for w in $(seq 0 $((EVAL_WORKERS - 1))); do
       HAB_GPU_ID=-1; HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES)
       if [ "${#HAB_EGL_DEVS[@]}" -gt 0 ]; then HAB_ENV_ARGS+=("MAGNUM_DEVICE=${HAB_EGL_DEVS[$((w % ${#HAB_EGL_DEVS[@]}))]}"); fi ;;
     mesa) HAB_GPU_ID=-1; HAB_PP_PREFIX="${NUMBA_STUB_DIR}"
-          HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1) ;;
+          HAB_ENV_ARGS=(-u CUDA_VISIBLE_DEVICES "__EGL_VENDOR_LIBRARY_FILENAMES=${MESA_JSON}" LIBGL_ALWAYS_SOFTWARE=1
+                        "LP_NUM_THREADS=${LP_NUM_THREADS}") ;;
   esac
   READY="${OUT_DIR}/w${w}.ready"
   echo "[$(date -u +%FT%TZ)] [launch] w${w} CUDA_VISIBLE_DEVICES=${GPU} habitat_gpu_device_id=${HAB_GPU_ID}" \
@@ -807,7 +857,7 @@ for w in $(seq 0 $((EVAL_WORKERS - 1))); do
       --worker-python "${PYTHON_BIN}" --worker-pythonpath "${WORKER_PP}" --navrun-root "${NAVRUN_ROOT}" \
       --shm-dir "${SHM_DIR}" --ready-marker-file "${READY}" \
       --worker-idx "${w}" --num-workers "${EVAL_WORKERS}" --habitat-gpu-device-id "${HAB_GPU_ID}" \
-      --worker-cuda-visible-devices "${GPU}" \
+      --worker-cuda-visible-devices "${GPU}" --habitat-gpu-mode "${HABITAT_GPU_MODE}" \
       >"${LOG_DIR}/w${w}.out" 2>"${LOG_DIR}/w${w}.err" ) &
   EVAL_PIDS[$w]=$!
   echo "[$(date -u +%FT%TZ)] [launch] w${w} eval pid=${EVAL_PIDS[$w]}"

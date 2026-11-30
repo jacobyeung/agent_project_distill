@@ -7,7 +7,7 @@ Runs all `600` episodes of `val_unseen_600_s0` across all `11` unseen MP3D scene
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch pre-existing `preempt` jobs `174491`/`174492`).
-   - Verify `nav_e2e_code_v3_fsdp2.tar.zst.sha256` on GCS matches `c0d74bcf...` (or latest audited Checkpoint sha256) and `nav_mesa_llvmpipe_26.3.1.tar.zst` exists.
+   - Verify `nav_e2e_code_v3_fsdp2.tar.zst.sha256` on GCS matches `65c68ca6...` (or latest audited Checkpoint sha256) and `nav_mesa_llvmpipe_26.3.1.tar.zst` exists.
    - Run `ORCH_SUBMIT_DRY_RUN=1` first, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
      ```bash
      ssh orchard 'export GCS_BUNDLE_URI=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_10pct_s17_k2500/final_bundle \
