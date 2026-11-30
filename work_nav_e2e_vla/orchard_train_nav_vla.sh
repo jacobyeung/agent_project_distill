@@ -513,8 +513,8 @@ if m.get("hash_scope") != "recursive":
 files = dict(m.get("files_sha256") or {})
 if files.get(str(m.get("weights_file"))) != str(m.get("weights_sha256")):
     sys.exit("best_bundle: weights_sha256 disagrees with files_sha256")
-disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")
-              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json" and not p.name.endswith(".tmp"))
+disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")  # every file, *.tmp included
+              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json")
 if sorted(files) != disk:
     sys.exit(f"best_bundle: file set != READY marker: missing={sorted(set(files) - set(disk))[:10]} "
              f"unlisted={sorted(set(disk) - set(files))[:10]}")
@@ -529,21 +529,48 @@ print(f"[best_bundle] READY step={m.get('step')} {m['weights_file']} sha256={m['
 PYV
 }
 
-# End-of-run best_bundle/ upload in safe order: a WRITING marker onto the remote READY name first (a reader never pairs
-# an older READY marker with half-replaced blobs), every top-level file, every subdirectory, then the verified local
-# READY marker LAST. Copy-only (no delete flag); the caller runs verify_best_bundle_ready first.
+# End-of-run best_bundle/ upload, fail-closed: a WRITING marker onto the remote READY name first (a reader never pairs
+# an older READY marker with half-replaced blobs); then EXACTLY the files the verified local READY marker lists (one
+# `cp` per file, never a recursive directory copy); then `gcloud storage ls -r` of the remote prefix must equal that
+# payload set exactly (an object left by an earlier export fails the upload, leaves WRITING in place and returns
+# non-zero); only then the verified local READY marker LAST. Copy-only (no delete flag); the caller runs
+# verify_best_bundle_ready first.
 publish_best_bundle() {
-  local b="${1%/}" dst="${2%/}" f
-  local files=() dirs=()
-  for f in "${b}"/*; do
-    case "${f##*/}" in BEST_BUNDLE_READY.json|*.tmp) continue ;; esac
-    if [ -d "${f}" ]; then dirs+=("${f}"); elif [ -f "${f}" ]; then files+=("${f}"); fi
-  done
+  local b="${1%/}" dst="${2%/}" rel
+  local plist="${b%/*}/_best_bundle_publish_files.txt" rlist="${b%/*}/_best_bundle_remote_ls.txt"
+  "${PYTHON_BIN:-python3}" -B - "${b}/BEST_BUNDLE_READY.json" >"${plist}" <<'PYL' || return 1
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+names = sorted(dict(m.get("files_sha256") or {}))
+if m.get("status") != "READY" or not names:
+    sys.exit(f"publish_best_bundle: local marker status={m.get('status')!r} with {len(names)} listed files")
+for n in names:
+    if not n or n.startswith("/") or ".." in n.split("/") or "\n" in n or n == "BEST_BUNDLE_READY.json":
+        sys.exit(f"publish_best_bundle: invalid listed path {n!r}")
+    print(n)
+PYL
   printf '{"status": "WRITING", "source": "end_of_run_upload"}\n' > "${b%/*}/_best_bundle_writing.json" || return 1
-  gcloud storage cp "${b%/*}/_best_bundle_writing.json" "${dst}/BEST_BUNDLE_READY.json" || return 1
-  if [ "${#files[@]}" -gt 0 ]; then gcloud storage cp "${files[@]}" "${dst}/" || return 1; fi
-  for f in ${dirs[@]+"${dirs[@]}"}; do gcloud storage cp -r "${f}" "${dst}/" || return 1; done
-  gcloud storage cp "${b}/BEST_BUNDLE_READY.json" "${dst}/BEST_BUNDLE_READY.json"
+  gcloud storage cp "${b%/*}/_best_bundle_writing.json" "${dst}/BEST_BUNDLE_READY.json" </dev/null || return 1
+  while IFS= read -r rel <&3; do
+    gcloud storage cp "${b}/${rel}" "${dst}/${rel}" </dev/null || return 1
+  done 3<"${plist}"
+  gcloud storage ls -r "${dst}/" >"${rlist}" </dev/null || { echo "publish_best_bundle: cannot list ${dst}/" >&2; return 1; }
+  "${PYTHON_BIN:-python3}" -B - "${dst}" "${plist}" "${rlist}" <<'PYS' || return 1
+import sys
+dst, plist, rlist = sys.argv[1], sys.argv[2], sys.argv[3]
+want = sorted(ln for ln in open(plist, encoding="utf-8").read().splitlines() if ln)
+remote = set()
+for ln in open(rlist, encoding="utf-8").read().splitlines():
+    ln = ln.strip()
+    if ln.startswith(dst + "/") and not ln.endswith("/") and not ln.endswith(":"):
+        remote.add(ln[len(dst) + 1:])
+remote.discard("BEST_BUNDLE_READY.json")
+if sorted(remote) != want:
+    sys.exit(f"publish_best_bundle: remote {dst}/ != READY payload: missing={sorted(set(want) - remote)[:10]} "
+             f"extra={sorted(remote - set(want))[:10]} (WRITING marker left in place; READY not published)")
+print(f"[best_bundle] remote file set == READY payload ({len(want)} files)")
+PYS
+  gcloud storage cp "${b}/BEST_BUNDLE_READY.json" "${dst}/BEST_BUNDLE_READY.json" </dev/null
 }
 
 # 6. Upload consolidated offline bundle + logs to GCS before Slurm tears down /tmp

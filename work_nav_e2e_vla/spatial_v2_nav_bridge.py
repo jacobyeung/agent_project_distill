@@ -113,6 +113,9 @@ class SpatialV2NavConfig:
     stop_radius_m: float = 0.0
     stop_decision_mode: str = "prob"
     stop_rem_dist_m: float = 1.0
+    # Provenance: True when `stop_threshold` came from an explicit `--stop-threshold` (or a calibration freeze), False
+    # for the default 0.5. Bundles without the key cold-load as False.
+    stop_threshold_explicit: bool = False
 
 
 def detect_bundle_format(bundle_dir: str | Path) -> BundleFormat:
@@ -1639,6 +1642,7 @@ def update_bundle_stop_threshold(bundle_dir: str | Path, stop_threshold: float) 
         if bcfg_p.is_file():
             bcfg = json.loads(bcfg_p.read_text(encoding="utf-8"))
             bcfg["stop_threshold"] = tau
+            bcfg["stop_threshold_explicit"] = True
             bcfg_p.write_text(json.dumps(bcfg, indent=2) + "\n", encoding="utf-8")
         mcfg_p = bdir / "model_config.json"
         if mcfg_p.is_file():

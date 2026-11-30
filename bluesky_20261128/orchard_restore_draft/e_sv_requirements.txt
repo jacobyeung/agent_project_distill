@@ -1,0 +1,33 @@
+# e_sv: Spatial-V2 / Qwen3.5 training + policy-worker env. CPython 3.10.22 (uv standalone). Install with:
+#   uv pip install -p $ORCH_ROOT/envs/e_sv/bin/python --index-strategy unsafe-best-match \
+#       --extra-index-url https://download.pytorch.org/whl/cu124 -r e_sv_requirements.txt
+# VERIFIED = version printed by the 2026-11-29 Orchard probe (probe_out.txt lines 130-159).
+# INFERRED = not printed by the probe; version chosen from a pairing rule or an import in the code trees (comment says why).
+# VERIFIED
+torch==2.6.0+cu124
+transformers==5.3.0
+safetensors==0.8.0
+timm==1.0.30
+peft==0.21.2
+av==12.3.0
+numpy==1.26.4
+einops==0.8.2
+omegaconf==2.4.0
+accelerate==1.5.2
+scipy==1.15.3
+pillow==12.3.0
+imageio==2.38.0
+opencv-python-headless==4.11.0.86   # cv2 4.11.0 verified; headless build + patch .86 INFERRED (no GUI libs on compute nodes)
+# INFERRED (imported by spatial_v2 / work_vla_libero_s2 / work_nav_e2e_vla / DA3; versions not logged)
+torchvision==0.21.0+cu124           # torch 2.6.0 pair; DA3 imports torchvision
+deepspeed                           # work_nav_e2e_vla/train_nav_vla.py (SHARDING=deepspeed) + kit acc_z2.yaml ZeRO-2; unpinned: freeze lost
+pyarrow==14.0.1                     # libero_contact_dataset.py (LeRobot parquet); 14.0.1 is the e_tool pin from kit/cl_check.sh
+pandas                              # spatial_v2/eval_7bench_qa.py
+psutil                              # spatial_v2/train_stage2.py
+addict                              # spatial_v2/stage2_model.py (DA3 DualDPT); launchers also stage it from da3_deps.tar.zst
+tqdm                                # depth_anything_3 (imported by 5 modules)
+huggingface_hub                     # transitively pinned by transformers 5.3.0; listed so the Qwen download step can import it
+# NOT installed on the original e_sv (kit filters the "fast path is not available" warning, so fla/causal-conv1d were absent):
+#   flash-linear-attention, causal-conv1d. spatial_v2/fast_deltanet.py uses triton 3.2.0 (shipped with torch 2.6.0).
+# OPTIONAL (guarded imports; absent originals fall back): liger-kernel (stage2_model.py HAS_LIGER_FLCE), decord (stage3_data.py, after PyAV and cv2).
+# DA3 deps beyond these (open3d, pycolmap, gsplat, xformers, e3nn, evo, gradio, ...) are imported lazily by DA3 export/CLI code, not by depth_anything_3.api.

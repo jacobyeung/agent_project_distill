@@ -1,0 +1,29 @@
+# e_lb: LIBERO / LIBERO-Plus MuJoCo closed-loop client env. CPython 3.10.22 (uv standalone), CPU only. Install with:
+#   uv pip install -p $ORCH_ROOT/envs/e_lb/bin/python --index-strategy unsafe-best-match \
+#       --extra-index-url https://download.pytorch.org/whl/cpu -r e_lb_requirements.txt
+# VERIFIED = printed by the 2026-11-29 probe (probe_out.txt lines 94-129) or by fetch_wheels.sh (websockets, msgpack).
+# VERIFIED
+torch==2.6.0+cpu
+numpy==1.24.4
+scipy==1.15.3
+mujoco==3.2.3
+robosuite==1.4.0
+h5py==3.16.0
+imageio==2.38.0
+opencv-python==4.8.1.78             # cv2 4.8.1 verified; patch .78 INFERRED (the 4.8.1 wheel line)
+pillow==12.3.0
+einops==0.8.2
+omegaconf==2.4.0
+gym==0.25.2
+PyOpenGL==3.1.7
+matplotlib==3.5.3                   # probe shows matplotlib-3.5.3-py3.10-nspkg.pth
+websockets==16.1.1
+msgpack==1.2.4
+# INFERRED (present in the original env, version printed as "?"; LIBERO/robosuite import them)
+bddl==1.0.1                         # LIBERO requirements.txt pin; probe printed "?"
+easydict==1.9                       # LIBERO requirements.txt pin; probe printed "?"
+cloudpickle                         # gym 0.25.2 / LIBERO
+termcolor                           # robosuite 1.4.0 hard dependency
+# Verified ABSENT from the original e_lb (do not add): transformers, timm, av, safetensors, peft, accelerate, addict, gymnasium, egl_probe.
+# hydra-core: not in the probe list and conflicts with omegaconf 2.4.0 (hydra-core 1.2.0 needs omegaconf<2.3), so it is not pinned.
+# LIBERO / LIBERO-plus themselves are NOT pip-installed: they are source trees on PYTHONPATH (kit/vl_env.sh sim_env).

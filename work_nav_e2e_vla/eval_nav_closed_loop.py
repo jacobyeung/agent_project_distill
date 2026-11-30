@@ -1232,6 +1232,10 @@ def worker_ready_stop_rule_problems(worker_meta: Sequence[dict]) -> List[str]:
     p_stop (`prob` / `prob_or_rem_dist`, STOP not suppressed) also needs `stop_threshold`, and one that reads the
     remaining-distance head (`rem_dist` / `prob_or_rem_dist`) needs `stop_rem_dist_m`. Otherwise equal `None`s on every
     shard would let pooled metrics publish without establishing which rule ran.
+
+    With STOP not suppressed, the reported rule must also be effective: `rem_dist` / `prob_or_rem_dist` need
+    `uses_threshold_rule=True` and a finite positive `stop_rem_dist_m`; `prob_or_rem_dist`, and `prob` with the
+    threshold rule, need a finite `stop_threshold` in [0, 1].
     """
     problems: List[str] = []
     for i, m in enumerate(worker_meta):
@@ -1251,7 +1255,31 @@ def worker_ready_stop_rule_problems(worker_meta: Sequence[dict]) -> List[str]:
                 missing.append("stop_rem_dist_m")
         if missing:
             problems.append(f"{tag}: worker_ready lacks non-null {missing} (effective STOP rule unknown)")
+            continue
+        if r.get("suppress_stop") is False:
+            # A remaining-distance mode IS a threshold rule: the shard must say so and carry a finite positive radius.
+            if mode in ("rem_dist", "prob_or_rem_dist"):
+                if r.get("uses_threshold_rule") is not True:
+                    problems.append(f"{tag}: worker_ready stop_decision_mode={mode!r} with uses_threshold_rule="
+                                    f"{r.get('uses_threshold_rule')!r} (a remaining-distance STOP rule is a threshold rule)")
+                if not _finite_number_in(r.get("stop_rem_dist_m"), lo=0.0, lo_open=True):
+                    problems.append(f"{tag}: worker_ready stop_decision_mode={mode!r} needs a finite positive "
+                                    f"stop_rem_dist_m, got {r.get('stop_rem_dist_m')!r}")
+            if mode == "prob_or_rem_dist" or (mode == "prob" and r.get("uses_threshold_rule") is True):
+                if not _finite_number_in(r.get("stop_threshold"), lo=0.0, hi=1.0):
+                    problems.append(f"{tag}: worker_ready stop_decision_mode={mode!r} needs a finite stop_threshold in "
+                                    f"[0, 1], got {r.get('stop_threshold')!r}")
     return problems
+
+
+def _finite_number_in(x: object, lo: Optional[float] = None, hi: Optional[float] = None, lo_open: bool = False) -> bool:
+    """`x` is a real (non-bool) finite number within [lo, hi] (`(lo, hi]` when `lo_open`)."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)):
+        return False
+    v = float(x)
+    if lo is not None and (v <= lo if lo_open else v < lo):
+        return False
+    return hi is None or v <= hi
 
 
 def cross_worker_config_mismatches(worker_meta: Sequence[dict]) -> List[str]:

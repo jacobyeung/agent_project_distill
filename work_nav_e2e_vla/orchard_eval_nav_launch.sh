@@ -45,6 +45,10 @@
 #      host Mesa, any other `gcloud storage ls` error exits 4), LP_NUM_THREADS (mesa llvmpipe threads per Habitat process;
 #      default SLURM_CPUS_PER_TASK (else nproc) / EVAL_WORKERS clamped to 1..8), READY_TIMEOUT_S (1800),
 #      RUN_ID, GCS_DST, GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
+#      LOCAL_BUNDLE_DIR is never evaluated in place: it is copied into the job-private ${WORK_ROOT}/local_bundle_snapshot
+#      and every check and every worker uses that copy. A best bundle (best_bundle_pointer.json, best_snapshots/...,
+#      .../best_bundle, or a local best_bundle / best_snapshots/<x> / any dir holding BEST_BUNDLE_READY.json) needs a
+#      READY BEST_BUNDLE_READY.json that verifies (REQUIRE_BEST_BUNDLE_READY=1), else exit 3 before any worker starts.
 #      SPLIT=train_cal_dev (calibration-only, 84 held-out train episodes): defaults SPLIT_MANIFEST to
 #      ${CODE_DIR}/manifests/r2rce_train_cal_dev_manifest.json and GCS_EVAL_ASSETS_TAR to
 #      r2rce_train_cal_dev_eval_assets.tar.zst (else r2rce_val_unseen_eval_assets.tar.zst; a bare name resolves under
@@ -699,23 +703,66 @@ grep -h EGL_PROBE_OK "${EGL_PROBE_LOG}" 2>/dev/null || true
 # names; step 5b then refuses any staged bundle whose READY marker or files disagree.
 EXPECT_WEIGHTS_SHA256=""
 EXPECT_READY_SHA256=""
+EXPECT_STEP=""
+EXPECT_WEIGHTS_FILE=""
 if [[ "${GCS_BUNDLE_URI}" == */best_bundle_pointer.json ]]; then
+  PTR_RUN_PREFIX="${GCS_BUNDLE_URI%/best_bundle_pointer.json}"
   PTR_LOCAL="${LOG_DIR}/best_bundle_pointer.json"
   gcloud storage cp "${GCS_BUNDLE_URI}" "${PTR_LOCAL}" \
     || { echo "FATAL: cannot download ${GCS_BUNDLE_URI}" >&2; exit 4; }
-  PTR_FIELDS="$(LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${PTR_LOCAL}" <<'PYP'
+  # Strict scope: the snapshot must be <same run prefix>/best_snapshots/step_<N>[_<uid>] (no '..', no other run), with
+  # a non-negative int step equal to <N>, a plain weights filename and 64-hex weights + READY sha256.
+  PTR_FIELDS="$(LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${PTR_LOCAL}" "${PTR_RUN_PREFIX}" <<'PYP'
 import json, re, sys
 p = json.load(open(sys.argv[1], encoding="utf-8"))
-uri, w, r = str(p.get("gcs_uri", "")), str(p.get("weights_sha256", "")), str(p.get("ready_sha256", ""))
-if not (p.get("status") == "READY" and re.fullmatch(r"gs://\S+/best_snapshots/step_[0-9]+", uri)
-        and all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (w, r))):
-    sys.exit(f"invalid best_bundle_pointer.json: {p}")
-print(uri, w, r)
+run = sys.argv[2].rstrip("/")
+if not isinstance(p, dict):
+    sys.exit(f"invalid best_bundle_pointer.json: not a JSON object: {p!r}")
+uri = str(p.get("gcs_uri") or "").rstrip("/")
+st, wf, w, r = p.get("step"), p.get("weights_file"), p.get("weights_sha256"), p.get("ready_sha256")
+bad = []
+if p.get("status") != "READY":
+    bad.append(f"status={p.get('status')!r}")
+if ".." in uri.split("/") or ".." in uri or ".." in run.split("/"):
+    bad.append("'..' in gcs_uri")
+m = re.fullmatch(re.escape(run) + r"/best_snapshots/step_([0-9]+)(_[A-Za-z0-9]+)?", uri)
+if m is None:
+    bad.append(f"gcs_uri {uri!r} is not {run}/best_snapshots/step_<N>[_<uid>] (cross-run or malformed)")
+if not (isinstance(st, int) and not isinstance(st, bool) and st >= 0):
+    bad.append(f"step={st!r} (need an int >= 0)")
+elif m is not None and int(m.group(1)) != st:
+    bad.append(f"step={st} != gcs_uri step_{m.group(1)}")
+if not (isinstance(wf, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", wf) and ".." not in wf):
+    bad.append(f"weights_file={wf!r} (need a plain relative filename)")
+for k, h in (("weights_sha256", w), ("ready_sha256", r)):
+    if not (isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h)):
+        bad.append(f"{k}={h!r}")
+if bad:
+    sys.exit(f"invalid best_bundle_pointer.json ({'; '.join(bad)}): {p}")
+print(uri, w, r, st, wf)
 PYP
 )" || { echo "FATAL: ${GCS_BUNDLE_URI} is not a valid READY pointer" >&2; exit 4; }
-  read -r GCS_BUNDLE_URI EXPECT_WEIGHTS_SHA256 EXPECT_READY_SHA256 <<<"${PTR_FIELDS}"
-  echo "[bundle] pointer -> ${GCS_BUNDLE_URI} (weights sha256 ${EXPECT_WEIGHTS_SHA256})"
+  read -r GCS_BUNDLE_URI EXPECT_WEIGHTS_SHA256 EXPECT_READY_SHA256 EXPECT_STEP EXPECT_WEIGHTS_FILE <<<"${PTR_FIELDS}"
+  echo "[bundle] pointer -> ${GCS_BUNDLE_URI} (step ${EXPECT_STEP}, ${EXPECT_WEIGHTS_FILE} sha256 ${EXPECT_WEIGHTS_SHA256})"
 fi
+# 3d. Best-bundle admission: a pointer, a best snapshot, a `best_bundle` prefix or a local best bundle is evaluated only
+# with a READY BEST_BUNDLE_READY.json that verifies in step 5b (exit 3 otherwise, before any worker starts), so a
+# snapshot whose upload stopped before its READY marker never reaches the workers. Plain final_bundle is unaffected.
+REQUIRE_BEST_BUNDLE_READY="${REQUIRE_BEST_BUNDLE_READY:-0}"
+case "${REQUIRE_BEST_BUNDLE_READY}" in 0|1) ;; *) echo "FATAL: REQUIRE_BEST_BUNDLE_READY must be 0 or 1" >&2; exit 2 ;; esac
+REQUIRE_WHY=""
+if [ -n "${EXPECT_READY_SHA256}" ]; then REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="pointer"; fi
+case "${GCS_BUNDLE_URI%/}" in
+  */best_snapshots/*|*/best_snapshots|*/best_bundle) REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="${REQUIRE_WHY:-gcs best uri}" ;;
+esac
+if [ -n "${LOCAL_BUNDLE_DIR}" ]; then
+  _lb="${LOCAL_BUNDLE_DIR%/}"
+  if [ "$(basename "${_lb}")" = "best_bundle" ] || [ "$(basename "$(dirname "${_lb}")")" = "best_snapshots" ] \
+     || [ -f "${_lb}/BEST_BUNDLE_READY.json" ]; then
+    REQUIRE_BEST_BUNDLE_READY=1; REQUIRE_WHY="${REQUIRE_WHY:-local best bundle}"
+  fi
+fi
+echo "[bundle] REQUIRE_BEST_BUNDLE_READY=${REQUIRE_BEST_BUNDLE_READY}${REQUIRE_WHY:+ (${REQUIRE_WHY})}"
 
 # 4. Bundle type before the big pull + DA3 staging for Spatial-V2 bundles.
 # A Spatial-V2 bundle carries nav_bridge_config.json, model_config.json or bundle_config.json (N0/N1 bundles carry
@@ -802,7 +849,24 @@ print(total)
 }
 BUNDLE_DIR="${STAGE_ROOT}/bundle"
 if [ -n "${LOCAL_BUNDLE_DIR}" ]; then
-  BUNDLE_DIR="${LOCAL_BUNDLE_DIR}"
+  # Never evaluate the live (possibly still-training) directory: copy it into a job-private snapshot, verify THAT copy
+  # in step 5b and pass only the copy to the workers. A concurrent re-export either tears the copy (hash mismatch,
+  # exit 3 before any worker) or lands after it and cannot reach the already-staged workers.
+  [ -d "${LOCAL_BUNDLE_DIR}" ] || { echo "FATAL: LOCAL_BUNDLE_DIR=${LOCAL_BUNDLE_DIR} is not a directory" >&2; exit 3; }
+  BUNDLE_DIR="${WORK_ROOT}/local_bundle_snapshot"
+  if [ -e "${BUNDLE_DIR}" ]; then
+    BUNDLE_DIR="$(mktemp -d "${WORK_ROOT}/local_bundle_snapshot.XXXXXX")"
+  else
+    mkdir -p "${BUNDLE_DIR}"
+  fi
+  echo "[$(date -u +%FT%TZ)] [stage] copying LOCAL_BUNDLE_DIR ${LOCAL_BUNDLE_DIR} -> job-private snapshot ${BUNDLE_DIR}"
+  cp -a --no-dereference "${LOCAL_BUNDLE_DIR%/}/." "${BUNDLE_DIR}/" \
+    || { echo "FATAL: copying LOCAL_BUNDLE_DIR into the job-private snapshot failed (bundle changed while copying?)" >&2; exit 3; }
+  if [ -n "$(find "${BUNDLE_DIR}" -type l -print -quit)" ]; then
+    echo "FATAL: LOCAL_BUNDLE_DIR holds a symlink ($(find "${BUNDLE_DIR}" -type l -print -quit)); the job-private snapshot must be self-contained" >&2
+    exit 3
+  fi
+  echo "[stage] local bundle snapshot bytes $(tree_bytes "${BUNDLE_DIR}")"
 elif [[ "${GCS_BUNDLE_URI}" == *.tar.zst ]]; then
   fetch_verified "${GCS_BUNDLE_URI}" "${STAGE_ROOT}/dl"
   extract_zst_tar "${STAGE_ROOT}/dl/$(basename "${GCS_BUNDLE_URI}")" "${BUNDLE_DIR}"
@@ -838,15 +902,16 @@ echo "[bundle] IS_SPATIAL_V2=${IS_S2} (staged ${BUNDLE_DIR})"
 # READY, the staged files are exactly the recursively listed set (tokenizer/ and lm_config/ included), and every sha256
 # matches (and, from a pointer, the weights + READY sha256 match the pointer). Runs BEFORE any eval worker starts, so a
 # torn or mixed-step checkpoint is never evaluated.
-if [ -f "${BUNDLE_DIR}/BEST_BUNDLE_READY.json" ] || [ -n "${EXPECT_READY_SHA256}" ]; then
-  LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${BUNDLE_DIR}" "${EXPECT_WEIGHTS_SHA256}" "${EXPECT_READY_SHA256}" <<'PYR' \
+if [ "${REQUIRE_BEST_BUNDLE_READY}" = "1" ] || [ -f "${BUNDLE_DIR}/BEST_BUNDLE_READY.json" ]; then
+  LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${BUNDLE_DIR}" "${EXPECT_WEIGHTS_SHA256}" "${EXPECT_READY_SHA256}" \
+      "${EXPECT_STEP}" "${EXPECT_WEIGHTS_FILE}" <<'PYR' \
     || { echo "FATAL: staged bundle failed its BEST_BUNDLE_READY.json check; refusing to evaluate it" >&2; exit 3; }
 import hashlib, json, sys
 from pathlib import Path
-b, want_w, want_r = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+b, want_w, want_r, want_step, want_wf = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 mp = b / "BEST_BUNDLE_READY.json"
 if not mp.is_file():
-    sys.exit(f"best_bundle: {mp} is missing")
+    sys.exit(f"best_bundle: {mp} is missing (a best bundle / snapshot without its READY marker is never evaluated)")
 raw = mp.read_bytes()
 m = json.loads(raw.decode("utf-8"))
 if m.get("status") != "READY":
@@ -860,8 +925,15 @@ if files.get(str(m.get("weights_file"))) != str(m.get("weights_sha256")):
     sys.exit("best_bundle: weights_sha256 disagrees with files_sha256")
 if want_w and str(m.get("weights_sha256")) != want_w:
     sys.exit("best_bundle: READY weights_sha256 != best_bundle_pointer.json weights_sha256")
-disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")
-              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json" and not p.name.endswith(".tmp"))
+if want_step and not (isinstance(m.get("step"), int) and not isinstance(m.get("step"), bool) and m["step"] == int(want_step)):
+    sys.exit(f"best_bundle: READY step={m.get('step')!r} != best_bundle_pointer.json step={want_step}")
+if want_wf and m.get("weights_file") != want_wf:
+    sys.exit(f"best_bundle: READY weights_file={m.get('weights_file')!r} != best_bundle_pointer.json weights_file={want_wf!r}")
+links = sorted(p.relative_to(b).as_posix() for p in b.rglob("*") if p.is_symlink())
+if links:
+    sys.exit(f"best_bundle: symlinks are not allowed in a verified bundle: {links[:10]}")
+disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*")  # every file, *.tmp included
+              if p.is_file() and p.relative_to(b).as_posix() != "BEST_BUNDLE_READY.json")
 if sorted(files) != disk:
     sys.exit(f"best_bundle: file set != READY marker: missing={sorted(set(files) - set(disk))[:10]} "
              f"unlisted={sorted(set(disk) - set(files))[:10]}")

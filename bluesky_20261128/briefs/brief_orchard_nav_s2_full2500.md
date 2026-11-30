@@ -3,12 +3,12 @@
 > **PREREQUISITE:** Stage-3 (`gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final/consolidated_bundle`) sealed and verified.
 
 ## Context
-Fine-tunes the **exact same sealed `Spatial-V2 v1.1` checkpoint** into a single-checkpoint end-to-end differentiable R2R-CE navigation VLA under the Astra-audited **Nav VLA v4 recipe** (`nav_e2e_code_v4_fsdp2.tar.zst`, sha256 `1cde88f4574d67c7643189445c052df561e4616a6ca4242bc93fe85811ed855b`, `99/99` dual-env PASS): `NAV_RECIPE=v4`, `STEPS=2500`, `SEED=17`, `WARMUP_STEPS=100`, `FREEZE_QWEN_VISION=1`, `EXCLUDE_SCENES` (`59,111` samples / `56` scenes), `5,701` soft-STOP positives (`<= 1.0 m`), decoupled `stop_head(h)` + dense `rem_dist_head(h)`, `1,9,3,3` natural-prior quota, `NUM_WORKERS=0`, `faulthandler`, `30 min` NCCL timeout, in-loop `train_cal_dev` validation every `250` steps with immutable GCS `best_snapshots/step_<N>/` + `best_bundle_pointer.json`, `72/72` FP32 GDN, `da3_metric_exported=False` — matching `N0_v4` and `N1_v4` in every training hyperparameter and data mix!
+Fine-tunes the **exact same sealed `Spatial-V2 v1.1` checkpoint** into a single-checkpoint end-to-end differentiable R2R-CE navigation VLA under the Astra-audited **Nav VLA v4 recipe** (`nav_e2e_code_v4_fsdp2.tar.zst`, sha256 `e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae`, `103/103` dual-env PASS): `NAV_RECIPE=v4`, `STEPS=2500`, `SEED=17`, `WARMUP_STEPS=100`, `FREEZE_QWEN_VISION=1`, `EXCLUDE_SCENES` (`59,111` samples / `56` scenes), `5,701` soft-STOP positives (`<= 1.0 m`), decoupled `stop_head(h)` + dense `rem_dist_head(h)`, `1,9,3,3` natural-prior quota, `NUM_WORKERS=0`, `faulthandler`, `30 min` NCCL timeout, in-loop `train_cal_dev` validation every `250` steps with attempt-unique immutable GCS `best_snapshots/step_<N>_<uid>/` + anti-regression `best_bundle_pointer.json`, `72/72` FP32 GDN, `da3_metric_exported=False` — matching `N0_v4` and `N1_v4` in every training hyperparameter and data mix!
 
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch `174491`/`174492`).
-   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` matches `1cde88f4574d67c7643189445c052df561e4616a6ca4242bc93fe85811ed855b`.
+   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` matches `e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae`.
    - Run `ORCH_SUBMIT_DRY_RUN=1` first, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
      ```bash
      ssh orchard 'export GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst \

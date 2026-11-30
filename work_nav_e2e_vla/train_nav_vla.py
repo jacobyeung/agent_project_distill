@@ -20,12 +20,14 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -149,10 +151,17 @@ def _sha256_file(path: Path, chunk_bytes: int = 1 << 22) -> str:
     return h.hexdigest()
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """Write `<path>.tmp`, then `os.replace` onto `path` (readers never see a partial file; nothing is deleted)."""
+def _atomic_write_text(path: Path, text: str, tmp_dir: Optional[Path] = None) -> None:
+    """Write a temp file, then `os.replace` onto `path` (readers never see a partial file; nothing is deleted).
+
+    The temp file is `<path>.tmp` by default. With `tmp_dir` (same filesystem, e.g. the bundle's parent) it is
+    `<tmp_dir>/.<parent name>.<name>.tmp`, so no temp file ever exists inside a bundle directory being hashed.
+    """
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
+    if tmp_dir is None:
+        tmp = path.with_name(path.name + ".tmp")
+    else:
+        tmp = Path(tmp_dir) / f".{path.parent.name}.{path.name}.tmp"
     tmp.write_text(text, encoding="utf-8")
     os.replace(tmp, path)
 
@@ -180,21 +189,23 @@ def best_bundle_weights_file(bundle_dir: Path) -> Path:
 
 def mark_best_bundle_writing(bundle_dir: Path, step: int) -> None:
     """Before a re-export: atomically flip the READY marker to WRITING, so an interrupted export is never READY."""
-    Path(bundle_dir).mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(Path(bundle_dir) / BEST_BUNDLE_READY_NAME, json.dumps({"status": "WRITING", "step": int(step)}) + "\n")
+    bdir = Path(bundle_dir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(bdir / BEST_BUNDLE_READY_NAME, json.dumps({"status": "WRITING", "step": int(step)}) + "\n",
+                       tmp_dir=bdir.parent)
 
 
 BEST_BUNDLE_HASH_SCOPE = "recursive"
 
 
 def best_bundle_file_list(bundle_dir: Path) -> List[str]:
-    """Every bundle file (recursive, POSIX paths relative to the bundle: `tokenizer/...`, `lm_config/...`), except the
-    READY marker itself and `*.tmp` leftovers of an interrupted atomic write."""
+    """Every bundle file (recursive, POSIX paths relative to the bundle: `tokenizer/...`, `lm_config/...`) except the
+    READY marker itself. Nothing else is skipped (`*.tmp` included): every file present must be in the marker."""
     bdir = Path(bundle_dir)
     return sorted(
         p.relative_to(bdir).as_posix()
         for p in bdir.rglob("*")
-        if p.is_file() and p.relative_to(bdir).as_posix() != BEST_BUNDLE_READY_NAME and not p.name.endswith(".tmp")
+        if p.is_file() and p.relative_to(bdir).as_posix() != BEST_BUNDLE_READY_NAME
     )
 
 
@@ -220,7 +231,8 @@ def write_best_bundle_ready(bundle_dir: Path, step: int, val_composite_score: fl
         "n_files": len(files),
         "files_sha256": files,
     }
-    _atomic_write_text(bdir / BEST_BUNDLE_READY_NAME, json.dumps(marker, indent=2) + "\n")
+    # Temp file in the bundle's PARENT, so the finalized bundle never holds a READY temp file next to it.
+    _atomic_write_text(bdir / BEST_BUNDLE_READY_NAME, json.dumps(marker, indent=2) + "\n", tmp_dir=bdir.parent)
     return marker
 
 
@@ -283,22 +295,21 @@ def _gcloud_cmd() -> List[str]:
     return shlex.split(os.environ.get("GCLOUD_BIN", "") or "gcloud")
 
 
-def _gcloud_cp(
-    srcs: Sequence[object], dst: str, timeout_s: float, recursive: bool = False, no_clobber: bool = False
-) -> Tuple[bool, str]:
-    """One `gcloud storage cp` (never a delete flag) in its own process group; on timeout the whole group is killed,
-    so a hung upload can never stall training past `timeout_s`. `no_clobber` never overwrites an existing object.
-    Returns (ok, error)."""
+def _gcloud_run(args: Sequence[object], timeout_s: float, capture_stdout: bool = False) -> Tuple[bool, str, str]:
+    """One `gcloud <args>` (never a delete verb or flag) in its own process group; on timeout the whole group is killed,
+    so a hung call can never stall training past `timeout_s`. Returns (ok, stdout, error)."""
     if timeout_s <= 0:
-        return False, "no time left in the sync budget"
-    flags = (["-r"] if recursive else []) + (["--no-clobber"] if no_clobber else [])
-    cmd = _gcloud_cmd() + ["storage", "cp"] + flags + [str(s) for s in srcs] + [dst]
+        return False, "", "no time left in the sync budget"
+    cmd = _gcloud_cmd() + [str(a) for a in args]
     try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
+            stderr=subprocess.PIPE, text=True, start_new_session=True,
+        )
     except OSError as e:
-        return False, f"{type(e).__name__}: {e}"
+        return False, "", f"{type(e).__name__}: {e}"
     try:
-        _, err = proc.communicate(timeout=timeout_s)
+        out, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -308,19 +319,96 @@ def _gcloud_cp(
             proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:
             pass
-        return False, f"timeout after {timeout_s:.0f}s"
+        return False, "", f"timeout after {timeout_s:.0f}s"
     if proc.returncode != 0:
-        return False, f"rc={proc.returncode}: {(err or '')[-400:].strip()}"
-    return True, ""
+        return False, out or "", f"rc={proc.returncode}: {(err or '')[-400:].strip()}"
+    return True, out or "", ""
+
+
+def _gcloud_cp(
+    srcs: Sequence[object], dst: str, timeout_s: float, recursive: bool = False, no_clobber: bool = False
+) -> Tuple[bool, str]:
+    """One `gcloud storage cp` (`no_clobber` never overwrites an existing object). Returns (ok, error)."""
+    flags = (["-r"] if recursive else []) + (["--no-clobber"] if no_clobber else [])
+    ok, _, err = _gcloud_run(["storage", "cp"] + flags + [str(s) for s in srcs] + [dst], timeout_s)
+    return ok, err
+
+
+# gcloud's NotFound wording (`storage cat|cp`: "The following URLs matched no objects or files"; `storage ls`: "One or
+# more URLs matched no objects"). Any other failure (auth, 5xx, timeout) is a transport error, never "absent".
+GCS_NOT_FOUND_RE = re.compile(r"matched no objects|No URLs matched")
+
+
+def _gcloud_ls_objects(prefix: str, timeout_s: float) -> Tuple[bool, List[str], str]:
+    """Relative POSIX paths of every object under `<prefix>/` (`gcloud storage ls -r`). NotFound = empty prefix."""
+    prefix = str(prefix).rstrip("/")
+    ok, out, err = _gcloud_run(["storage", "ls", "-r", f"{prefix}/"], timeout_s, capture_stdout=True)
+    if not ok:
+        if GCS_NOT_FOUND_RE.search(err):
+            return True, [], ""
+        return False, [], err
+    rels = []
+    for ln in out.splitlines():
+        ln = ln.strip()
+        if ln.startswith(prefix + "/") and not ln.endswith("/") and not ln.endswith(":"):
+            rels.append(ln[len(prefix) + 1 :])
+    return True, sorted(set(rels)), ""
+
+
+def _gcloud_read_pointer(uri: str, timeout_s: float) -> Tuple[str, Optional[Dict[str, object]], str]:
+    """Existing pointer: ("absent", None, "") on NotFound, ("present", dict, "") on a JSON object, ("invalid", None, why)
+    on anything else that was read, ("error", None, err) on any transport / auth failure (caller must not overwrite)."""
+    ok, out, err = _gcloud_run(["storage", "cat", uri], timeout_s, capture_stdout=True)
+    if not ok:
+        return ("absent", None, "") if GCS_NOT_FOUND_RE.search(err) else ("error", None, err)
+    try:
+        obj = json.loads(out)
+    except ValueError as e:
+        return "invalid", None, f"unparseable existing pointer: {e}"
+    return ("present", obj, "") if isinstance(obj, dict) else ("invalid", None, "existing pointer is not a JSON object")
+
+
+def _is_real_number(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def pointer_update_refusal(existing: Optional[Dict[str, object]], new_step: int, new_score: object) -> Optional[str]:
+    """Anti-regression guard for `best_bundle_pointer.json`: the reason to keep `existing`, or None to replace it.
+
+    Refuses when the new score is not finite, or when `existing` (numeric `val_composite_score`, int `step`) has a
+    higher score, or the same score at the same or a later step. An existing pointer without those fields can be
+    replaced (the evaluator rejects such a pointer anyway)."""
+    if not (_is_real_number(new_score) and math.isfinite(float(new_score))):  # type: ignore[arg-type]
+        return f"new val_composite_score={new_score!r} is not finite"
+    if not isinstance(existing, dict):
+        return None
+    es, est = existing.get("val_composite_score"), existing.get("step")
+    if not (_is_real_number(es) and isinstance(est, int) and not isinstance(est, bool)):
+        return None
+    es_f, ns_f = float(es), float(new_score)  # type: ignore[arg-type]
+    if es_f > ns_f or (es_f == ns_f and int(est) >= int(new_step)):
+        return (f"existing pointer step={est} val_composite_score={es_f} is not worse than new step={int(new_step)} "
+                f"val_composite_score={ns_f}")
+    return None
 
 
 BEST_SNAPSHOTS_DIRNAME = "best_snapshots"
 BEST_BUNDLE_POINTER_NAME = "best_bundle_pointer.json"
 
 
-def best_snapshot_uri(run_dst: str, step: int) -> str:
-    """Immutable GCS prefix of the step-`step` best bundle: `<run_dst>/best_snapshots/step_<step>`."""
-    return f"{str(run_dst).rstrip('/')}/{BEST_SNAPSHOTS_DIRNAME}/step_{int(step)}"
+def new_snapshot_attempt_uid() -> str:
+    """Fresh 12-hex attempt id: every sync writes into a never-used `step_<N>_<uid>/` prefix."""
+    return uuid.uuid4().hex[:12]
+
+
+def best_snapshot_uri(run_dst: str, step: int, attempt_uid: Optional[str] = None) -> str:
+    """Immutable GCS prefix of one best-bundle upload attempt: `<run_dst>/best_snapshots/step_<step>_<attempt_uid>`."""
+    base = f"{str(run_dst).rstrip('/')}/{BEST_SNAPSHOTS_DIRNAME}/step_{int(step)}"
+    if attempt_uid is None:
+        return base
+    if not re.fullmatch(r"[A-Za-z0-9]+", str(attempt_uid)):
+        raise ValueError(f"attempt_uid must be alphanumeric, got {attempt_uid!r}")
+    return f"{base}_{attempt_uid}"
 
 
 def check_gcs_best_dst(dst: str) -> str:
@@ -328,8 +416,8 @@ def check_gcs_best_dst(dst: str) -> str:
     d = str(dst).rstrip("/")
     if not d.startswith("gs://") or d.endswith("/best_bundle") or d.endswith(f"/{BEST_SNAPSHOTS_DIRNAME}"):
         raise ValueError(
-            f"--gcs-best-dst must be the run prefix gs://.../<run> (snapshots go to <run>/{BEST_SNAPSHOTS_DIRNAME}/step_<N>/ "
-            f"and the pointer to <run>/{BEST_BUNDLE_POINTER_NAME}), got {dst!r}"
+            f"--gcs-best-dst must be the run prefix gs://.../<run> (snapshots go to <run>/{BEST_SNAPSHOTS_DIRNAME}/"
+            f"step_<N>_<uid>/ and the pointer to <run>/{BEST_BUNDLE_POINTER_NAME}), got {dst!r}"
         )
     return d
 
@@ -342,26 +430,34 @@ def gcs_sync_best_bundle(
     timeout_s: float = 300.0,
     metrics_timeout_s: float = 60.0,
 ) -> Dict[str, object]:
-    """Mid-run copy of a READY `best_bundle/` to an IMMUTABLE GCS snapshot (fail-soft: never raises, never deletes).
+    """Mid-run copy of a READY `best_bundle/` to a fresh IMMUTABLE GCS snapshot (fail-soft: never raises, never deletes).
 
-    `dst` is the run prefix. Order: every file the local READY marker lists at top level (weights, configs, manifests,
-    `best_val.json`) in one call; every listed subdirectory (`tokenizer/`, `lm_config/`); the READY marker LAST, all
-    into `<dst>/best_snapshots/step_<step>/` with `--no-clobber` (no existing snapshot object is ever overwritten).
-    Only after every snapshot object landed, `<dst>/best_bundle_pointer.json` (step, snapshot URI, weights + READY
-    sha256) is written. A failed or interrupted sync leaves the previous pointer and its snapshot untouched, so the last
-    recoverable best always stays published, and no reader ever sees a half-replaced bundle. Then the
-    `best_bundle_gcs_sync` event goes to stdout + `metrics.jsonl`, and `metrics.jsonl` is copied to
-    `<dst>/metrics_live.jsonl`. The bundle steps share one `timeout_s` budget.
+    `dst` is the run prefix. Every call writes into a never-used `<dst>/best_snapshots/step_<step>_<attempt_uid>/`, so a
+    retry never reuses stale `--no-clobber` objects and never touches an already-published snapshot. Order:
+      0. `gcloud storage ls -r` proves the fresh prefix is empty;
+      1. exactly the files the local READY marker lists (grouped per relative directory, `--no-clobber`; no recursive
+         directory copy, so nothing unlisted is uploaded);
+      2. `gcloud storage ls -r` of the snapshot must equal that payload set exactly (no extra, no missing object);
+      3. the READY marker LAST (`--no-clobber`), read back and compared byte-for-byte;
+      4. anti-regression: an existing `<dst>/best_bundle_pointer.json` with a higher score (or the same score at the
+         same or a later step) is kept (`pointer_regression_refused`); a transport / auth error reading it never
+         overwrites it; only NotFound or a worse pointer lets the new pointer (step, attempt_uid, gcs_uri,
+         weights_file, weights_sha256, ready_sha256, val_composite_score) be written.
+    A failed or refused sync leaves the previous pointer and every snapshot untouched. Then the `best_bundle_gcs_sync`
+    event goes to stdout + `metrics.jsonl`, and `metrics.jsonl` is copied to `<dst>/metrics_live.jsonl`. The bundle
+    steps share one `timeout_s` budget.
     """
     t0 = time.time()
     deadline = t0 + float(timeout_s)
     dst = str(dst).rstrip("/")
     bdir = Path(bundle_dir)
-    snap = best_snapshot_uri(dst, step)
+    attempt_uid = new_snapshot_attempt_uid()
+    snap = best_snapshot_uri(dst, step, attempt_uid)
     pointer_uri = f"{dst}/{BEST_BUNDLE_POINTER_NAME}"
     rec: Dict[str, object] = {
-        "event": "best_bundle_gcs_sync", "step": int(step), "dst": dst, "snapshot_uri": snap,
-        "pointer_uri": pointer_uri, "ok": False, "pointer_ok": False,
+        "event": "best_bundle_gcs_sync", "step": int(step), "dst": dst, "attempt_uid": attempt_uid,
+        "snapshot_uri": snap, "pointer_uri": pointer_uri, "ok": False, "snapshot_ok": False, "pointer_ok": False,
+        "pointer_regression_refused": False,
     }
     err = ""
     try:
@@ -380,28 +476,59 @@ def gcs_sync_best_bundle(
                 f"READY marker file set != bundle: missing={sorted(set(listed) - set(on_disk))[:10]} "
                 f"unlisted={sorted(set(on_disk) - set(listed))[:10]}"
             )
-        files = [bdir / n for n in listed if "/" not in n]
-        subdirs = [bdir / d for d in sorted({n.split("/", 1)[0] for n in listed if "/" in n})]
-        ok, err = _gcloud_cp(files, f"{snap}/", deadline - time.time(), no_clobber=True)
-        for sd in subdirs:
-            if ok:
-                ok, err = _gcloud_cp([sd], f"{snap}/", deadline - time.time(), recursive=True, no_clobber=True)
-        if ok:  # READY marker strictly LAST inside the snapshot: every blob it lists has already landed
+        for n in listed:
+            if not n or n.startswith("/") or ".." in n.split("/") or BEST_BUNDLE_READY_NAME == n:
+                raise RuntimeError(f"READY marker lists an invalid relative path {n!r}")
+        groups: Dict[str, List[Path]] = {}
+        for n in listed:
+            groups.setdefault(n.rsplit("/", 1)[0] if "/" in n else "", []).append(bdir / n)
+        rec["n_files"] = len(listed)
+        rec["n_subdirs"] = len({n.split("/", 1)[0] for n in listed if "/" in n})
+        # 0. the attempt prefix is fresh: no object may exist under it before this attempt uploads anything
+        ok, pre, err = _gcloud_ls_objects(snap, deadline - time.time())
+        if ok and pre:
+            ok, err = False, f"fresh snapshot prefix {snap}/ already holds {len(pre)} object(s) {pre[:5]} (nothing uploaded)"
+        for rel_dir in sorted(groups):  # 1. exactly the listed payload, never a recursive directory copy
+            if not ok:
+                break
+            ok, err = _gcloud_cp(groups[rel_dir], f"{snap}/{rel_dir + '/' if rel_dir else ''}", deadline - time.time(),
+                                 no_clobber=True)
+        if ok:  # 2. the remote snapshot holds exactly the payload (and no READY marker yet)
+            ok, remote, err = _gcloud_ls_objects(snap, deadline - time.time())
+            if ok and remote != listed:
+                ok, err = False, (f"remote snapshot file set != READY payload: missing={sorted(set(listed) - set(remote))[:10]} "
+                                  f"extra={sorted(set(remote) - set(listed))[:10]} (READY not uploaded; pointer not moved)")
+        if ok:  # 3. READY marker strictly LAST inside the snapshot: every blob it lists has already landed
             ok, err = _gcloud_cp([marker_path], f"{snap}/{BEST_BUNDLE_READY_NAME}", deadline - time.time(), no_clobber=True)
-        if ok:  # read the snapshot's READY back: --no-clobber skips silently, so a pre-existing step_<N> is detected here
+        if ok:  # read the snapshot's READY back (--no-clobber skips silently)
             readback = bdir.parent / "_best_snapshot_ready_readback.json"
             _atomic_write_text(readback, "")
             ok, err = _gcloud_cp([f"{snap}/{BEST_BUNDLE_READY_NAME}"], str(readback), deadline - time.time())
             if ok and readback.read_bytes() != marker_bytes:
-                ok, err = False, f"{snap} already holds a different READY marker (snapshots are immutable; pointer not moved)"
-        rec["ok"] = bool(ok)
-        rec["n_files"] = len(listed)
-        rec["n_subdirs"] = len(subdirs)
-        if ok:  # pointer LAST, only after the whole immutable snapshot exists
+                ok, err = False, f"{snap} holds a different READY marker (snapshots are immutable; pointer not moved)"
+        rec["snapshot_ok"] = bool(ok)
+        if ok:  # 4. anti-regression pointer guard: never replace a better / newer published pointer
+            new_score = marker.get("val_composite_score")
+            status, existing, perr = _gcloud_read_pointer(pointer_uri, deadline - time.time())
+            rec["pointer_existing"] = status
+            if status == "error":
+                ok, err = False, f"pointer_read_failed (existing pointer left untouched): {perr}"
+            else:
+                if status == "present" and isinstance(existing, dict):
+                    rec["pointer_existing_step"] = existing.get("step")
+                    rec["pointer_existing_score"] = existing.get("val_composite_score")
+                why = pointer_update_refusal(existing if status == "present" else None, int(step), new_score)
+                if why is not None:
+                    rec["pointer_regression_refused"] = True
+                    ok, err = False, f"pointer_regression_refused: {why} (snapshot {snap} kept; pointer untouched)"
+                    print(json.dumps({"event": "pointer_regression_refused", "step": int(step), "snapshot_uri": snap,
+                                      "reason": why}), flush=True)
+        if ok:  # pointer LAST, only after the whole immutable snapshot exists and it improves on the published best
             pointer = {
-                "schema": "nav_best_bundle_pointer_v1",
+                "schema": "nav_best_bundle_pointer_v2",
                 "status": "READY",
                 "step": int(step),
+                "attempt_uid": attempt_uid,
                 "gcs_uri": snap,
                 "weights_file": str(marker["weights_file"]),
                 "weights_sha256": str(marker["weights_sha256"]),
@@ -413,7 +540,7 @@ def gcs_sync_best_bundle(
             _atomic_write_text(pointer_local, json.dumps(pointer, indent=2) + "\n")
             ok, err = _gcloud_cp([pointer_local], pointer_uri, deadline - time.time())
             rec["pointer_ok"] = bool(ok)
-            rec["ok"] = bool(ok)
+        rec["ok"] = bool(ok)
     except Exception as e:  # noqa: BLE001 - fail soft: a mid-run sync must never stop training
         err = f"{type(e).__name__}: {e}"
         rec["ok"] = False
@@ -1133,7 +1260,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (v4 launchers pass 0: no /dev/shm use)")
     ap.add_argument("--gcs-best-dst", type=str, default=None,
                     help="Optional GCS RUN prefix (gs://.../<run>): after every new best export rank 0 uploads an immutable "
-                         "snapshot to <run>/best_snapshots/step_<N>/ (READY marker last), then <run>/best_bundle_pointer.json, "
+                         "snapshot to a fresh <run>/best_snapshots/step_<N>_<uid>/ (exact listed files, remote set check, READY "
+                         "marker last), then <run>/best_bundle_pointer.json unless the published pointer is better or newer, "
                          "and metrics.jsonl to <run>/metrics_live.jsonl")
     ap.add_argument("--gcs-best-timeout-s", type=float, default=300.0, help="Budget for one mid-run best_bundle GCS sync")
     ap.add_argument("--seed", type=int, default=17)
@@ -1422,6 +1550,7 @@ def main() -> None:
             stop_radius_m=float(args.stop_radius_m),
             stop_decision_mode=str(args.stop_decision_mode),
             stop_rem_dist_m=float(args.stop_rem_dist_m),
+            stop_threshold_explicit=bool(args.stop_threshold_explicit),
         )
         policy, _s2_meta = SpatialV2NavPolicy.from_sealed_bundle(
             bundle_dir=s2_bundle_src,
@@ -1672,6 +1801,7 @@ def main() -> None:
             _atomic_write_text(
                 best_bundle_dir / "best_val.json",
                 json.dumps({"best_val_step": int(step_now), "best_val_metrics": metrics_now}, indent=2) + "\n",
+                tmp_dir=best_bundle_dir.parent,
             )
             write_best_bundle_ready(best_bundle_dir, step_now, float(metrics_now["val_composite_score"]))
             if args.gcs_best_dst:

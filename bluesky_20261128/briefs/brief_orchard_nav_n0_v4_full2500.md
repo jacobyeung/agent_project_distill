@@ -2,15 +2,15 @@
 
 ## Context
 Diagnostic `diag_n0_stop_collapse.md` proved `N0` v3's `36.3%` OSR vs `0.33%` SR came from 3 training-recipe causes (single-frame STOP memorization `20×`, `polar_cond` `r=0` sentinel shortcut into `stop_head`, and `3:2:2` turn-oversampling).
-Checkpoint `#61` built, audited, and dual-env verified (`99/99` `p1cpu` + `99/99` `tf530`) the backward-compatible **Nav VLA v4 recipe** in `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst` (`sha256 1cde88f4574d67c7643189445c052df561e4616a6ca4242bc93fe85811ed855b`):
-- Soft STOP positives within `<= 1.0 m` remaining GT path (`5,701` frames vs `998`), `stop_uses_polar_cond=False`, dense `rem_dist_head` (`w=0.5`), `stop_label_smoothing=0.05`, natural-prior `1,9,3,3` quota (`~1.75×` STOP replay, `60/20/20` move split), `NUM_WORKERS=0` (zero `/dev/shm` usage), `faulthandler`, `30 min` NCCL timeout, in-loop held-out `train_cal_dev` validation every `250` steps with immutable GCS `best_snapshots/step_<N>/` + `best_bundle_pointer.json` and recursive `BEST_BUNDLE_READY.json` hashes.
+Checkpoint `#62` built, audited, and dual-env verified (`103/103` `p1cpu` + `103/103` `tf530`) the backward-compatible **Nav VLA v4 recipe** in `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst` (`sha256 e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae`):
+- Soft STOP positives within `<= 1.0 m` remaining GT path (`5,701` frames vs `998`), `stop_uses_polar_cond=False`, dense `rem_dist_head` (`w=0.5`), `stop_label_smoothing=0.05`, natural-prior `1,9,3,3` quota (`~1.75×` STOP replay, `60/20/20` move split), `NUM_WORKERS=0` (zero `/dev/shm` usage), `faulthandler`, `30 min` NCCL timeout, in-loop held-out `train_cal_dev` validation every `250` steps with attempt-unique immutable GCS `best_snapshots/step_<N>_<uid>/` + anti-regression `best_bundle_pointer.json` and recursive `BEST_BUNDLE_READY.json` hashes.
 
 > **HOLD:** Relaunch ONLY after explicit user OK on `SAVED_USER_QUESTIONS.md#L339` (`N0_v4` `JOB 177653` cluster-killed rerun) AND `#L341` (Orchard `/project/community` recovery).
 
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch pre-existing `preempt` jobs `174491`/`174492`).
-   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` (`1cde88f4574d67c7643189445c052df561e4616a6ca4242bc93fe85811ed855b`) exists via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
+   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` (`e343c2f32aab975af09fe7e3393dc36bde3c5d44701a73840d8a3143a989feae`) exists via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
    - Run `ORCH_SUBMIT_DRY_RUN=1` first, verify `GCS_CODE_TAR` points to `nav_e2e_code_v4_fsdp2.tar.zst` and `--mem=512G`, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
      ```bash
      ssh orchard 'export GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst \
