@@ -12,11 +12,18 @@ from __future__ import annotations
 
 import argparse
 import copy
+import faulthandler
 import hashlib
+import io
 import json
 import math
 import os
 import random
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -205,6 +212,137 @@ def verify_best_bundle_ready(bundle_dir: Path) -> Dict[str, object]:
         if got != want:
             raise RuntimeError(f"best_bundle {name}: sha256 {got} != READY marker {want}")
     return marker
+
+
+def configure_crash_diagnostics_and_sharing(num_workers: int) -> Dict[str, object]:
+    """Enable `faulthandler` (C + Python stacks of every thread on SIGSEGV/SIGBUS/SIGFPE/SIGABRT/SIGILL) and, when
+    DataLoader workers are used, the `file_system` tensor-sharing strategy (no per-tensor fd held open, so no fd
+    exhaustion on a shared node). `num_workers=0` (the v4 launcher default) forks no workers and moves no batch
+    through `/dev/shm` at all."""
+    try:
+        faulthandler.enable(all_threads=True)
+    except (AttributeError, ValueError, io.UnsupportedOperation):  # sys.stderr without a real fd (captured)
+        faulthandler.enable(file=sys.__stderr__, all_threads=True)
+    if int(num_workers) > 0:
+        torch.multiprocessing.set_sharing_strategy("file_system")
+    return {
+        "faulthandler": bool(faulthandler.is_enabled()),
+        "num_workers": int(num_workers),
+        "sharing_strategy": str(torch.multiprocessing.get_sharing_strategy()),
+    }
+
+
+def disk_free_gib(paths: Sequence[str] = ("/dev/shm", "/tmp")) -> Dict[str, Optional[float]]:
+    """Free GiB per path via statvfs (cheap; None when a path is missing)."""
+    out: Dict[str, Optional[float]] = {}
+    for p in paths:
+        try:
+            out[p] = round(shutil.disk_usage(p).free / (1024.0**3), 2)
+        except OSError:
+            out[p] = None
+    return out
+
+
+def _gcloud_cmd() -> List[str]:
+    """`GCLOUD_BIN` (default `gcloud`; may hold a wrapper path plus args) for mid-run uploads."""
+    return shlex.split(os.environ.get("GCLOUD_BIN", "") or "gcloud")
+
+
+def _gcloud_cp(srcs: Sequence[Path], dst: str, timeout_s: float, recursive: bool = False) -> Tuple[bool, str]:
+    """One `gcloud storage cp` (never a delete flag) in its own process group; on timeout the whole group is killed,
+    so a hung upload can never stall training past `timeout_s`. Returns (ok, error)."""
+    if timeout_s <= 0:
+        return False, "no time left in the sync budget"
+    cmd = _gcloud_cmd() + ["storage", "cp"] + (["-r"] if recursive else []) + [str(s) for s in srcs] + [dst]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as e:
+        return False, f"{type(e).__name__}: {e}"
+    try:
+        _, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+        return False, f"timeout after {timeout_s:.0f}s"
+    if proc.returncode != 0:
+        return False, f"rc={proc.returncode}: {(err or '')[-400:].strip()}"
+    return True, ""
+
+
+def gcs_sync_best_bundle(
+    bundle_dir: Path,
+    dst: str,
+    step: int,
+    metrics_path: Optional[Path] = None,
+    timeout_s: float = 300.0,
+    metrics_timeout_s: float = 60.0,
+) -> Dict[str, object]:
+    """Mid-run copy of a READY `best_bundle/` to GCS `dst` (fail-soft: never raises, never deletes).
+
+    Order: a WRITING marker onto `dst/BEST_BUNDLE_READY.json` (a consumer never pairs an older READY marker with
+    half-replaced blobs); every file the local READY marker lists (weights, configs, manifests, `best_val.json`) in
+    one call; every subdirectory (`tokenizer/`); then the READY marker itself, LAST. Then the
+    `best_bundle_gcs_sync` event goes to stdout + `metrics.jsonl`, and `metrics.jsonl` is copied to
+    `<parent of dst>/metrics_live.jsonl`. The bundle steps share one `timeout_s` budget.
+    """
+    t0 = time.time()
+    deadline = t0 + float(timeout_s)
+    dst = str(dst).rstrip("/")
+    bdir = Path(bundle_dir)
+    rec: Dict[str, object] = {"event": "best_bundle_gcs_sync", "step": int(step), "dst": dst, "ok": False}
+    err = ""
+    try:
+        marker_path = bdir / BEST_BUNDLE_READY_NAME
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if marker.get("status") != "READY" or int(marker.get("step", -1)) != int(step):
+            raise RuntimeError(f"local marker status={marker.get('status')!r} step={marker.get('step')} (expected READY step={step})")
+        names = set(dict(marker.get("files_sha256") or {})) | {str(marker["weights_file"])}
+        names.discard(BEST_BUNDLE_READY_NAME)
+        files = [bdir / n for n in sorted(names)]
+        missing = [f.name for f in files if not f.is_file()]
+        if missing:
+            raise FileNotFoundError(f"READY marker lists missing files {missing}")
+        subdirs = sorted(p for p in bdir.iterdir() if p.is_dir())
+        writing = bdir.parent / "_gcs_best_bundle_writing.json"
+        _atomic_write_text(writing, json.dumps({"status": "WRITING", "step": int(step)}) + "\n")
+        ok, err = _gcloud_cp([writing], f"{dst}/{BEST_BUNDLE_READY_NAME}", deadline - time.time())
+        if ok:
+            ok, err = _gcloud_cp(files, f"{dst}/", deadline - time.time())
+        for sd in subdirs:
+            if ok:
+                ok, err = _gcloud_cp([sd], f"{dst}/", deadline - time.time(), recursive=True)
+        if ok:  # READY marker strictly LAST: every blob it lists has already landed
+            ok, err = _gcloud_cp([marker_path], f"{dst}/{BEST_BUNDLE_READY_NAME}", deadline - time.time())
+        rec["ok"] = bool(ok)
+        rec["n_files"] = len(files)
+        rec["n_subdirs"] = len(subdirs)
+    except Exception as e:  # noqa: BLE001 - fail soft: a mid-run sync must never stop training
+        err = f"{type(e).__name__}: {e}"
+        rec["ok"] = False
+    rec["elapsed_s"] = round(time.time() - t0, 2)
+    if err:
+        rec["error"] = err[-400:]
+    print(json.dumps(rec), flush=True)
+    if not rec["ok"]:
+        print(f"[WARN] best_bundle GCS sync failed at step {step} (training continues; end-of-run upload still runs): {err}", flush=True)
+    if metrics_path is not None:
+        try:
+            with Path(metrics_path).open("a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
+            parent = dst.rsplit("/", 1)[0] if "/" in dst.split("://", 1)[-1] else dst
+            mok, merr = _gcloud_cp([Path(metrics_path)], f"{parent}/metrics_live.jsonl", float(metrics_timeout_s))
+        except Exception as e:  # noqa: BLE001
+            mok, merr = False, f"{type(e).__name__}: {e}"
+        rec["metrics_live_ok"] = bool(mok)
+        if not mok:
+            print(f"[WARN] metrics_live.jsonl GCS sync failed at step {step} (training continues): {merr}", flush=True)
+    return rec
 
 
 def gather_qwen35_fsdp2_state_dict(policy: Qwen35NavPolicy) -> Dict[str, torch.Tensor]:
@@ -885,7 +1023,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=50)
     ap.add_argument("--grad-clip", type=float, default=1.0)
-    ap.add_argument("--num-workers", type=int, default=2)
+    ap.add_argument("--num-workers", type=int, default=2, help="DataLoader workers (v4 launchers pass 0: no /dev/shm use)")
+    ap.add_argument("--gcs-best-dst", type=str, default=None,
+                    help="Optional GCS prefix (e.g. gs://.../<run>/best_bundle): rank 0 uploads best_bundle/ there after "
+                         "every new best export (READY marker last) and metrics.jsonl to <parent>/metrics_live.jsonl")
+    ap.add_argument("--gcs-best-timeout-s", type=float, default=300.0, help="Budget for one mid-run best_bundle GCS sync")
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--save-every", type=int, default=500)
     ap.add_argument("--verify-cold-reload", action="store_true")
@@ -910,6 +1052,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    crash_info = configure_crash_diagnostics_and_sharing(args.num_workers)
     use_s2_bridge = bool(args.spatial_v2_bundle) or (args.backbone_type == "spatial_v2")
     if args.spatial_v2_bundle:
         args.backbone_type = "spatial_v2"
@@ -1345,6 +1488,9 @@ def main() -> None:
                     "weights_vram_gib": round(weights_vram_gib, 3),
                     "deepspeed": bool(use_ds),
                     "world_size": world_size,
+                    "crash_and_sharing": crash_info,
+                    "gcs_best_dst": args.gcs_best_dst,
+                    "disk_free_gib": disk_free_gib(),
                 }
             ),
             flush=True,
@@ -1354,6 +1500,7 @@ def main() -> None:
     best_val_step: Optional[int] = None
     best_val_metrics: Optional[Dict[str, object]] = None
     val_history: List[Dict[str, object]] = []
+    gcs_best_syncs: List[Dict[str, object]] = []
 
     def export_best_bundle(step_now: int, metrics_now: Dict[str, object]) -> None:
         """(Re)export `best_bundle/` in place, crash-detectably (nothing is ever deleted).
@@ -1406,6 +1553,11 @@ def main() -> None:
                 json.dumps({"best_val_step": int(step_now), "best_val_metrics": metrics_now}, indent=2) + "\n",
             )
             write_best_bundle_ready(best_bundle_dir, step_now, float(metrics_now["val_composite_score"]))
+            if args.gcs_best_dst:
+                # Rank 0 only, before the barrier; one bounded budget (kill on timeout) so a stuck GCS call cannot hang.
+                gcs_best_syncs.append(
+                    gcs_sync_best_bundle(best_bundle_dir, args.gcs_best_dst, step_now, metrics_path, args.gcs_best_timeout_s)
+                )
         if dist.is_initialized():
             dist.barrier()
         if torch.cuda.is_available():
@@ -1608,6 +1760,7 @@ def main() -> None:
                 "is_best": bool(dec["is_best"]),
                 "best_val_step": best_val_step,
                 "val_s": round(time.time() - t_val, 2),
+                "disk_free_gib": disk_free_gib(),
             }
             val_history.append(val_rec)
             if is_main:
@@ -2059,6 +2212,9 @@ def main() -> None:
             "best_val_metrics": best_val_metrics,
             "best_bundle_dir": str(best_bundle_dir) if best_val_step is not None else None,
             "val_history": val_history,
+            "crash_and_sharing": crash_info,
+            "gcs_best_dst": args.gcs_best_dst,
+            "gcs_best_syncs": gcs_best_syncs,
             "seed": args.seed,
             "nonfinite_steps": nonfinite_steps,
             "total_params": param_counts["total_params"],

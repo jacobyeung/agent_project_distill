@@ -193,7 +193,7 @@ mkdir -p "${TMPDIR}" "${XDG_CACHE_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOM
 
 echo "[$(date -u +%FT%TZ)] Starting Nav E2E VLA on $(hostname -s) job=${JOB_TAG} arm=${ARM} sharding=${SHARDING} steps=${STEPS} seed=${SEED} exclude_scenes=${EXCLUDE_SCENES}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv
-df -h /tmp
+df -h /dev/shm /tmp || true  # /dev/shm free space: v4 SIGBUS forensics
 
 # 2. Enforce >= 250 GiB free on node-local /tmp
 FREE_TMP_GIB=$(df -BG /tmp | awk 'NR==2 {gsub("G","",$4); print $4}')
@@ -430,6 +430,18 @@ if [ "${VAL_EVERY}" -gt 0 ]; then
   fi
   V4_FLAGS+=(--val-every "${VAL_EVERY}")
   [ "${VAL_MAX_SAMPLES}" -gt 0 ] && V4_FLAGS+=(--val-max-samples "${VAL_MAX_SAMPLES}")
+fi
+# SIGBUS hardening (v4): DataLoader workers default to 0 (no worker forks, no /dev/shm tensor sharing), and rank 0
+# copies best_bundle/ to GCS after every new best export (BEST_BUNDLE_READY.json last), so a crash keeps the best.
+if [ "${NAV_RECIPE}" = "v4" ]; then
+  NUM_WORKERS="${NUM_WORKERS:-0}"
+  if [ "${SKIP_GCS_UPLOAD:-0}" != "1" ] && [ -n "${GCS_DST:-}" ]; then
+    V4_FLAGS+=(--gcs-best-dst "${GCS_DST}/best_bundle")
+  fi
+fi
+if [ -n "${NUM_WORKERS:-}" ]; then  # v3 passes --num-workers only when NUM_WORKERS is set explicitly
+  case "${NUM_WORKERS}" in *[!0-9]*) echo "FATAL: NUM_WORKERS must be a non-negative integer" >&2; exit 2 ;; esac
+  V4_FLAGS+=(--num-workers "${NUM_WORKERS}")
 fi
 echo "[$(date -u +%FT%TZ)] NAV_RECIPE=${NAV_RECIPE} quota=${BALANCED_BATCH_QUOTA} v4_flags=[${V4_FLAGS[*]:-}]"
 [ "${STOP_USES_POLAR_COND}" = "0" ] && V4_FLAGS+=(--no-stop-uses-polar-cond)

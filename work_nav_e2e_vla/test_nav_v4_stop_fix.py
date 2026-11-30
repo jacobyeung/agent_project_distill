@@ -8,7 +8,8 @@ train_cal_dev manifest; `--trace-stop-curve` exact offline SR/SPL/OSR/steps and 
 the three Orchard launchers' NAV_RECIPE=v4 wiring. Section 11 covers the Astra audit-7 fixes: trace admission bound to
 raw `train` + the frozen train_cal_dev scenes, flat-head threshold parity, effective-STOP-rule merge checks, multi-rank
 unsharded refusal, raw S2 STOP-logit gradients, crash-detectable best_bundle, the combined curve, non-finite
-validation and hook lifetime.
+validation and hook lifetime. Section 12 covers the SIGBUS hardening: faulthandler + `file_system` sharing, the
+launchers' `--num-workers 0` default, and the mid-run `--gcs-best-dst` best_bundle sync (READY marker last, fail-soft).
 """
 from __future__ import annotations
 
@@ -54,6 +55,8 @@ from train_nav_vla import (
     BalancedQuotaStepSampler,
     binary_auroc,
     compute_open_loop_val_metrics,
+    configure_crash_diagnostics_and_sharing,
+    gcs_sync_best_bundle,
     mark_best_bundle_writing,
     parity_max_abs_diffs,
     run_open_loop_validation,
@@ -1489,3 +1492,246 @@ def test_non_finite_validation_never_selected_as_best() -> None:
         assert good is not None and good["val_all_finite"] is True and select_is_best(good, None), flat
         assert nanr is not None and nanr["val_all_finite"] is False and nanr["val_composite_score"] == float("-inf"), flat
         assert not select_is_best(nanr, None)
+
+
+# ============================================================================ 12. SIGBUS hardening + mid-run GCS best_bundle sync
+
+
+def test_faulthandler_enabled_and_file_system_sharing_only_with_workers() -> None:
+    import faulthandler
+
+    orig = torch.multiprocessing.get_sharing_strategy()
+    try:
+        info0 = configure_crash_diagnostics_and_sharing(0)
+        assert faulthandler.is_enabled() and info0["faulthandler"] is True
+        assert info0["num_workers"] == 0 and info0["sharing_strategy"] == orig  # no workers: strategy untouched
+        info2 = configure_crash_diagnostics_and_sharing(2)
+        assert faulthandler.is_enabled() and info2["sharing_strategy"] == "file_system"
+        assert torch.multiprocessing.get_sharing_strategy() == "file_system"
+    finally:
+        torch.multiprocessing.set_sharing_strategy(orig)
+
+
+FAKE_GCLOUD_PY = r"""
+import json, os, shutil, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+log = os.environ["FAKE_GCLOUD_LOG"]
+with open(log, "a", encoding="utf-8") as f:
+    f.write(json.dumps(args) + "\n")
+cnt = Path(log + ".count")
+n = int(cnt.read_text()) if cnt.is_file() else 0
+cnt.write_text(str(n + 1))
+time.sleep(float(os.environ.get("FAKE_GCLOUD_SLEEP", "0") or 0))
+if n < int(os.environ.get("FAKE_GCLOUD_FAIL_FIRST", "0") or 0):
+    sys.exit(1)
+pat = os.environ.get("FAKE_GCLOUD_FAIL_MATCH", "")
+if pat and any(pat in a for a in args):
+    sys.exit(1)
+assert args[:2] == ["storage", "cp"], args
+rest = [a for a in args[2:] if a != "-r"]
+recursive = "-r" in args[2:]
+root = Path(os.environ["FAKE_GCS_ROOT"])
+srcs, dst = rest[:-1], rest[-1]
+def loc(u):
+    assert u.startswith("gs://"), u
+    return root / u[5:].rstrip("/")
+for s in map(Path, srcs):
+    target = loc(dst) / s.name if dst.endswith("/") else loc(dst)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if s.is_dir():
+        assert recursive, "directory without -r"
+        shutil.copytree(s, target, dirs_exist_ok=True)
+    else:
+        shutil.copyfile(s, target)
+"""
+
+
+def _fake_gcloud(tmp: Path, monkeypatch: pytest.MonkeyPatch, **env: str) -> Dict[str, Path]:
+    tmp.mkdir(parents=True, exist_ok=True)
+    stub = tmp / "fake_gcloud.py"
+    stub.write_text(FAKE_GCLOUD_PY, encoding="utf-8")
+    log, root = tmp / "gcloud_calls.jsonl", tmp / "gcs"
+    root.mkdir(exist_ok=True)
+    monkeypatch.setenv("GCLOUD_BIN", f"{sys.executable} -I -B {stub}")
+    monkeypatch.setenv("FAKE_GCLOUD_LOG", str(log))
+    monkeypatch.setenv("FAKE_GCS_ROOT", str(root))
+    for k in ("FAKE_GCLOUD_SLEEP", "FAKE_GCLOUD_FAIL_FIRST", "FAKE_GCLOUD_FAIL_MATCH"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    return {"log": log, "root": root}
+
+
+def _gcloud_calls(log: Path) -> List[List[str]]:
+    calls = [json.loads(ln) for ln in log.read_text(encoding="utf-8").splitlines()] if log.is_file() else []
+    for c in calls:  # copy-only: never a delete / move / rsync verb or flag
+        assert c[:2] == ["storage", "cp"], c
+        assert not any(a.startswith("--delete") or a in ("-d", "mv", "rsync") for a in c), c
+    return calls
+
+
+def _bundle_upload_order(calls: List[List[str]], dst: str) -> List[List[str]]:
+    return [c for c in calls if c[-1].startswith(dst)]
+
+
+def _assert_ready_last_and_remote_matches(calls: List[List[str]], bdir: Path, dst: str, root: Path) -> None:
+    bcalls = _bundle_upload_order(calls, dst)
+    marker = json.loads((bdir / BEST_BUNDLE_READY_NAME).read_text(encoding="utf-8"))
+    # first: WRITING marker onto the remote READY name; last: the local READY marker itself
+    assert bcalls[0][-1] == f"{dst}/{BEST_BUNDLE_READY_NAME}" and bcalls[0][-2].endswith("_gcs_best_bundle_writing.json")
+    assert bcalls[-1][-2:] == [str(bdir / BEST_BUNDLE_READY_NAME), f"{dst}/{BEST_BUNDLE_READY_NAME}"]
+    uploaded_before = {Path(a).name for c in bcalls[1:-1] for a in c[2:-1] if a != "-r"}
+    listed = set(marker["files_sha256"]) | {marker["weights_file"]}
+    assert listed <= uploaded_before and BEST_BUNDLE_READY_NAME not in uploaded_before
+    remote = root / dst[len("gs://"):]
+    for p in sorted(bdir.rglob("*")):
+        if p.is_file() and not p.name.endswith(".tmp"):
+            assert (remote / p.relative_to(bdir)).read_bytes() == p.read_bytes(), p
+    assert json.loads((remote / BEST_BUNDLE_READY_NAME).read_text())["status"] == "READY"
+
+
+def _tiny_ready_bundle(root: Path, step: int) -> Path:
+    bdir = root / "best_bundle"
+    (bdir / "tokenizer").mkdir(parents=True, exist_ok=True)
+    (bdir / "tokenizer" / "surrogate_vocab.json").write_text('{"vocab_size": 7}\n', encoding="utf-8")
+    (bdir / "policy_weights.safetensors").write_bytes(f"w{step}".encode() * 512)
+    (bdir / "nav_policy_config.json").write_text('{"x": 1}\n', encoding="utf-8")
+    (bdir / "bundle_manifest.json").write_text('{"m": 1}\n', encoding="utf-8")
+    (bdir / "best_val.json").write_text(json.dumps({"best_val_step": step}) + "\n", encoding="utf-8")
+    write_best_bundle_ready(bdir, step, 0.5)
+    return bdir
+
+
+def test_gcs_best_sync_ready_last_metrics_live_and_fail_soft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    dst = "gs://fakebkt/nav_run/best_bundle"
+    # 1. Success: every listed file + tokenizer/ before the READY marker; metrics_live.jsonl next to best_bundle/
+    fk = _fake_gcloud(tmp_path / "ok", monkeypatch)
+    out = tmp_path / "ok" / "out"
+    bdir = _tiny_ready_bundle(out, 250)
+    metrics = out / "metrics.jsonl"
+    metrics.write_text('{"step": 250}\n', encoding="utf-8")
+    rec = gcs_sync_best_bundle(bdir, dst + "/", 250, metrics, timeout_s=120)
+    assert rec["ok"] is True and rec["metrics_live_ok"] is True and rec["dst"] == dst and rec["step"] == 250
+    assert rec["n_files"] == 4 and rec["n_subdirs"] == 1 and rec["elapsed_s"] >= 0
+    calls = _gcloud_calls(fk["log"])
+    _assert_ready_last_and_remote_matches(calls, bdir, dst, fk["root"])
+    assert ["storage", "cp", "-r", str(bdir / "tokenizer"), f"{dst}/"] in calls
+    assert calls[-1][-1] == "gs://fakebkt/nav_run/metrics_live.jsonl"
+    live = (fk["root"] / "fakebkt/nav_run/metrics_live.jsonl").read_text().splitlines()
+    ev = json.loads(live[-1])
+    assert ev["event"] == "best_bundle_gcs_sync" and ev["ok"] is True and ev["step"] == 250 and ev["dst"] == dst
+
+    # 2. Transient failure on the weights blob: fail soft, READY never published (remote marker stays WRITING)
+    fk2 = _fake_gcloud(tmp_path / "fail", monkeypatch, FAKE_GCLOUD_FAIL_MATCH="policy_weights")
+    out2 = tmp_path / "fail" / "out"
+    bdir2 = _tiny_ready_bundle(out2, 500)
+    rec2 = gcs_sync_best_bundle(bdir2, dst, 500, out2 / "metrics.jsonl", timeout_s=120)
+    assert rec2["ok"] is False and "rc=1" in str(rec2["error"]) and rec2["metrics_live_ok"] is True
+    calls2 = _gcloud_calls(fk2["log"])
+    assert not any(c[-2] == str(bdir2 / BEST_BUNDLE_READY_NAME) for c in calls2)
+    assert json.loads((fk2["root"] / "fakebkt/nav_run/best_bundle" / BEST_BUNDLE_READY_NAME).read_text())["status"] == "WRITING"
+    assert json.loads((out2 / "metrics.jsonl").read_text().splitlines()[-1])["ok"] is False
+
+    # 3. A hung gcloud is killed at the budget (training never stalls); a missing binary fails soft too
+    _fake_gcloud(tmp_path / "hang", monkeypatch, FAKE_GCLOUD_SLEEP="60")
+    bdir3 = _tiny_ready_bundle(tmp_path / "hang" / "out", 750)
+    t0 = __import__("time").time()
+    rec3 = gcs_sync_best_bundle(bdir3, dst, 750, None, timeout_s=2)
+    assert rec3["ok"] is False and "timeout" in str(rec3["error"]) and __import__("time").time() - t0 < 30
+    monkeypatch.setenv("GCLOUD_BIN", str(tmp_path / "no_such_gcloud"))
+    rec4 = gcs_sync_best_bundle(bdir3, dst, 750, None, timeout_s=10)
+    assert rec4["ok"] is False and "FileNotFoundError" in str(rec4["error"])
+    # 4. A non-READY local marker is never uploaded
+    mark_best_bundle_writing(bdir3, 1000)
+    _fake_gcloud(tmp_path / "writing", monkeypatch)
+    rec5 = gcs_sync_best_bundle(bdir3, dst, 1000, None, timeout_s=10)
+    assert rec5["ok"] is False and "WRITING" in str(rec5["error"])
+    assert not (tmp_path / "writing" / "gcloud_calls.jsonl").exists()
+
+
+def _qwen_v4_cli_cmd(shards: Path, out_dir: Path, num_workers: int, extra: Sequence[str]) -> List[str]:
+    return [
+        sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2", f"--master_port={_find_free_port()}",
+        str(WORK_DIR / "train_nav_vla.py"), "--arm", "N0", "--backbone-type", "qwen35", "--sharding", "fsdp2",
+        "--shard-dir", str(shards), "--split-manifest", str(G4_MANIFEST), "--exclude-scenes", "calScene",
+        "--out-dir", str(out_dir), "--trainable-scope", "full", "--factorized-stop-head", "--subgoal-cond-move",
+        "--drop-prev-action", "--proprio-mode", "none", "--balanced-batch-quota", "1,1,1,1", "--history-mode", "hybrid_4g4r",
+        "--steps", "2", "--batch-size", "2", "--grad-accum", "2", "--history-frames", "4", "--image-size", "64",
+        "--head-dim", "64", "--head-num-heads", "4", "--num-workers", str(num_workers), "--tiny",
+        "--stop-radius-m", "1.0", "--no-stop-uses-polar-cond", "--use-rem-dist-head", "--rem-dist-weight", "0.5",
+        "--stop-label-smoothing", "0.05", "--val-every", "1", *extra,
+    ]
+
+
+def test_train_cli_fsdp2_2rank_gcs_best_sync_and_transient_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shards = _v4_cli_shards(tmp_path / "shards")
+    dst = "gs://fakebkt/nav_cli/best_bundle"
+    # 1. Healthy GCS, num_workers=0: one sync per new best, each READY-last, remote bundle == final local best_bundle
+    fk = _fake_gcloud(tmp_path / "ok", monkeypatch)
+    out_dir = tmp_path / "ok" / "train_out"
+    res = _run_cli(_qwen_v4_cli_cmd(shards, out_dir, 0, ["--gcs-best-dst", dst]))
+    assert res.returncode == 0, f"rc={res.returncode}\nSTDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    summary = json.loads((out_dir / "run_summary.json").read_text(encoding="utf-8"))
+    n_best = sum(1 for h in summary["val_history"] if h["is_best"])
+    syncs = summary["gcs_best_syncs"]
+    assert n_best >= 1 and len(syncs) == n_best and all(s["ok"] and s["metrics_live_ok"] for s in syncs)
+    assert [s["step"] for s in syncs] == [h["step"] for h in summary["val_history"] if h["is_best"]]
+    assert summary["crash_and_sharing"]["faulthandler"] is True and summary["crash_and_sharing"]["num_workers"] == 0
+    assert summary["gcs_best_dst"] == dst
+    calls = _gcloud_calls(fk["log"])
+    starts = [i for i, c in enumerate(calls) if c[-1] == f"{dst}/{BEST_BUNDLE_READY_NAME}" and c[-2].endswith("_gcs_best_bundle_writing.json")]
+    assert len(starts) == n_best  # one WRITING-first / READY-last sequence per new best
+    _assert_ready_last_and_remote_matches(calls[starts[-1]:], out_dir / "best_bundle", dst, fk["root"])
+    ev = [json.loads(ln) for ln in (out_dir / "metrics.jsonl").read_text().splitlines() if "best_bundle_gcs_sync" in ln]
+    assert len(ev) == n_best and all(e["ok"] is True and e["dst"] == dst for e in ev)
+    live = (fk["root"] / "fakebkt/nav_cli/metrics_live.jsonl").read_text()
+    assert '"event": "best_bundle_gcs_sync"' in live
+    start = json.loads(next(ln for ln in res.stdout.splitlines() if ln.startswith('{"event": "train_start"')))
+    assert start["crash_and_sharing"]["faulthandler"] is True and "/dev/shm" in start["disk_free_gib"]
+    assert all("disk_free_gib" in h for h in summary["val_history"])
+
+    # 2. Transient GCS failure (first gcloud call fails), num_workers=2: training still completes, sync fails soft,
+    #    workers use the file_system sharing strategy
+    fk2 = _fake_gcloud(tmp_path / "flaky", monkeypatch, FAKE_GCLOUD_FAIL_FIRST="1")
+    out2 = tmp_path / "flaky" / "train_out"
+    res2 = _run_cli(_qwen_v4_cli_cmd(shards, out2, 2, ["--gcs-best-dst", dst]))
+    assert res2.returncode == 0, f"rc={res2.returncode}\nSTDOUT:\n{res2.stdout[-3000:]}\nSTDERR:\n{res2.stderr[-3000:]}"
+    s2 = json.loads((out2 / "run_summary.json").read_text(encoding="utf-8"))
+    assert (out2 / "TRAIN_COMPLETE").is_file() and s2["gcs_best_syncs"][0]["ok"] is False
+    assert all(s["ok"] for s in s2["gcs_best_syncs"][1:])
+    assert s2["crash_and_sharing"]["sharing_strategy"] == "file_system" and s2["crash_and_sharing"]["num_workers"] == 2
+    assert "[WARN] best_bundle GCS sync failed" in res2.stdout
+    verify_best_bundle_ready(out2 / "best_bundle")
+    _gcloud_calls(fk2["log"])
+
+
+def test_training_launchers_v4_num_workers_zero_and_gcs_best_dst_wiring(tmp_path: Path) -> None:
+    s2b = tmp_path / "s2bundle"
+    s2b.mkdir()
+    (s2b / "model_config.json").write_text("{}", encoding="utf-8")
+    da3 = tmp_path / "da3"
+    da3.mkdir()
+    s2env = {"LOCAL_S2_BUNDLE_DIR": str(s2b), "DA3_SRC_DIR": str(da3), "DA3_DEPS_DIR": str(da3)}
+    cases = (("orchard_train_nav_vla.sh", {}, ["N0", "5", "17"], 0, "nav_e2e_N0_v4_10pct_s17_k5_j777"),
+             ("orchard_nav_s2_launch.sh", s2env, ["5", "17"], 5, "nav_e2e_V2_s2bridge_v4_10pct_s17_k5_j777"))
+    for sh, env0, argv, ok_rc, run_id in cases:
+        src = (WORK_DIR / sh).read_text(encoding="utf-8")
+        assert "df -h /dev/shm /tmp" in src and 'V4_FLAGS+=(--gcs-best-dst "${GCS_DST}/best_bundle")' in src
+        tag = sh.split("_")[1]
+        # v4 default: --num-workers 0 and --gcs-best-dst <GCS_DST>/best_bundle
+        r, a = _launcher_dry_run(tmp_path / f"{tag}_v4", sh, {**env0, "NAV_RECIPE": "v4"}, argv)
+        assert r.returncode == ok_rc, r.stderr[-3000:]
+        assert "--num-workers 0" in a and f"--gcs-best-dst gs://cmu-gpucloud-jjyeung/nav_e2e_vla/{run_id}/best_bundle" in a, a
+        # explicit GCS_DST + NUM_WORKERS win
+        r, a = _launcher_dry_run(tmp_path / f"{tag}_v4dst", sh, {**env0, "NAV_RECIPE": "v4", "GCS_DST": "gs://b/x", "NUM_WORKERS": "2"}, argv)
+        assert r.returncode == ok_rc and "--gcs-best-dst gs://b/x/best_bundle" in a and "--num-workers 2" in a, a
+        # SKIP_GCS_UPLOAD=1: no mid-run sync flag; workers still 0
+        r, a = _launcher_dry_run(tmp_path / f"{tag}_v4skip", sh, {**env0, "NAV_RECIPE": "v4", "SKIP_GCS_UPLOAD": "1"}, argv)
+        assert r.returncode == ok_rc and "--gcs-best-dst" not in a and "--num-workers 0" in a, a
+        # v3: byte-identical (neither flag)
+        r, a = _launcher_dry_run(tmp_path / f"{tag}_v3", sh, dict(env0), argv)
+        assert r.returncode == ok_rc and "--gcs-best-dst" not in a and "--num-workers" not in a, a
+        # bad NUM_WORKERS refuses
+        r, _ = _launcher_dry_run(tmp_path / f"{tag}_bad", sh, {**env0, "NAV_RECIPE": "v4", "NUM_WORKERS": "two"}, argv)
+        assert r.returncode == 2 and "NUM_WORKERS must be a non-negative integer" in r.stderr
