@@ -6,15 +6,21 @@ and communicates with `eval_nav_closed_loop.py` (`nav_habitat024`) over a RAM-ba
 `/dev/shm` RGB buffer + stdin/stdout `IPC_JSON:` protocol.
 
 Zero external depth, pose, geometry, SAM, DA3, or teacher processes.
+
+Fail-closed: the untimed warmup and every timed step check that `action_logits`,
+`action_probs` and `aux_polar` are finite; otherwise the worker emits an `error` payload
+and exits with rc 3. The ready payload records the bundle format, the verified FP32
+GatedDeltaNet tensor count and (Spatial-V2) `da3_metric_exported`.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List
 
 import numpy as np
 import torch
@@ -26,9 +32,49 @@ from nav_policy import (
 )
 
 
+NONFINITE_EXIT_CODE = 3
+
+
 def emit(payload: Dict[str, object]) -> None:
     sys.stdout.write("IPC_JSON:" + json.dumps(payload) + "\n")
     sys.stdout.flush()
+
+
+def nonfinite_fields(act_out: Dict[str, object]) -> List[str]:
+    """Names of policy outputs holding any NaN/Inf (lists of floats or scalars)."""
+    bad: List[str] = []
+    for key in ("action_logits", "action_probs", "aux_polar", "stop_prob"):
+        val = act_out.get(key)
+        if val is None:
+            continue
+        flat = val if isinstance(val, (list, tuple)) else [val]
+        try:
+            if not all(math.isfinite(float(x)) for x in flat):
+                bad.append(key)
+        except (TypeError, ValueError):
+            bad.append(key)
+    return bad
+
+
+def bundle_provenance(effective_bundle: str, meta: Dict[str, object], is_s2: bool) -> Dict[str, object]:
+    """Bundle format + `da3_metric_exported` (Spatial-V2) for the ready payload; fails closed on exported DA3."""
+    if not effective_bundle:
+        return {"bundle_format": "tiny", "da3_metric_exported": None, "nav_bridge_config_present": False}
+    bdir = Path(effective_bundle)
+    if not is_s2:
+        return {"bundle_format": "legacy_nav", "da3_metric_exported": None, "nav_bridge_config_present": False}
+    model_cfg = meta.get("model_config") if isinstance(meta.get("model_config"), dict) else {}
+    da3 = model_cfg.get("da3_metric_exported")  # type: ignore[union-attr]
+    bcfg_p = bdir / "nav_bridge_config.json"
+    if da3 is None and bcfg_p.is_file():
+        da3 = json.loads(bcfg_p.read_text(encoding="utf-8")).get("da3_metric_exported")
+    if da3 is True:
+        raise RuntimeError(f"Refusing Spatial-V2 bundle {bdir}: da3_metric_exported=True (external geometry teacher)")
+    return {
+        "bundle_format": str(meta.get("format", "spatial_v2")),
+        "da3_metric_exported": da3,
+        "nav_bridge_config_present": bcfg_p.is_file(),
+    }
 
 
 def main() -> None:
@@ -70,6 +116,7 @@ def main() -> None:
 
     t0 = time.time()
     effective_bundle = args.spatial_v2_bundle or args.bundle_dir
+    is_s2 = False
     if args.tiny:
         cfg = NavPolicyConfig(arm_name="TINY", image_size=args.image_size, tiny=True)
         policy = Qwen35NavPolicy.from_backbone(cfg=cfg, param_dtype=param_dtype).to(device)
@@ -80,7 +127,8 @@ def main() -> None:
             raise ValueError("Must pass --bundle-dir or --spatial-v2-bundle (or --tiny for unit tests).")
         from spatial_v2_nav_bridge import is_spatial_v2_bundle, load_any_nav_policy_bundle
 
-        if args.spatial_v2_bundle or is_spatial_v2_bundle(effective_bundle):
+        is_s2 = bool(args.spatial_v2_bundle or is_spatial_v2_bundle(effective_bundle))
+        if is_s2:
             policy, meta = load_any_nav_policy_bundle(
                 effective_bundle,
                 device=device,
@@ -92,6 +140,7 @@ def main() -> None:
         else:
             policy, meta = load_nav_policy_bundle(effective_bundle, device=device, param_dtype=param_dtype)
     policy.eval()
+    provenance = bundle_provenance("" if args.tiny else effective_bundle, meta, is_s2)
 
     img_size = int(policy.cfg.image_size)
     if img_size != args.image_size:
@@ -104,20 +153,27 @@ def main() -> None:
     warm_cache: Dict[str, object] = {}
     dummy_rgb = np.zeros((img_size, img_size, 3), dtype=np.uint8)
     dummy_prop = np.zeros((policy.cfg.proprio_dim,), dtype=np.float32)
+    warmup_ms: List[float] = []
     for _ in range(max(args.warmup_steps, 0)):
+        t_w = time.perf_counter()
         with torch.no_grad(), torch.autocast(
             device_type=device.type,
             dtype=torch.bfloat16,
             enabled=(device.type == "cuda"),
         ):
-            _ = policy.act_step_cached(
+            warm_out = policy.act_step_cached(
                 rgb_hwc=dummy_rgb,
                 instruction="Walk forward and stop.",
                 proprio_cur=dummy_prop,
                 episode_cache=warm_cache,
             )
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        warmup_ms.append(round((time.perf_counter() - t_w) * 1000.0, 3))
+        bad = nonfinite_fields(warm_out)
+        if bad:
+            emit({"ready": False, "error": f"non_finite_policy_output during warmup: {bad}"})
+            sys.exit(NONFINITE_EXIT_CODE)
     warm_cache.clear()
 
     load_s = round(time.time() - t0, 3)
@@ -130,6 +186,11 @@ def main() -> None:
             "arm": meta.get("arm", policy.cfg.arm_name),
             "backbone_type": policy.cfg.backbone_type,
             "verified_fp32_count": int(meta.get("verified_fp32_count", 0)),
+            **provenance,
+            "device": str(device),
+            "param_dtype": str(param_dtype).replace("torch.", ""),
+            "warmup_steps": int(max(args.warmup_steps, 0)),
+            "warmup_ms": warmup_ms,
             "image_size": img_size,
             "history_frames": int(policy.cfg.history_frames),
             "action_exit_layer": getattr(policy.cfg, "action_exit_layer", None),
@@ -179,6 +240,10 @@ def main() -> None:
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             policy_ms = (time.perf_counter() - t_s) * 1000.0
+            bad = nonfinite_fields(act_out)
+            if bad or not math.isfinite(policy_ms):
+                emit({"error": f"non_finite_policy_output: {bad or ['policy_ms']}"})
+                sys.exit(NONFINITE_EXIT_CODE)
             act_out["policy_ms"] = round(policy_ms, 3)
             emit(act_out)
             continue

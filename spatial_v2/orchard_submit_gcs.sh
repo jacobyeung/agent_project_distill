@@ -16,12 +16,12 @@
 # Usage:
 #   GCS_CODE_TAR=gs://.../spatial_v2_code_v11.tar.zst GCS_LIVE_LOG_URI=gs://.../live_logs/<run> \
 #     [VAR=value ...launcher env...] spatial_v2/orchard_submit_gcs.sh <launcher> [launcher args...]
-#   <launcher> = stage2 | stage3 | eval_qa | vla_libero_s2 | nav_s2 | train_nav
+#   <launcher> = stage2 | stage3 | eval_qa | vla_libero_s2 | nav_s2 | train_nav | eval_nav
 #
 # Env:
 #   GCS_CODE_TAR        code tar (default per launcher, see below)
 #   GCS_EXTRA_CODE_TAR  second code tar extracted into the same root (default: stage-2 code tar
-#                       for nav_s2 and stage-3 code tar for vla_libero_s2, which both import
+#                       for nav_s2 / eval_nav and stage-3 code tar for vla_libero_s2, which import
 #                       spatial_v2 as a sibling directory)
 #   GCS_LIVE_LOG_URI    live-log prefix (default gs://cmu-gpucloud-jjyeung/orchard_live_logs/<launcher>)
 #   SBATCH_EXTRA        extra sbatch flags, e.g. "-J my_name --nodelist=..."
@@ -30,7 +30,7 @@
 # ==============================================================================
 set -euo pipefail
 
-LAUNCHER_KEY="${1:?usage: orchard_submit_gcs.sh <stage2|stage3|eval_qa|vla_libero_s2|nav_s2|train_nav> [launcher args...]}"
+LAUNCHER_KEY="${1:?usage: orchard_submit_gcs.sh <stage2|stage3|eval_qa|vla_libero_s2|nav_s2|train_nav|eval_nav> [launcher args...]}"
 shift
 
 BUCKET="${ORCH_BUCKET:-gs://cmu-gpucloud-jjyeung}"
@@ -47,6 +47,7 @@ case "${LAUNCHER_KEY}" in
   vla_libero_s2) REL="work_vla_libero_s2/orchard_vla_libero_s2_launch.sh"; LOGNAME_="a15_cot_apvla2"; TAR="${VLA_TAR}"; RES="--gpus-per-node=4 --cpus-per-task=32 --time=18:00:00"; EXTRA_TAR_DEFAULT="${S3_TAR}";;
   nav_s2)        REL="work_nav_e2e_vla/orchard_nav_s2_launch.sh";      LOGNAME_="a15_cot_apnav2"; TAR="${NAV_TAR}"; RES="--account=mt01 --gres=gpu:4 --cpus-per-task=64 --time=1-00:00:00 --no-requeue"; EXTRA_TAR_DEFAULT="${S2_TAR}";;
   train_nav)     REL="work_nav_e2e_vla/orchard_train_nav_vla.sh";      LOGNAME_="a15_cot_apnav";  TAR="${NAV_TAR}"; RES="--account=mt01 --gres=gpu:4 --cpus-per-task=64 --time=1-00:00:00 --no-requeue";;
+  eval_nav)      REL="work_nav_e2e_vla/orchard_eval_nav_launch.sh";    LOGNAME_="a15_nav_evalhab"; TAR="${NAV_TAR}"; RES="--gpus-per-node=4 --cpus-per-task=32 --time=04:00:00"; EXTRA_TAR_DEFAULT="${S2_TAR}";;
   *) echo "FATAL: unknown launcher '${LAUNCHER_KEY}'" >&2; exit 2;;
 esac
 

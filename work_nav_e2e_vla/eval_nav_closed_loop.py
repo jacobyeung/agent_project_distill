@@ -1,8 +1,8 @@
 """Real Closed-Loop Habitat R2R-CE Evaluator (Zero Click Solver, Zero External Geometry).
 
-Runs inside `nav_habitat024` (Python 3.9 + `habitat_sim 0.2.4` CUDA-EGL) and drives an
-isolated `nav_policy_worker.py` subprocess (`sam3_capretry_native_v1`, PyTorch 2.10)
-over a RAM-backed `/dev/shm` RGB buffer + stdin/stdout `IPC_JSON:` protocol.
+Runs inside `nav_habitat024` (Python 3.9 + `habitat_sim 0.2.4` EGL) and drives an
+isolated `nav_policy_worker.py` subprocess (PyTorch env) over a RAM-backed RGB memmap
+(`--shm-dir`, default `/dev/shm`) + stdin/stdout `IPC_JSON:` protocol.
 
 Strictly enforces:
   - RGB-only Habitat sensor (NO oracle depth, NO oracle clicks, NO shortest-path calls
@@ -10,7 +10,19 @@ Strictly enforces:
     purely for offline VLN-CE metric scoring).
   - Real closed-loop rollout reporting:
       SR, SPL, OSR, NE, nDTW, SDTW, collision_rate, batch-1 p50/p95 step latency (ms),
-      per-episode JSONL (`episodes.jsonl`), and scene-clustered bootstrap 95% CIs!
+      per-episode JSONL (`episodes.jsonl`), and scene-clustered bootstrap 95% CIs.
+
+Modes:
+  - Single process (default, no `--worker-idx`): writes `episodes.jsonl`, `eval_summary.json`,
+    `EVAL_COMPLETE` exactly as before.
+  - Sharded (`--worker-idx i --num-workers N`): evaluates `episodes[i::N]` of the manifest order
+    and writes `w{i}_episodes.jsonl` + `w{i}_meta.json` (with raw per-step latencies).
+  - `--merge-only --num-workers N`: checks every shard is complete, has zero duplicate
+    `episode_id`s and covers exactly the selected manifest episodes, then writes pooled
+    `summary.json`, merged `episodes.jsonl`, `eval_meta.json`, `eval_summary.json`, `EVAL_COMPLETE`.
+
+Paths: `--navrun-root` > `$NAVRUN_ROOT` > the trinity-2-28 default. `navrun/paths.py` resolves
+`navrun_inputs` as the sibling of the navrun project directory.
 """
 from __future__ import annotations
 
@@ -19,35 +31,72 @@ import hashlib
 import json
 import math
 import os
+import signal
+import socket
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Ensure local modules & navrun are importable with zero NFS IO
 WORK_DIR = Path(__file__).resolve().parent
-NAVRUN_ROOT = Path("/scratch/jjyeung/preserved_20261128/b15_vla/navrun")
-for _p in (str(WORK_DIR), str(NAVRUN_ROOT)):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+DEFAULT_NAVRUN_ROOT = Path("/scratch/jjyeung/preserved_20261128/b15_vla/navrun")
 
-from nav_dataset import ACTION_NAMES, DEFAULT_SPLIT_MANIFEST, compute_causal_proprio  # noqa: E402
 
-DEFAULT_WORKER_PYTHON = "/scratch/jjyeung/envs/sam3_capretry_native_v1/bin/python"
-DEFAULT_WORKER_PYTHONPATH = ":".join(
-    [
-        "/scratch/jjyeung/orch_home_distill/work_nav_e2e_vla",
-        "/scratch/jjyeung/orch_home_distill",
-        "/scratch/jjyeung/geo_bakeoff_kit/runtime/site",
-        "/scratch/jjyeung/envs/sam3_scipy_ovl",
-        "/scratch/jjyeung/envs/sam3_scipy_ovl/lib/python3.12/site-packages",
-        "/scratch/jjyeung/envs/sam3_capretry_native_v1/lib/python3.12/site-packages",
-        "/scratch/jjyeung/envs/p1cpu/lib/python3.12/site-packages",
-    ]
+def resolve_navrun_root(cli_value: str = "") -> Path:
+    """`--navrun-root` > `$NAVRUN_ROOT` > trinity-2-28 default."""
+    for cand in (cli_value, os.environ.get("NAVRUN_ROOT", "")):
+        if cand:
+            return Path(cand).expanduser()
+    return DEFAULT_NAVRUN_ROOT
+
+
+def activate_navrun_root(root: Path) -> Path:
+    """Put `root` first on sys.path; refuse if `navrun` was already imported from elsewhere."""
+    root_s = str(root)
+    if root_s in sys.path:
+        sys.path.remove(root_s)
+    sys.path.insert(0, root_s)
+    mod = sys.modules.get("navrun")
+    if mod is not None and getattr(mod, "__file__", None):
+        loaded = Path(mod.__file__).resolve().parent.parent
+        if loaded != Path(root_s).resolve():
+            raise RuntimeError(f"navrun already imported from {loaded}, not --navrun-root {root_s}")
+    return root
+
+
+NAVRUN_ROOT = resolve_navrun_root()
+if str(WORK_DIR) not in sys.path:
+    sys.path.insert(0, str(WORK_DIR))
+if os.environ.get("NAVRUN_ROOT"):
+    activate_navrun_root(NAVRUN_ROOT)
+elif str(NAVRUN_ROOT) not in sys.path:
+    # trinity default goes LAST so a PYTHONPATH-provided navrun always wins
+    sys.path.append(str(NAVRUN_ROOT))
+
+from nav_dataset import ACTION_NAMES, DEFAULT_SPLIT_MANIFEST as _NAV_DATASET_SPLIT_MANIFEST  # noqa: E402
+from nav_dataset import compute_causal_proprio  # noqa: E402
+
+# Prefer the manifest shipped next to this file (portable code tar) over the absolute trinity path.
+_LOCAL_SPLIT_MANIFEST = WORK_DIR / "manifests" / "r2rce_g4_split_manifest.json"
+DEFAULT_SPLIT_MANIFEST = _LOCAL_SPLIT_MANIFEST if _LOCAL_SPLIT_MANIFEST.is_file() else _NAV_DATASET_SPLIT_MANIFEST
+
+DEFAULT_WORKER_PYTHON = os.environ.get(
+    "NAV_WORKER_PYTHON", "/scratch/jjyeung/envs/sam3_capretry_native_v1/bin/python"
 )
+_LEGACY_WORKER_PYTHONPATH = [
+    "/scratch/jjyeung/orch_home_distill/work_nav_e2e_vla",
+    "/scratch/jjyeung/orch_home_distill",
+    "/scratch/jjyeung/geo_bakeoff_kit/runtime/site",
+    "/scratch/jjyeung/envs/sam3_scipy_ovl",
+    "/scratch/jjyeung/envs/sam3_scipy_ovl/lib/python3.12/site-packages",
+    "/scratch/jjyeung/envs/sam3_capretry_native_v1/lib/python3.12/site-packages",
+    "/scratch/jjyeung/envs/p1cpu/lib/python3.12/site-packages",
+]
+DEFAULT_WORKER_PYTHONPATH = os.environ.get("NAV_WORKER_PYTHONPATH", ":".join(_LEGACY_WORKER_PYTHONPATH))
 
 SPLIT_TO_DATASET = {
     "val_unseen_600_s0": "val_unseen",
@@ -55,6 +104,41 @@ SPLIT_TO_DATASET = {
     "val_unseen_full": "val_unseen",
     "train_10pct_s0": "train",
 }
+
+METRIC_KEYS_VLN = ("NE", "SR", "SPL", "OSR", "TL", "nDTW", "SDTW")
+
+
+def _sigterm_to_systemexit(signum, frame) -> None:  # noqa: ARG001
+    """SIGTERM -> SystemExit(143) so every `finally` closes Habitat and the policy worker."""
+    raise SystemExit(143)
+
+
+def install_sigterm_handler() -> None:
+    signal.signal(signal.SIGTERM, _sigterm_to_systemexit)
+
+
+def ordered_id_sha256(ids: Sequence[str]) -> str:
+    """Same as `navrun.io.ordered_id_sha256`: UTF-8 ids, each LF-terminated, in evaluation order."""
+    return hashlib.sha256("".join(str(i) + "\n" for i in ids).encode()).hexdigest()
+
+
+def aggregate_vln(rows: Sequence[dict]) -> Dict[str, object]:
+    """Same as `navrun.metrics.aggregate` (mean over non-None values) without importing scipy."""
+    out: Dict[str, object] = {"n": len(rows)}
+    for k in METRIC_KEYS_VLN:
+        vals = [r[k] for r in rows if r.get(k) is not None]
+        out[k] = float(np.mean(vals)) if vals else None
+    return out
+
+
+def _round_pct(vals: Sequence[float], q: float) -> Optional[float]:
+    return round(float(np.percentile(vals, q)), 3) if len(vals) else None
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(str(tmp), str(path))
 
 
 def scene_clustered_bootstrap_ci(
@@ -148,8 +232,18 @@ def validate_eval_bundle_for_closed_loop(
             )
 
 
+def _all_finite(vals: object) -> bool:
+    if vals is None:
+        return True
+    try:
+        arr = np.asarray(vals, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False
+    return bool(np.all(np.isfinite(arr)))
+
+
 class PolicyIPCClient:
-    """Drives `nav_policy_worker.py` over `/dev/shm` memmap + stdin/stdout `IPC_JSON:` lines."""
+    """Drives `nav_policy_worker.py` over a memmap RGB buffer + stdin/stdout `IPC_JSON:` lines."""
 
     def __init__(
         self,
@@ -171,6 +265,8 @@ class PolicyIPCClient:
                 spatial_v2_bundle or bundle_dir,
                 allow_untrained_nav_head=allow_untrained_nav_head,
             )
+        self.proc: Optional[subprocess.Popen] = None
+        self._stderr_fh = None
         self.shm_path = shm_path
         self.image_size = int(image_size)
         self.shm_path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,6 +307,9 @@ class PolicyIPCClient:
         env["PYTHONPATH"] = worker_pythonpath
         env["PYTHONNOUSERSITE"] = "1"
         env["TOKENIZERS_PARALLELISM"] = "false"
+        # The Habitat env's LD_LIBRARY_PATH (conda libstdc++) must never leak into the PyTorch worker.
+        if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
+            env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
 
         self._stderr_fh = stderr_log.open("w", encoding="utf-8") if stderr_log is not None else None
         self.proc = subprocess.Popen(
@@ -222,12 +321,21 @@ class PolicyIPCClient:
             bufsize=1,
             env=env,
         )
-        self.ready_info = self._read_ipc()
-        if not self.ready_info.get("ready"):
-            raise RuntimeError(f"Policy worker failed to become ready: {self.ready_info}")
+        try:
+            self.ready_info = self._read_ipc()
+            if not self.ready_info.get("ready"):
+                raise RuntimeError(f"Policy worker failed to become ready: {self.ready_info}")
+        except BaseException:
+            # SIGTERM / failure during the cold load must never orphan the worker.
+            self.close()
+            raise
+
+    @property
+    def pid(self) -> Optional[int]:
+        return self.proc.pid if self.proc is not None else None
 
     def _read_ipc(self) -> Dict[str, object]:
-        assert self.proc.stdout is not None
+        assert self.proc is not None and self.proc.stdout is not None
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -240,10 +348,13 @@ class PolicyIPCClient:
                 return json.loads(line[len("IPC_JSON:") :])
 
     def _send(self, payload: Dict[str, object]) -> Dict[str, object]:
-        assert self.proc.stdin is not None
+        assert self.proc is not None and self.proc.stdin is not None
         self.proc.stdin.write(json.dumps(payload) + "\n")
         self.proc.stdin.flush()
-        return self._read_ipc()
+        resp = self._read_ipc()
+        if "error" in resp:
+            raise RuntimeError(f"Policy worker error on {payload.get('cmd')}: {resp['error']}")
+        return resp
 
     def reset(self, episode_id: str, instruction: str) -> Dict[str, object]:
         return self._send({"cmd": "reset", "episode_id": str(episode_id), "instruction": str(instruction)})
@@ -253,20 +364,55 @@ class PolicyIPCClient:
             raise ValueError(f"Expected RGB shape {(self.image_size, self.image_size, 3)}, got {rgb_hwc.shape}")
         self.rgb_buf[:] = rgb_hwc
         self.rgb_buf.flush()
-        return self._send({"cmd": "step", "proprio": [float(x) for x in proprio], "temperature": float(temperature)})
+        resp = self._send({"cmd": "step", "proprio": [float(x) for x in proprio], "temperature": float(temperature)})
+        # Fail closed on any non-finite policy output (the worker checks too).
+        for key in ("action_logits", "action_probs", "aux_polar", "policy_ms"):
+            if not _all_finite(resp.get(key)):
+                raise RuntimeError(f"Non-finite policy output {key}={resp.get(key)!r}")
+        act_id = resp.get("action_id")
+        if not isinstance(act_id, int) or not (0 <= act_id < len(ACTION_NAMES)):
+            raise RuntimeError(f"Invalid policy action_id={act_id!r}")
+        return resp
 
-    def close(self) -> None:
-        if self.proc.poll() is None:
+    def close(self, timeout_s: float = 15.0) -> None:
+        """Ask the worker to quit (never blocks on its reply), then terminate/kill it."""
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
             try:
-                self._send({"cmd": "quit"})
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
             except Exception:
                 pass
             try:
-                self.proc.wait(timeout=15)
+                proc.wait(timeout=timeout_s)
             except subprocess.TimeoutExpired:
-                self.proc.terminate()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
         if self._stderr_fh is not None:
             self._stderr_fh.close()
+            self._stderr_fh = None
+
+
+class _HabitatGpuProxy:
+    """Delegates to `habitat_sim` but pins `SimulatorConfiguration().gpu_device_id` (EGL device index)."""
+
+    def __init__(self, hs_module: object, gpu_device_id: int) -> None:
+        self._hs = hs_module
+        self._gpu_device_id = int(gpu_device_id)
+
+    def SimulatorConfiguration(self, *args, **kwargs):  # noqa: N802 (mirror habitat_sim API)
+        sc = self._hs.SimulatorConfiguration(*args, **kwargs)
+        sc.gpu_device_id = self._gpu_device_id
+        return sc
+
+    def __getattr__(self, name: str):
+        return getattr(self._hs, name)
 
 
 def load_eval_episodes(
@@ -280,10 +426,7 @@ def load_eval_episodes(
     manifest = json.loads(split_manifest_path.read_text(encoding="utf-8"))
     if split_key not in manifest["splits"]:
         raise KeyError(f"Unknown split_key={split_key!r}; available: {sorted(manifest['splits'].keys())}")
-    split_info = manifest["splits"][split_key]
-    ep_ids = [str(eid) for eid in split_info["episode_ids"]]
-    if max_episodes > 0:
-        ep_ids = ep_ids[:max_episodes]
+    ep_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
     ep_id_set = set(ep_ids)
 
     raw_split = SPLIT_TO_DATASET[split_key]
@@ -292,6 +435,77 @@ def load_eval_episodes(
     # Preserve deterministic manifest order
     ordered = [by_id[eid] for eid in ep_ids if eid in by_id]
     return ordered, manifest
+
+
+def selected_manifest_episode_ids(manifest: dict, split_key: str, max_episodes: int = 0) -> List[str]:
+    ep_ids = [str(eid) for eid in manifest["splits"][split_key]["episode_ids"]]
+    if max_episodes > 0:
+        ep_ids = ep_ids[:max_episodes]
+    return ep_ids
+
+
+def shard_episodes(items: Sequence[object], worker_idx: int, num_workers: int) -> List[object]:
+    """Disjoint round-robin shard `items[worker_idx::num_workers]`."""
+    if num_workers < 1 or not (0 <= worker_idx < num_workers):
+        raise ValueError(f"Invalid shard worker_idx={worker_idx} num_workers={num_workers}")
+    return list(items[worker_idx::num_workers])
+
+
+def build_summary(
+    episode_rows: Sequence[dict],
+    all_policy_ms: Sequence[float],
+    all_total_step_ms: Sequence[float],
+    action_counts: Dict[str, int],
+) -> Dict[str, object]:
+    """Pooled metrics, scene-clustered bootstrap CIs and batch-1 latency percentiles."""
+    agg = aggregate_vln(episode_rows)
+    total_fwd = sum(r["forward_steps"] for r in episode_rows)
+    total_coll = sum(r["collisions"] for r in episode_rows)
+    mean_ep_coll = float(np.mean([r["collision_rate"] for r in episode_rows])) if episode_rows else 0.0
+    micro_coll = float(total_coll / total_fwd) if total_fwd > 0 else 0.0
+    return {
+        "num_episodes": len(episode_rows),
+        "num_scenes": len({r["scene"] for r in episode_rows}),
+        "metrics": {
+            "SR": agg["SR"],
+            "SPL": agg["SPL"],
+            "OSR": agg["OSR"],
+            "NE": agg["NE"],
+            "TL": agg["TL"],
+            "nDTW": agg["nDTW"],
+            "SDTW": agg["SDTW"],
+            "collision_rate_mean_ep": round(mean_ep_coll, 5),
+            "collision_rate_micro_fwd": round(micro_coll, 5),
+            "total_forward_steps": total_fwd,
+            "total_collisions": total_coll,
+            "mean_steps": round(float(np.mean([r["steps"] for r in episode_rows])), 2) if episode_rows else None,
+            "stop_rate": round(float(np.mean([1.0 if r["stopped"] else 0.0 for r in episode_rows])), 4)
+            if episode_rows
+            else None,
+        },
+        "scene_clustered_bootstrap_ci95": scene_clustered_bootstrap_ci(episode_rows),
+        "latency_ms": {
+            "policy_p50_ms": _round_pct(all_policy_ms, 50),
+            "policy_p95_ms": _round_pct(all_policy_ms, 95),
+            "policy_mean_ms": round(float(np.mean(all_policy_ms)), 3) if len(all_policy_ms) else None,
+            "e2e_step_p50_ms": _round_pct(all_total_step_ms, 50),
+            "e2e_step_p95_ms": _round_pct(all_total_step_ms, 95),
+            "total_steps_timed": len(all_policy_ms),
+        },
+        "action_counts": dict(action_counts),
+    }
+
+
+def default_shm_path(shm_dir: Optional[Path], worker_idx: Optional[int]) -> Path:
+    """Unique per process: GPU tag + worker index + PID, so parallel workers never share a buffer."""
+    if shm_dir is None:
+        dev_shm = Path("/dev/shm")
+        shm_dir = dev_shm if (dev_shm.is_dir() and os.access(str(dev_shm), os.W_OK)) else Path(
+            os.environ.get("TMPDIR", "/tmp")
+        )
+    gpu_tag = os.environ.get("CUDA_VISIBLE_DEVICES", "0").replace(",", "_") or "none"
+    w_tag = "s" if worker_idx is None else str(int(worker_idx))
+    return Path(shm_dir) / f"nav_e2e_vla_ipc_rgb_g{gpu_tag}_w{w_tag}_p{os.getpid()}.bin"
 
 
 def evaluate_closed_loop(
@@ -313,43 +527,45 @@ def evaluate_closed_loop(
     fast_deltanet_backend: str = "",
     action_exit_layer: Optional[int] = None,
     allow_untrained_nav_head: bool = False,
+    worker_pythonpath: str = DEFAULT_WORKER_PYTHONPATH,
+    shm_dir: Optional[Path] = None,
+    ready_marker_file: Optional[Path] = None,
+    worker_idx: Optional[int] = None,
+    num_workers: int = 1,
+    habitat_gpu_device_id: int = -1,
 ) -> dict:
+    sharded = worker_idx is not None
+    if not sharded and num_workers != 1:
+        raise ValueError("--num-workers > 1 requires --worker-idx (or --merge-only)")
     if not tiny:
         validate_eval_bundle_for_closed_loop(
             spatial_v2_bundle or bundle_dir,
             allow_untrained_nav_head=allow_untrained_nav_head,
         )
+    from navrun import paths as navrun_paths
     from navrun.config import Config
-    from navrun.metrics import aggregate, metrics as vln_metrics
+    from navrun.metrics import metrics as vln_metrics
     from navrun.sim import Environment
 
     out_dir.mkdir(parents=True, exist_ok=True)
     episodes, manifest = load_eval_episodes(split_manifest_path, split_key, max_episodes=max_episodes)
     if not episodes:
         raise RuntimeError(f"No episodes selected for split_key={split_key}")
+    selected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
+    if [str(ep.episode_id) for ep in episodes] != selected_ids:
+        missing = sorted(set(selected_ids) - {str(ep.episode_id) for ep in episodes})
+        raise RuntimeError(f"{len(missing)} manifest episodes missing from raw {split_key} data: {missing[:10]}")
+    if sharded:
+        episodes = shard_episodes(episodes, int(worker_idx), int(num_workers))
+    prefix = f"w{int(worker_idx)}_" if sharded else ""
 
-    gpu_tag = os.environ.get("CUDA_VISIBLE_DEVICES", "0").replace(",", "_")
     if shm_path is None:
-        shm_path = Path(f"/dev/shm/nav_e2e_vla_ipc_rgb_g{gpu_tag}.bin")
+        shm_path = default_shm_path(shm_dir, worker_idx)
+    manifest_sha = hashlib.sha256(split_manifest_path.read_bytes()).hexdigest()
 
-    client = PolicyIPCClient(
-        bundle_dir=bundle_dir,
-        shm_path=shm_path,
-        image_size=image_size,
-        worker_python=worker_python,
-        tiny=tiny,
-        device=device,
-        stderr_log=out_dir / "policy_worker.stderr.log",
-        spatial_v2_bundle=spatial_v2_bundle,
-        fast_deltanet_backend=fast_deltanet_backend,
-        action_exit_layer=action_exit_layer,
-        allow_untrained_nav_head=allow_untrained_nav_head,
-    )
-
-    cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
-    env = Environment(config=cfg)
-
-    episodes_jsonl = out_dir / "episodes.jsonl"
+    client: Optional[PolicyIPCClient] = None
+    env = None
+    episodes_jsonl = out_dir / f"{prefix}episodes.jsonl"
     episode_rows: List[dict] = []
     all_policy_ms: List[float] = []
     all_total_step_ms: List[float] = []
@@ -363,6 +579,41 @@ def evaluate_closed_loop(
 
     t_eval_start = time.time()
     try:
+        client = PolicyIPCClient(
+            bundle_dir=bundle_dir,
+            shm_path=shm_path,
+            image_size=image_size,
+            worker_python=worker_python,
+            worker_pythonpath=worker_pythonpath,
+            tiny=tiny,
+            device=device,
+            stderr_log=out_dir / f"{prefix}policy_worker.stderr.log",
+            spatial_v2_bundle=spatial_v2_bundle,
+            fast_deltanet_backend=fast_deltanet_backend,
+            action_exit_layer=action_exit_layer,
+            allow_untrained_nav_head=allow_untrained_nav_head,
+        )
+        if ready_marker_file is not None:
+            ready_marker_file.parent.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                ready_marker_file,
+                json.dumps(
+                    {
+                        "worker_idx": worker_idx,
+                        "pid": os.getpid(),
+                        "policy_worker_pid": client.pid,
+                        "ready_info": client.ready_info,
+                        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                )
+                + "\n",
+            )
+
+        cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
+        env = Environment(config=cfg)
+        if habitat_gpu_device_id >= 0:
+            env.hs = _HabitatGpuProxy(env.hs, habitat_gpu_device_id)
+
         with episodes_jsonl.open("w", encoding="utf-8") as jf:
             for idx, ep in enumerate(ordered_eps, start=1):
                 t_ep = time.time()
@@ -467,65 +718,78 @@ def evaluate_closed_loop(
                     "p95_policy_ms": round(float(np.percentile(ep_policy_ms, 95)), 3) if ep_policy_ms else None,
                     "elapsed_s": round(time.time() - t_ep, 2),
                 }
+                if sharded:
+                    row["worker_idx"] = int(worker_idx)
                 episode_rows.append(row)
                 jf.write(json.dumps(row) + "\n")
                 jf.flush()
                 print(
-                    f"[eval {idx}/{len(ordered_eps)}] ep={ep.episode_id} scene={ep.scene} "
+                    f"[eval{'' if not sharded else f' w{worker_idx}'} {idx}/{len(ordered_eps)}] "
+                    f"ep={ep.episode_id} scene={ep.scene} "
                     f"steps={row['steps']} stopped={row['stopped']} SR={row['SR']:.0f} "
                     f"SPL={row['SPL']:.3f} NE={row['NE']:.2f}m coll={row['collision_rate']:.2f} "
                     f"p50={row['p50_policy_ms']}ms",
                     flush=True,
                 )
     finally:
-        env.close()
-        client.close()
+        interrupted = isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt))
+        if env is not None:
+            try:
+                env.close()
+            except Exception as exc:  # never mask the original error / SystemExit
+                print(f"[eval] WARNING env.close() failed: {exc!r}", file=sys.stderr, flush=True)
+        if client is not None:
+            client.close(timeout_s=3.0 if interrupted else 15.0)
 
-    agg = aggregate(episode_rows)
-    total_fwd = sum(r["forward_steps"] for r in episode_rows)
-    total_coll = sum(r["collisions"] for r in episode_rows)
-    mean_ep_coll = float(np.mean([r["collision_rate"] for r in episode_rows])) if episode_rows else 0.0
-    micro_coll = float(total_coll / total_fwd) if total_fwd > 0 else 0.0
-
-    boot_ci = scene_clustered_bootstrap_ci(episode_rows)
-    summary = {
-        "status": "EVAL_COMPLETE",
+    elapsed_s = round(time.time() - t_eval_start, 2)
+    common = {
         "split_key": split_key,
         "split_role": manifest["splits"][split_key].get("role"),
-        "split_manifest_sha256": hashlib.sha256(split_manifest_path.read_bytes()).hexdigest(),
-        "bundle_dir": str(bundle_dir),
-        "worker_ready": client.ready_info,
-        "num_episodes": len(episode_rows),
-        "num_scenes": len({r["scene"] for r in episode_rows}),
+        "split_manifest_sha256": manifest_sha,
+        "bundle_dir": str(spatial_v2_bundle or bundle_dir),
+        "max_episodes": int(max_episodes),
         "max_steps": max_steps,
         "image_size": image_size,
         "hfov_deg": hfov_deg,
-        "metrics": {
-            "SR": agg["SR"],
-            "SPL": agg["SPL"],
-            "OSR": agg["OSR"],
-            "NE": agg["NE"],
-            "TL": agg["TL"],
-            "nDTW": agg["nDTW"],
-            "SDTW": agg["SDTW"],
-            "collision_rate_mean_ep": round(mean_ep_coll, 5),
-            "collision_rate_micro_fwd": round(micro_coll, 5),
-            "total_forward_steps": total_fwd,
-            "total_collisions": total_coll,
-            "mean_steps": round(float(np.mean([r["steps"] for r in episode_rows])), 2),
-            "stop_rate": round(float(np.mean([1.0 if r["stopped"] else 0.0 for r in episode_rows])), 4),
-        },
-        "scene_clustered_bootstrap_ci95": boot_ci,
-        "latency_ms": {
-            "policy_p50_ms": round(float(np.percentile(all_policy_ms, 50)), 3) if all_policy_ms else None,
-            "policy_p95_ms": round(float(np.percentile(all_policy_ms, 95)), 3) if all_policy_ms else None,
-            "policy_mean_ms": round(float(np.mean(all_policy_ms)), 3) if all_policy_ms else None,
-            "e2e_step_p50_ms": round(float(np.percentile(all_total_step_ms, 50)), 3) if all_total_step_ms else None,
-            "e2e_step_p95_ms": round(float(np.percentile(all_total_step_ms, 95)), 3) if all_total_step_ms else None,
-            "total_steps_timed": len(all_policy_ms),
-        },
-        "action_counts": action_counts,
-        "elapsed_s": round(time.time() - t_eval_start, 2),
+        "temperature": float(temperature),
+        "min_stop_steps": int(min_stop_steps),
+        "navrun_root": str(Path(navrun_paths.ROOT)),
+        "navrun_inputs": str(Path(navrun_paths.INPUTS)),
+    }
+
+    if sharded:
+        meta = {
+            "status": "WORKER_COMPLETE",
+            "worker_idx": int(worker_idx),
+            "num_workers": int(num_workers),
+            **common,
+            "assigned_episode_ids": [str(ep.episode_id) for ep in episodes],
+            "num_episodes": len(episode_rows),
+            "worker_ready": client.ready_info if client is not None else None,
+            "hostname": socket.gethostname(),
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            "habitat_gpu_device_id": int(habitat_gpu_device_id),
+            "shm_path": str(shm_path),
+            "action_counts": action_counts,
+            "elapsed_s": elapsed_s,
+            "step_latency_ms": {
+                "policy": [round(float(x), 3) for x in all_policy_ms],
+                "e2e": [round(float(x), 3) for x in all_total_step_ms],
+            },
+        }
+        _atomic_write_text(out_dir / f"{prefix}meta.json", json.dumps(meta) + "\n")
+        print(
+            f"[WORKER_COMPLETE] w{worker_idx}/{num_workers} episodes={len(episode_rows)} elapsed_s={elapsed_s}",
+            flush=True,
+        )
+        return meta
+
+    summary = {
+        "status": "EVAL_COMPLETE",
+        **common,
+        "worker_ready": client.ready_info if client is not None else None,
+        **build_summary(episode_rows, all_policy_ms, all_total_step_ms, action_counts),
+        "elapsed_s": elapsed_s,
         "episodes_jsonl": str(episodes_jsonl),
     }
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -534,7 +798,130 @@ def evaluate_closed_loop(
     return summary
 
 
-def main() -> None:
+def merge_worker_outputs(
+    out_dir: Path,
+    num_workers: int,
+    split_key: str,
+    split_manifest_path: Path = DEFAULT_SPLIT_MANIFEST,
+    max_episodes: int = 0,
+) -> dict:
+    """Fail-closed merge of `w{i}_episodes.jsonl` + `w{i}_meta.json` into pooled `summary.json`."""
+    if num_workers < 1:
+        raise ValueError("--num-workers must be >= 1")
+    manifest_bytes = split_manifest_path.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if split_key not in manifest["splits"]:
+        raise KeyError(f"Unknown split_key={split_key!r}")
+    expected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
+    if not expected_ids:
+        raise RuntimeError(f"No manifest episodes for split_key={split_key}")
+    want_ordered = manifest["splits"][split_key].get("ordered_id_sha256")
+    if max_episodes <= 0 and want_ordered and ordered_id_sha256(expected_ids) != want_ordered:
+        raise RuntimeError(f"Manifest {split_key} ordered_id_sha256 mismatch")
+
+    problems: List[str] = []
+    all_rows: List[dict] = []
+    policy_ms: List[float] = []
+    e2e_ms: List[float] = []
+    action_counts: Dict[str, int] = {name: 0 for name in ACTION_NAMES}
+    worker_meta: List[dict] = []
+    for w in range(num_workers):
+        meta_p = out_dir / f"w{w}_meta.json"
+        rows_p = out_dir / f"w{w}_episodes.jsonl"
+        if not meta_p.is_file() or not rows_p.is_file():
+            problems.append(f"w{w}: missing {meta_p.name if not meta_p.is_file() else rows_p.name}")
+            continue
+        meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        checks = {
+            "status": (meta.get("status"), "WORKER_COMPLETE"),
+            "worker_idx": (meta.get("worker_idx"), w),
+            "num_workers": (meta.get("num_workers"), num_workers),
+            "split_key": (meta.get("split_key"), split_key),
+            "split_manifest_sha256": (meta.get("split_manifest_sha256"), manifest_sha),
+            "max_episodes": (meta.get("max_episodes"), int(max_episodes)),
+            "assigned_episode_ids": (meta.get("assigned_episode_ids"), shard_episodes(expected_ids, w, num_workers)),
+            "num_episodes": (meta.get("num_episodes"), len(rows)),
+        }
+        for key, (got, want) in checks.items():
+            if got != want:
+                shown = (f"{len(got)} ids" if isinstance(got, list) else got, f"{len(want)} ids" if isinstance(want, list) else want)
+                problems.append(f"w{w}: {key} got={shown[0]!r} want={shown[1]!r}")
+        row_ids = [str(r.get("episode_id")) for r in rows]
+        if sorted(row_ids) != sorted(str(x) for x in (meta.get("assigned_episode_ids") or [])):
+            problems.append(f"w{w}: episodes.jsonl ids differ from assigned_episode_ids")
+        all_rows.extend(rows)
+        lat = meta.get("step_latency_ms") or {}
+        policy_ms.extend(float(x) for x in lat.get("policy", []))
+        e2e_ms.extend(float(x) for x in lat.get("e2e", []))
+        for k, v in (meta.get("action_counts") or {}).items():
+            action_counts[k] = action_counts.get(k, 0) + int(v)
+        worker_meta.append({k: v for k, v in meta.items() if k not in ("step_latency_ms", "assigned_episode_ids")})
+
+    counts = Counter(str(r.get("episode_id")) for r in all_rows)
+    dups = sorted(eid for eid, c in counts.items() if c > 1)
+    if dups:
+        problems.append(f"{len(dups)} duplicate episode_id(s): {dups[:10]}")
+    got_set, want_set = set(counts.keys()), set(expected_ids)
+    if got_set != want_set:
+        problems.append(
+            f"coverage mismatch: missing={sorted(want_set - got_set)[:10]} "
+            f"({len(want_set - got_set)}) extra={sorted(got_set - want_set)[:10]} ({len(got_set - want_set)})"
+        )
+    bundle_dirs = sorted({str(m.get("bundle_dir")) for m in worker_meta})
+    if len(bundle_dirs) > 1:
+        problems.append(f"workers evaluated different bundles: {bundle_dirs}")
+    if problems:
+        raise RuntimeError("MERGE_FAILED (fail-closed): " + "; ".join(problems))
+
+    order = {eid: i for i, eid in enumerate(expected_ids)}
+    merged = sorted(all_rows, key=lambda r: order[str(r["episode_id"])])
+    if sum(1 for r in merged if r.get("steps", 0) > 0) and len(policy_ms) != sum(int(r["steps"]) for r in merged):
+        raise RuntimeError(
+            f"MERGE_FAILED (fail-closed): {len(policy_ms)} timed policy steps != {sum(int(r['steps']) for r in merged)} episode steps"
+        )
+
+    summary = {
+        "status": "EVAL_COMPLETE",
+        "split_key": split_key,
+        "split_role": manifest["splits"][split_key].get("role"),
+        "split_manifest_sha256": manifest_sha,
+        "ordered_id_sha256": ordered_id_sha256(expected_ids),
+        "bundle_dir": bundle_dirs[0] if bundle_dirs else None,
+        "num_workers": int(num_workers),
+        "max_episodes": int(max_episodes),
+        "max_steps": worker_meta[0].get("max_steps"),
+        "image_size": worker_meta[0].get("image_size"),
+        "hfov_deg": worker_meta[0].get("hfov_deg"),
+        "worker_ready": [m.get("worker_ready") for m in worker_meta],
+        **build_summary(merged, policy_ms, e2e_ms, action_counts),
+        "elapsed_s_max_worker": max(float(m.get("elapsed_s", 0.0)) for m in worker_meta),
+        "episodes_jsonl": str(out_dir / "episodes.jsonl"),
+    }
+    eval_meta = {
+        "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "num_workers": int(num_workers),
+        "split_key": split_key,
+        "split_manifest": str(split_manifest_path),
+        "split_manifest_sha256": manifest_sha,
+        "num_episodes_expected": len(expected_ids),
+        "num_episodes_merged": len(merged),
+        "duplicates": 0,
+        "workers": worker_meta,
+    }
+    with (out_dir / "episodes.jsonl").open("w", encoding="utf-8") as jf:
+        for r in merged:
+            jf.write(json.dumps(r) + "\n")
+    _atomic_write_text(out_dir / "eval_meta.json", json.dumps(eval_meta, indent=2) + "\n")
+    _atomic_write_text(out_dir / "summary.json", json.dumps(summary, indent=2) + "\n")
+    _atomic_write_text(out_dir / "eval_summary.json", json.dumps(summary, indent=2) + "\n")
+    (out_dir / "EVAL_COMPLETE").write_text("ok\n", encoding="utf-8")
+    print("[EVAL_COMPLETE merged] " + json.dumps(summary, indent=2), flush=True)
+    return summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="Real closed-loop Habitat R2R-CE evaluator (zero external geometry).")
     ap.add_argument("--bundle-dir", type=str, default="", help="Exported offline NavPolicy or Spatial-V2 bundle directory")
     ap.add_argument(
@@ -566,15 +953,40 @@ def main() -> None:
     ap.add_argument("--hfov-deg", type=float, default=90.0)
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--min-stop-steps", type=int, default=0)
-    ap.add_argument("--worker-python", type=str, default=DEFAULT_WORKER_PYTHON)
+    ap.add_argument("--worker-python", type=str, default="", help="Policy worker interpreter (default $NAV_WORKER_PYTHON or trinity env)")
+    ap.add_argument("--worker-pythonpath", type=str, default="", help="Policy worker PYTHONPATH (default $NAV_WORKER_PYTHONPATH or trinity paths)")
+    ap.add_argument("--navrun-root", type=str, default="", help="navrun project dir (default $NAVRUN_ROOT or trinity-2-28 path)")
+    ap.add_argument("--shm-dir", type=Path, default=None, help="RGB memmap dir (default /dev/shm, else $TMPDIR)")
+    ap.add_argument("--ready-marker-file", type=Path, default=None, help="Written once the policy worker is ready")
+    ap.add_argument("--worker-idx", type=int, default=None, help="Shard index; enables w{idx}_* outputs")
+    ap.add_argument("--num-workers", type=int, default=1)
+    ap.add_argument("--merge-only", action="store_true", help="Merge w{i}_* shards into pooled summary.json")
+    ap.add_argument(
+        "--habitat-gpu-device-id",
+        type=int,
+        default=-1,
+        help="Habitat EGL gpu_device_id (-1 = navrun default 0)",
+    )
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument(
         "--allow-untrained-nav-head",
         action="store_true",
         help="Unit tests only: allow evaluating an untrained Spatial-V2 nav head or QA-only bundle",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    install_sigterm_handler()
 
+    if args.merge_only:
+        merge_worker_outputs(
+            out_dir=args.out_dir,
+            num_workers=args.num_workers,
+            split_key=args.split_key,
+            split_manifest_path=args.split_manifest,
+            max_episodes=args.max_episodes,
+        )
+        return
+
+    activate_navrun_root(resolve_navrun_root(args.navrun_root))
     evaluate_closed_loop(
         bundle_dir=args.bundle_dir,
         out_dir=args.out_dir,
@@ -586,13 +998,19 @@ def main() -> None:
         hfov_deg=args.hfov_deg,
         temperature=args.temperature,
         min_stop_steps=args.min_stop_steps,
-        worker_python=args.worker_python,
+        worker_python=args.worker_python or DEFAULT_WORKER_PYTHON,
+        worker_pythonpath=args.worker_pythonpath or DEFAULT_WORKER_PYTHONPATH,
         tiny=args.tiny,
         device=args.device,
         spatial_v2_bundle=args.spatial_v2_bundle,
         fast_deltanet_backend=args.fast_deltanet_backend,
         action_exit_layer=args.action_exit_layer,
         allow_untrained_nav_head=args.allow_untrained_nav_head,
+        shm_dir=args.shm_dir,
+        ready_marker_file=args.ready_marker_file,
+        worker_idx=args.worker_idx,
+        num_workers=args.num_workers,
+        habitat_gpu_device_id=args.habitat_gpu_device_id,
     )
 
 
