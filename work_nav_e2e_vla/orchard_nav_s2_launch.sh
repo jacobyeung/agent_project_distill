@@ -34,6 +34,34 @@ case "${SEED}" in ''|*[!0-9]*) echo "FATAL: SEED must be an integer, got '${SEED
 
 NGPUS="${NGPUS:-4}"
 EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
+# Nav VLA recipe: v3 (default, unchanged) or v4 (STOP-collapse fix). Every v4 knob can still be overridden by env.
+#   v4 = soft STOP within STOP_RADIUS_M=1.0 m of the GT end, decoupled STOP head (STOP_USES_POLAR_COND=0, N0/N1 only),
+#        rem-dist head (USE_REM_DIST_HEAD=1, REM_DIST_WEIGHT=0.5), STOP_LABEL_SMOOTHING=0.05, natural-prior quota
+#        BALANCED_BATCH_QUOTA=1,9,3,3, held-out train_cal_dev validation every VAL_EVERY=250 steps + best_bundle/.
+NAV_RECIPE="${NAV_RECIPE:-v3}"
+case "${NAV_RECIPE}" in
+  v3) _D_STOP_RADIUS_M=0.0; _D_STOP_USES_POLAR_COND=1; _D_USE_REM_DIST_HEAD=0; _D_STOP_LABEL_SMOOTHING=0.0
+      _D_BALANCED_BATCH_QUOTA=1,3,2,2; _D_VAL_EVERY=0 ;;
+  v4) _D_STOP_RADIUS_M=1.0; _D_STOP_USES_POLAR_COND=0; _D_USE_REM_DIST_HEAD=1; _D_STOP_LABEL_SMOOTHING=0.05
+      _D_BALANCED_BATCH_QUOTA=1,9,3,3; _D_VAL_EVERY=250 ;;
+  *) echo "FATAL: NAV_RECIPE must be v3 or v4, got '${NAV_RECIPE}'" >&2; exit 2 ;;
+esac
+STOP_RADIUS_M="${STOP_RADIUS_M:-${_D_STOP_RADIUS_M}}"
+STOP_USES_POLAR_COND="${STOP_USES_POLAR_COND:-${_D_STOP_USES_POLAR_COND}}"
+USE_REM_DIST_HEAD="${USE_REM_DIST_HEAD:-${_D_USE_REM_DIST_HEAD}}"
+REM_DIST_WEIGHT="${REM_DIST_WEIGHT:-0.5}"
+STOP_LABEL_SMOOTHING="${STOP_LABEL_SMOOTHING:-${_D_STOP_LABEL_SMOOTHING}}"
+STOP_DECISION_MODE="${STOP_DECISION_MODE:-prob}"
+STOP_REM_DIST_M="${STOP_REM_DIST_M:-1.0}"
+VAL_EVERY="${VAL_EVERY:-${_D_VAL_EVERY}}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-0}"
+case "${STOP_USES_POLAR_COND}" in 0|1) ;; *) echo "FATAL: STOP_USES_POLAR_COND must be 0 or 1" >&2; exit 2 ;; esac
+case "${USE_REM_DIST_HEAD}" in 0|1) ;; *) echo "FATAL: USE_REM_DIST_HEAD must be 0 or 1" >&2; exit 2 ;; esac
+case "${VAL_EVERY}" in ''|*[!0-9]*) echo "FATAL: VAL_EVERY must be a non-negative integer" >&2; exit 2 ;; esac
+case "${VAL_MAX_SAMPLES}" in ''|*[!0-9]*) echo "FATAL: VAL_MAX_SAMPLES must be a non-negative integer" >&2; exit 2 ;; esac
+case "${STOP_DECISION_MODE}" in prob|rem_dist|prob_or_rem_dist) ;; *) echo "FATAL: STOP_DECISION_MODE must be prob|rem_dist|prob_or_rem_dist" >&2; exit 2 ;; esac
+# Spatial-V2's FactorizedNavActionHead always computes stop_head(h): STOP is already decoupled from the polar subgoal.
+[ "${STOP_USES_POLAR_COND}" = "1" ] && [ "${NAV_RECIPE}" = "v4" ] && { echo "FATAL: STOP_USES_POLAR_COND=1 is not available for Spatial-V2" >&2; exit 2; }
 # Frozen base Qwen3.5 ViT + merger, matching Stage-3 (the bridge also freezes them whenever the loaded Spatial-V2 bundle
 # says freeze_qwen_vision=true, so FREEZE_QWEN_VISION=0 cannot unfreeze such a bundle). The freeze covers only
 # `lm.model.visual` (ViT blocks + Qwen merger); the Vision LoRA adapters inside it, the LM LoRA, the Spatial-V2
@@ -49,7 +77,7 @@ LM_LR="${LM_LR:-1.5e-5}"
 FRONTEND_LR="${FRONTEND_LR:-5e-5}"
 HEAD_LR="${HEAD_LR:-2e-4}"
 AUX_POLAR_WEIGHT="${AUX_POLAR_WEIGHT:-0.25}"
-BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-1,3,2,2}"
+BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-${_D_BALANCED_BATCH_QUOTA}}"
 RECOVERY_MIX_FRAC="${RECOVERY_MIX_FRAC:-0.18}"
 WARMUP_STEPS="${WARMUP_STEPS:-125}"
 ACTION_EXIT_LAYER="${ACTION_EXIT_LAYER:-24}"
@@ -62,8 +90,12 @@ GCS_S2_BUNDLE_URI="${GCS_S2_BUNDLE_URI:-}"
 LOCAL_S2_BUNDLE_DIR="${LOCAL_S2_BUNDLE_DIR:-}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-RUN_ID="${RUN_ID:-nav_e2e_V2_s2bridge_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
-WORK_ROOT="/tmp/a15_nav_s2_${JOB_TAG}"
+if [ "${NAV_RECIPE}" = "v4" ]; then
+  RUN_ID="${RUN_ID:-nav_e2e_V2_s2bridge_v4_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+else
+  RUN_ID="${RUN_ID:-nav_e2e_V2_s2bridge_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+fi
+WORK_ROOT="${WORK_ROOT:-/tmp/a15_nav_s2_${JOB_TAG}}"  # override only for dry-run tests
 CACHE_ROOT="${WORK_ROOT}/cache"
 STAGE_ROOT="${WORK_ROOT}/stage"
 OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
@@ -269,6 +301,20 @@ fi
 if [ "${FREEZE_QWEN_VISION}" = "1" ]; then
   EXTRA_FLAGS+=(--freeze-qwen-vision)
 fi
+# Nav VLA v4 flags: passed only when they differ from the v3 defaults, so a v3 command line is byte-identical.
+V4_FLAGS=()
+[ "${STOP_RADIUS_M}" != "0" ] && [ "${STOP_RADIUS_M}" != "0.0" ] && V4_FLAGS+=(--stop-radius-m "${STOP_RADIUS_M}")
+[ "${USE_REM_DIST_HEAD}" = "1" ] && V4_FLAGS+=(--use-rem-dist-head --rem-dist-weight "${REM_DIST_WEIGHT}")
+[ "${STOP_LABEL_SMOOTHING}" != "0" ] && [ "${STOP_LABEL_SMOOTHING}" != "0.0" ] && V4_FLAGS+=(--stop-label-smoothing "${STOP_LABEL_SMOOTHING}")
+[ "${STOP_DECISION_MODE}" != "prob" ] && V4_FLAGS+=(--stop-decision-mode "${STOP_DECISION_MODE}" --stop-rem-dist-m "${STOP_REM_DIST_M}")
+if [ "${VAL_EVERY}" -gt 0 ]; then
+  if [ -z "${EXCLUDE_SCENES:-}" ] || [ "${EXCLUDE_SCENES^^}" = "NONE" ]; then
+    echo "FATAL: VAL_EVERY=${VAL_EVERY} needs the held-out EXCLUDE_SCENES (train_cal_dev) set" >&2; exit 2
+  fi
+  V4_FLAGS+=(--val-every "${VAL_EVERY}")
+  [ "${VAL_MAX_SAMPLES}" -gt 0 ] && V4_FLAGS+=(--val-max-samples "${VAL_MAX_SAMPLES}")
+fi
+echo "[$(date -u +%FT%TZ)] NAV_RECIPE=${NAV_RECIPE} quota=${BALANCED_BATCH_QUOTA} v4_flags=[${V4_FLAGS[*]:-}]"
 
 set +e
 "${LAUNCH_CMD[@]}" \
@@ -302,6 +348,7 @@ set +e
   --action-exit-layer "${ACTION_EXIT_LAYER}" \
   --init-spatial-gate "${INIT_SPATIAL_GATE}" \
   "${EXTRA_FLAGS[@]}" \
+  ${V4_FLAGS[@]+"${V4_FLAGS[@]}"} \
   --warmup-steps "${WARMUP_STEPS}" \
   --verify-cold-reload \
   --seed "${SEED}"
@@ -319,6 +366,16 @@ if [ ! -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
 fi
 echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
 gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
+if [ -d "${OUT_DIR}/best_bundle" ]; then
+  # Held-out train_cal_dev best checkpoint (VAL_EVERY > 0); best_val.json records its step and metrics.
+  gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
+  N_BEST_LOCAL=$(find "${OUT_DIR}/best_bundle" -type f | wc -l)
+  N_BEST_REMOTE=$(gcloud storage ls "${GCS_DST}/best_bundle/**" 2>/dev/null | grep -c -v '/$' || true)
+  if [ "${N_BEST_REMOTE:-0}" -lt "${N_BEST_LOCAL}" ]; then
+    echo "FATAL: post-upload check: ${N_BEST_REMOTE} remote vs ${N_BEST_LOCAL} local best_bundle files" >&2
+    exit 6
+  fi
+fi
 gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
 for obj in TRAIN_COMPLETE run_summary.json metrics.jsonl; do
   gcloud storage ls "${GCS_DST}/${obj}" >/dev/null || { echo "FATAL: post-upload check missing ${GCS_DST}/${obj}" >&2; exit 6; }

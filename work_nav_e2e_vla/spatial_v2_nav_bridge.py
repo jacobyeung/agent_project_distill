@@ -44,7 +44,12 @@ from nav_dataset import (
 from nav_policy import (
     EXPECTED_DELTANET_FP32_COUNT,
     _SurrogateHashTokenizer,
+    decide_stop,
     load_nav_policy_bundle,
+    masked_rem_dist_loss,
+    rem_dist_log_to_m,
+    smoothed_stop_bce,
+    validate_stop_decision_config,
 )
 from spatial_v2.config import (
     ArmCV1Config,
@@ -97,6 +102,16 @@ class SpatialV2NavConfig:
     nav_head_trained: bool = False
     tiny: bool = False
     requires_teacher_files: bool = False
+    # ---- Nav VLA v4 STOP-recipe fields (defaults = v3; bundles without these keys cold-load unchanged).
+    # Spatial-V2's FactorizedNavActionHead always computes `stop_head(h)` (STOP never reads the polar-conditioned
+    # `h_move`), so this is structurally False and recorded for provenance only.
+    stop_uses_polar_cond: bool = False
+    use_rem_dist_head: bool = False
+    rem_dist_weight: float = 0.5
+    stop_label_smoothing: float = 0.0
+    stop_radius_m: float = 0.0
+    stop_decision_mode: str = "prob"
+    stop_rem_dist_m: float = 1.0
 
 
 def detect_bundle_format(bundle_dir: str | Path) -> BundleFormat:
@@ -459,6 +474,8 @@ def cold_load_spatial_v2_model(
             has_nav_head_weights = any(k.startswith("nav_action_head.") for k in sd.keys()) and isinstance(
                 model.nav_action_head, FactorizedNavActionHead
             )
+            if has_nav_head_weights and any(k.startswith(REM_DIST_HEAD_PREFIX) for k in sd.keys()):
+                attach_rem_dist_head(model)  # v4 bundle: rebuild the rem-dist MLP before the strict load
             model.load_state_dict(sd, strict=True)
             model.optimizer_steps = int(model_cfg.get("optimizer_steps", 0))
             if isinstance(model_cfg.get("trained_subsystems"), dict):
@@ -482,6 +499,7 @@ def cold_load_spatial_v2_model(
                 "dtype_manifest": manifest,
                 "verified_fp32_count": actual_cnt,
                 "has_nav_head_weights": bool(has_nav_head_weights),
+                "has_rem_dist_head": has_rem_dist_head(model),
             }
             return model, meta
 
@@ -613,6 +631,33 @@ def attach_factorized_nav_head(
     return True
 
 
+REM_DIST_HEAD_PREFIX = "nav_action_head.rem_dist_head."
+
+
+def has_rem_dist_head(s2_model: SpatialV2Stage2Model) -> bool:
+    head = getattr(s2_model, "nav_action_head", None)
+    return isinstance(head, FactorizedNavActionHead) and getattr(head, "rem_dist_head", None) is not None
+
+
+def attach_rem_dist_head(s2_model: SpatialV2Stage2Model) -> bool:
+    """Attach the v4 `rem_dist_head` MLP as `nav_action_head.rem_dist_head` (no-op if present; returns True if new).
+
+    Living inside `nav_action_head` puts it in the exported state dict (`nav_action_head.rem_dist_head.*`, subsystem
+    `vla`), the head optimizer group and the root FSDP2 group, without editing the shared `spatial_v2` package.
+    """
+    head = getattr(s2_model, "nav_action_head", None)
+    if not isinstance(head, FactorizedNavActionHead):
+        raise RuntimeError("attach_rem_dist_head requires an attached FactorizedNavActionHead")
+    if getattr(head, "rem_dist_head", None) is not None:
+        return False
+    d = int(head.cfg.d_model)
+    ref_p = head.stop_head.weight
+    head.rem_dist_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1)).to(
+        device=ref_p.device, dtype=ref_p.dtype
+    )
+    return True
+
+
 def _apply_freeze_qwen_vision_preserve_lora(s2_model: SpatialV2Stage2Model) -> None:
     """Freeze all base Qwen3.5 vision encoder/merger weights while preserving trainable Vision LoRA adapters."""
     s2_model.freeze_qwen_vision = True
@@ -656,14 +701,37 @@ class SpatialV2NavPolicy(nn.Module):
             )
         if not isinstance(s2_model.nav_action_head, FactorizedNavActionHead):
             raise RuntimeError("SpatialV2NavPolicy requires an attached FactorizedNavActionHead on s2_model.")
+        if bool(getattr(cfg, "stop_uses_polar_cond", False)):
+            raise ValueError(
+                "Spatial-V2 FactorizedNavActionHead computes stop_head(h) from the unconditioned hidden state; "
+                "stop_uses_polar_cond=True cannot be honoured"
+            )
+        validate_stop_decision_config(cfg)
+        if bool(cfg.use_rem_dist_head) != has_rem_dist_head(s2_model):
+            raise RuntimeError(
+                f"use_rem_dist_head={cfg.use_rem_dist_head} but nav_action_head.rem_dist_head is "
+                f"{'present' if has_rem_dist_head(s2_model) else 'absent'}"
+            )
         self.cfg = cfg
         self.s2 = s2_model
         self.tokenizer = tokenizer
+        self._rem_dist_buf: Optional[torch.Tensor] = None
+        if has_rem_dist_head(s2_model):
+            # `h` (post out_norm, [B, 1, d]) is computed inside FactorizedNavActionHead.forward; the hook runs the
+            # rem-dist MLP there, while the root FSDP2 group's parameters are unsharded.
+            s2_model.nav_action_head.out_norm.register_forward_hook(self._capture_rem_dist)
         self.s2.enforce_gated_deltanet_fp32()
         # Preserve parameters already frozen by Spatial-V2 (e.g. frozen base Qwen ViT, Arm C stem, LoRA bases)
         self._initial_frozen_param_names: frozenset[str] = frozenset(
             name for name, p in self.s2.named_parameters() if not p.requires_grad
         )
+
+    def _capture_rem_dist(self, module: nn.Module, inputs: Any, output: torch.Tensor) -> None:
+        _ = module, inputs
+        h = output.squeeze(1) if output.ndim == 3 else output
+        head = self.s2.nav_action_head
+        assert isinstance(head, FactorizedNavActionHead) and head.rem_dist_head is not None
+        self._rem_dist_buf = head.rem_dist_head(h).squeeze(-1)
 
     @property
     def lm(self) -> nn.Module:
@@ -718,6 +786,11 @@ class SpatialV2NavPolicy(nn.Module):
         eff_cfg.nav_head_trained = bool(getattr(s2_model, "trained_subsystems", {}).get("vla", False)) and (
             not attached_new
         )
+        validate_stop_decision_config(eff_cfg)
+        if eff_cfg.use_rem_dist_head:
+            attach_rem_dist_head(s2_model)
+        elif has_rem_dist_head(s2_model):
+            eff_cfg.use_rem_dist_head = True  # the sealed bundle already carries a trained rem-dist head
 
         # Configure serving early-exit layer & fast DeltaNet backend
         if eff_cfg.action_exit_layer is not None:
@@ -763,6 +836,8 @@ class SpatialV2NavPolicy(nn.Module):
             gradient_checkpointing=False,
         )
         s2_model.enforce_gated_deltanet_fp32()
+        if any(k.startswith(REM_DIST_HEAD_PREFIX) for k in state_dict.keys()):
+            attach_rem_dist_head(s2_model)
         s2_model.load_state_dict(state_dict, strict=True)
         s2_model.optimizer_steps = int(s2_cfg_dict.get("optimizer_steps", 0))
         if isinstance(s2_cfg_dict.get("trained_subsystems"), dict):
@@ -871,6 +946,18 @@ class SpatialV2NavPolicy(nn.Module):
             )
 
         cfg.nav_head_trained = bool(nav_head_trained)
+
+        # v4 rem-dist head: the weights decide; a bridge config that disagrees with them fails closed.
+        weights_have_rem = has_rem_dist_head(s2_model)
+        if not has_nav_head_weights and cfg.use_rem_dist_head:
+            attach_rem_dist_head(s2_model)  # unit-test-only untrained head
+            weights_have_rem = True
+        if bridge_cfg_path.is_file() and "use_rem_dist_head" in raw_bcfg and bool(raw_bcfg["use_rem_dist_head"]) != weights_have_rem:
+            raise RuntimeError(
+                f"Spatial-V2 bundle {bdir}: nav_bridge_config use_rem_dist_head={raw_bcfg['use_rem_dist_head']} "
+                f"but weights {'carry' if weights_have_rem else 'lack'} nav_action_head.rem_dist_head.*"
+            )
+        cfg.use_rem_dist_head = bool(weights_have_rem)
 
         # Sync stop_threshold if model_config.json was updated by calibrate_and_overfit_v3.py
         if not bridge_cfg_path.is_file():
@@ -1113,6 +1200,9 @@ class SpatialV2NavPolicy(nn.Module):
         aux_polar_weight: Optional[float] = None,
         action_class_weights: Optional[torch.Tensor] = None,
         return_s2_out: bool = False,
+        stop_target: Optional[torch.Tensor] = None,
+        rem_dist_gt: Optional[torch.Tensor] = None,
+        rem_dist_valid: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         """Single-checkpoint forward pass over causal `[B, K, 3, H, W]` RGB history + instruction text.
 
@@ -1151,6 +1241,7 @@ class SpatialV2NavPolicy(nn.Module):
         # 3. Single-checkpoint end-to-end forward through Qwen3.5 + Arm C + QMG + SE(3) slots + FactorizedNavActionHead
         # IMPORTANT: call `self.s2(...)` (NEVER `self.s2.forward(...)`) so FSDP2 root pre-forward unshard hooks fire!
         eff_exit = None if self.training else self.cfg.action_exit_layer
+        self._rem_dist_buf = None
         s2_out = self.s2(
             rgb_qwen=rgb_qwen,
             rgb_da3=rgb_da3,
@@ -1175,6 +1266,10 @@ class SpatialV2NavPolicy(nn.Module):
         nav_polar_s2 = dist_out.nav_polar_subgoal.float()   # [B, 3] [sin, cos, log1p(r)]
         aux_polar = s2_to_nav_dataset_polar(nav_polar_s2)   # [B, 3] [log1p(r), sin, cos]
         stop_logit, move_logits = decompose_factorized_nav_logits(nav_logits)
+        rem_dist_log = self._rem_dist_buf.float() if self._rem_dist_buf is not None else None
+        self._rem_dist_buf = None
+        if self.cfg.use_rem_dist_head and rem_dist_log is None:
+            raise RuntimeError("use_rem_dist_head=True but the rem-dist hook produced no output")
 
         result: Dict[str, object] = {
             "action_logits": nav_logits,
@@ -1182,6 +1277,8 @@ class SpatialV2NavPolicy(nn.Module):
             "stop_logit": stop_logit,
             "move_logits": move_logits,
             "aux_polar": aux_polar,
+            "pred_rem_dist_log": rem_dist_log,
+            "pred_rem_dist_m": rem_dist_log_to_m(rem_dist_log) if rem_dist_log is not None else None,
             "nav_polar_subgoal": nav_polar_s2,
             "text_len": int(input_ids.shape[1]),
             "aligned_history_len": int(aligned_rgb.shape[1]),
@@ -1192,22 +1289,41 @@ class SpatialV2NavPolicy(nn.Module):
         # 4. Compute exact factorized navigation loss + masked auxiliary polar subgoal loss
         if action_gt is not None:
             action_gt_dev = action_gt.to(device=device, dtype=torch.long)
-            per_sample_nll = F.nll_loss(nav_logits, action_gt_dev, reduction="none")
-            if action_class_weights is not None:
-                w_dev = action_class_weights.to(device=device, dtype=torch.float32)
-                action_loss = (per_sample_nll * w_dev[action_gt_dev]).mean()
-            else:
-                action_loss = per_sample_nll.mean()
+            stop_eps = float(self.cfg.stop_label_smoothing)
+            v4_stop = float(self.cfg.stop_radius_m) > 0.0 or stop_eps > 0.0
+            if not v4_stop:
+                # v3: exact factorized NLL on the joint log-probabilities
+                per_sample_nll = F.nll_loss(nav_logits, action_gt_dev, reduction="none")
+                if action_class_weights is not None:
+                    w_dev = action_class_weights.to(device=device, dtype=torch.float32)
+                    action_loss = (per_sample_nll * w_dev[action_gt_dev]).mean()
+                else:
+                    action_loss = per_sample_nll.mean()
 
-            # Diagnostic decomposition matching N1_v3 logs
-            with torch.no_grad():
+                # Diagnostic decomposition matching N1_v3 logs
+                with torch.no_grad():
+                    is_stop_gt = (action_gt_dev == 0).float()
+                    stop_loss = F.binary_cross_entropy_with_logits(stop_logit.detach(), is_stop_gt)
+                    non_stop = action_gt_dev != 0
+                    if bool(non_stop.any().item()):
+                        move_loss = F.nll_loss(move_logits[non_stop].detach(), action_gt_dev[non_stop] - 1)
+                    else:
+                        move_loss = torch.zeros((), device=device, dtype=torch.float32)
+            else:
+                # v4: (soft, label-smoothed) STOP BCE + 3-way move NLL on every non-terminal frame (exact expert move
+                # labels are kept on soft-STOP frames within stop_radius_m).
+                if action_class_weights is not None:
+                    raise ValueError("action_class_weights are not supported with the v4 STOP loss")
                 is_stop_gt = (action_gt_dev == 0).float()
-                stop_loss = F.binary_cross_entropy_with_logits(stop_logit.detach(), is_stop_gt)
+                if stop_target is not None and float(self.cfg.stop_radius_m) > 0.0:
+                    is_stop_gt = stop_target.to(device=device, dtype=torch.float32)
+                stop_loss = smoothed_stop_bce(stop_logit, is_stop_gt, stop_eps)
                 non_stop = action_gt_dev != 0
                 if bool(non_stop.any().item()):
-                    move_loss = F.nll_loss(move_logits[non_stop].detach(), action_gt_dev[non_stop] - 1)
+                    move_loss = F.nll_loss(move_logits[non_stop], action_gt_dev[non_stop] - 1)
                 else:
                     move_loss = torch.zeros((), device=device, dtype=torch.float32)
+                action_loss = stop_loss + move_loss
 
             w_polar = self.cfg.aux_polar_weight if aux_polar_weight is None else float(aux_polar_weight)
             if self.cfg.use_aux_polar and aux_polar_gt is not None and w_polar > 0.0:
@@ -1228,11 +1344,19 @@ class SpatialV2NavPolicy(nn.Module):
                 polar_loss = torch.zeros((), device=device, dtype=torch.float32)
                 total_loss = action_loss
 
+            w_rem = float(self.cfg.rem_dist_weight)
+            if rem_dist_log is not None and rem_dist_gt is not None and w_rem > 0.0:
+                rem_loss = masked_rem_dist_loss(rem_dist_log, rem_dist_gt, rem_dist_valid)
+                total_loss = total_loss + w_rem * rem_loss
+            else:
+                rem_loss = torch.zeros((), device=device, dtype=torch.float32)
+
             result["loss"] = total_loss
             result["action_loss"] = action_loss
             result["stop_loss"] = stop_loss
             result["move_loss"] = move_loss
             result["polar_loss"] = polar_loss
+            result["rem_dist_loss"] = rem_loss
 
         return result
 
@@ -1274,6 +1398,8 @@ class SpatialV2NavPolicy(nn.Module):
         move_logits_0 = out["move_logits"].float()[0] # type: ignore[index]
 
         stop_prob = float(torch.sigmoid(stop_logit_0).item())
+        rem_m_t = out.get("pred_rem_dist_m")
+        pred_rem_dist_m = float(rem_m_t.float()[0].item()) if rem_m_t is not None else None  # type: ignore[union-attr]
         move_probs = F.softmax(move_logits_0, dim=-1)
         probs = torch.cat(
             [torch.tensor([stop_prob], device=move_probs.device, dtype=torch.float32), (1.0 - stop_prob) * move_probs],
@@ -1282,7 +1408,13 @@ class SpatialV2NavPolicy(nn.Module):
         if temperature > 0.0:
             action_id = int(torch.multinomial(F.softmax(nav_logits / temperature, dim=-1), num_samples=1).item())
         else:
-            if stop_prob >= float(self.cfg.stop_threshold):
+            if decide_stop(
+                stop_prob,
+                pred_rem_dist_m,
+                str(self.cfg.stop_decision_mode),
+                float(self.cfg.stop_threshold),
+                float(self.cfg.stop_rem_dist_m),
+            ):
                 action_id = 0
             else:
                 action_id = 1 + int(torch.argmax(move_logits_0).item())
@@ -1295,6 +1427,7 @@ class SpatialV2NavPolicy(nn.Module):
             "action_probs": probs.cpu().tolist(),
             "action_logits": nav_logits.cpu().tolist(),
             "aux_polar": polar_list,
+            "pred_rem_dist_m": pred_rem_dist_m,
             "history_len": k_valid,
         }
 

@@ -198,6 +198,44 @@ def compute_aux_polar_subgoal(
     return np.array([math.log1p(max(r_m, 0.0)), sin_y, cos_y], dtype=np.float32), 1.0
 
 
+def compute_remaining_path_m(positions: Optional[np.ndarray], actions: Optional[np.ndarray] = None) -> Tuple[np.ndarray, float]:
+    """Exact cumulative remaining GT path length `rem[t]` (metres) from saved per-step `positions`.
+
+    `rem[-1] = 0` and `rem[t] = rem[t + 1] + ||positions[t + 1] - positions[t]||_2`. Returns `(rem, valid)` where
+    `valid = 1.0` only for a clean GT trajectory (finite `[T, 3]` positions whose last action is STOP when `actions`
+    is given); otherwise `rem` is all zeros and `valid = 0.0` (e.g. wall-recovery shards without `positions`).
+    """
+    if positions is None:
+        n = 0 if actions is None else int(len(actions))
+        return np.zeros((n,), dtype=np.float32), 0.0
+    pos = np.asarray(positions, dtype=np.float64)
+    n = int(pos.shape[0])
+    if pos.ndim != 2 or n == 0 or not np.all(np.isfinite(pos)):
+        return np.zeros((n,), dtype=np.float32), 0.0
+    if actions is not None and (len(actions) != n or int(actions[-1]) != ACTION_TO_ID["stop"]):
+        return np.zeros((n,), dtype=np.float32), 0.0
+    seg = np.linalg.norm(np.diff(pos, axis=0), axis=1) if n > 1 else np.zeros((0,), dtype=np.float64)
+    rem = np.zeros((n,), dtype=np.float64)
+    for t in range(n - 2, -1, -1):
+        rem[t] = rem[t + 1] + float(seg[t])
+    return rem.astype(np.float32), 1.0
+
+
+def soft_stop_targets(
+    actions: np.ndarray,
+    rem_dist_m: np.ndarray,
+    rem_valid: float,
+    stop_radius_m: float,
+    is_recovery: bool,
+) -> np.ndarray:
+    """Binary STOP targets: exact terminal STOP OR (clean GT, `stop_radius_m > 0`, `rem_dist_m <= stop_radius_m`)."""
+    acts = np.asarray(actions, dtype=np.int64)
+    tgt = acts == ACTION_TO_ID["stop"]
+    if (not is_recovery) and float(stop_radius_m) > 0.0 and float(rem_valid) > 0.0 and len(rem_dist_m) == len(acts):
+        tgt = tgt | (np.asarray(rem_dist_m, dtype=np.float64) <= float(stop_radius_m))
+    return tgt.astype(np.float32)
+
+
 def encode_rgb_jpeg(rgb: np.ndarray, image_size: int = 256, quality: int = 90) -> bytes:
     img = Image.fromarray(rgb)
     if img.size != (image_size, image_size):
@@ -383,6 +421,12 @@ def _load_episode_npz(path: Path) -> Dict[str, np.ndarray]:
         return {k: z[k] for k in z.files}
 
 
+def _load_episode_npz_keys(path: Path, keys: Sequence[str]) -> Dict[str, np.ndarray]:
+    """Read only the named arrays (zip members) of one episode shard; absent keys are skipped."""
+    with np.load(path, allow_pickle=False) as z:
+        return {k: z[k] for k in keys if k in z.files}
+
+
 def _build_torch_datasets():
     import torch
     from torch.utils.data import Dataset
@@ -405,6 +449,7 @@ def _build_torch_datasets():
             blocked_scenes: Optional[Sequence[str]] = None,
             extra_shard_dirs: Optional[Sequence[str | Path]] = None,
             load_action_labels: bool = False,
+            stop_radius_m: float = 0.0,
         ) -> None:
             self.shard_dir = Path(shard_dir)
             self.index_path = self.shard_dir / "index.json"
@@ -414,6 +459,10 @@ def _build_torch_datasets():
             self.history_frames = int(history_frames)
             self.image_size = int(image_size)
             self.history_mode = str(history_mode)
+            # v3 default 0.0: STOP target == exact terminal STOP. v4 (1.0): soft STOP on clean GT frames <= 1 m from the end.
+            self.stop_radius_m = float(stop_radius_m)
+            if self.stop_radius_m < 0.0 or not math.isfinite(self.stop_radius_m):
+                raise ValueError(f"stop_radius_m must be a finite value >= 0, got {stop_radius_m}")
 
             allowed_set = {s.casefold() for s in allowed_scenes} if allowed_scenes is not None else None
             blocked_set = {s.casefold() for s in blocked_scenes} if blocked_scenes is not None else set()
@@ -422,6 +471,9 @@ def _build_torch_datasets():
             self.samples: List[Tuple[int, int]] = []
             self.sample_actions: List[int] = []
             self.sample_is_recovery: List[bool] = []
+            # STOP-bucket membership (`stop_target == 1.0`) for the balanced sampler; filled whenever labels are loaded.
+            self.sample_stop_flags: List[bool] = []
+            need_labels = bool(load_action_labels or self.stop_radius_m > 0.0)
 
             sources: List[Tuple[Path, dict, bool]] = [(self.shard_dir, self.index, False)]
             if extra_shard_dirs:
@@ -445,16 +497,23 @@ def _build_torch_datasets():
                     ep_local_idx = len(self.episodes)
                     self.episodes.append(ep_rec)
 
-                    if is_rec or load_action_labels:
-                        data = _load_episode_npz(Path(ep_rec["_shard_abspath"]))
+                    if is_rec or need_labels:
+                        data = _load_episode_npz_keys(
+                            Path(ep_rec["_shard_abspath"]), ("actions", "train_mask", "positions")
+                        )
                         acts = data["actions"]
                         tmask = data["train_mask"] if "train_mask" in data else np.ones((len(acts),), dtype=np.bool_)
+                        rem_m, rem_ok = compute_remaining_path_m(
+                            None if is_rec else data.get("positions"), acts
+                        )
+                        stop_t = soft_stop_targets(acts, rem_m, rem_ok, self.stop_radius_m, bool(is_rec))
                         for t in range(len(acts)):
                             if not bool(tmask[t]):
                                 continue
                             self.samples.append((ep_local_idx, t))
                             self.sample_actions.append(int(acts[t]))
                             self.sample_is_recovery.append(bool(is_rec))
+                            self.sample_stop_flags.append(bool(stop_t[t] > 0.5))
                             if max_samples is not None and len(self.samples) >= int(max_samples):
                                 break
                     else:
@@ -500,6 +559,17 @@ def _build_torch_datasets():
             offsets = data["jpeg_offsets"]
             k_valid = len(hist_idxs)
 
+            is_rec = bool(ep.get("_is_recovery", False))
+            acts_all = data["actions"]
+            if "_rem_dist_m" not in data:
+                rem_all, rem_ok = compute_remaining_path_m(None if is_rec else data.get("positions"), acts_all)
+                data["_rem_dist_m"] = rem_all
+                data["_rem_valid"] = np.asarray(rem_ok, dtype=np.float32)
+                data["_stop_target"] = soft_stop_targets(acts_all, rem_all, rem_ok, self.stop_radius_m, is_rec)
+            rem_t = float(data["_rem_dist_m"][step_t]) if len(data["_rem_dist_m"]) > step_t else 0.0
+            rem_valid_t = float(data["_rem_valid"])
+            stop_target_t = float(data["_stop_target"][step_t])
+
             rgb_hist = np.zeros((self.history_frames, self.image_size, self.image_size, 3), dtype=np.uint8)
             proprio_hist = np.zeros((self.history_frames, PROPRIO_DIM), dtype=np.float32)
             frame_mask = np.zeros((self.history_frames,), dtype=np.bool_)
@@ -519,6 +589,10 @@ def _build_torch_datasets():
                 "action_gt": torch.tensor(int(data["actions"][step_t]), dtype=torch.long),
                 "aux_polar_gt": torch.from_numpy(data["aux_polar"][step_t].astype(np.float32)),
                 "polar_valid": torch.tensor(float(data["polar_valid"][step_t]), dtype=torch.float32),
+                "rem_dist_gt": torch.tensor(math.log1p(max(rem_t, 0.0)), dtype=torch.float32),
+                "rem_dist_m": torch.tensor(rem_t, dtype=torch.float32),
+                "rem_dist_valid": torch.tensor(rem_valid_t, dtype=torch.float32),
+                "stop_target": torch.tensor(stop_target_t, dtype=torch.float32),
                 "episode_id": str(ep["episode_id"]),
                 "scene": str(ep["scene"]),
                 "step_idx": int(step_t),
@@ -549,6 +623,7 @@ def _build_torch_datasets():
             act = int(idx % NUM_ACTIONS)
             yaw = float(rng.uniform(-math.pi, math.pi))
             r = 0.0 if act == 0 else float(rng.uniform(0.25, 2.0))
+            rem_m = 0.0 if act == 0 else float(r + 0.25 * (idx % 7))
             return {
                 "rgb_history": torch.from_numpy(rgb),
                 "frame_mask": torch.from_numpy(mask),
@@ -557,11 +632,20 @@ def _build_torch_datasets():
                 "action_gt": torch.tensor(act, dtype=torch.long),
                 "aux_polar_gt": torch.tensor([math.log1p(r), math.sin(yaw), math.cos(yaw)], dtype=torch.float32),
                 "polar_valid": torch.tensor(1.0, dtype=torch.float32),
+                "rem_dist_gt": torch.tensor(math.log1p(rem_m), dtype=torch.float32),
+                "rem_dist_m": torch.tensor(rem_m, dtype=torch.float32),
+                "rem_dist_valid": torch.tensor(1.0, dtype=torch.float32),
+                "stop_target": torch.tensor(1.0 if act == 0 else 0.0, dtype=torch.float32),
                 "episode_id": f"syn_{idx}",
                 "scene": "synthetic_scene",
                 "step_idx": int(k_valid - 1),
                 "valid_frames": int(k_valid),
             }
+
+    def _v4_field(b: Dict[str, object], key: str) -> "torch.Tensor":
+        # Items from pre-v4 datasets carry no remaining-distance fields: zero targets with valid = 0 (masked out).
+        val = b.get(key)
+        return val if val is not None else torch.tensor(0.0, dtype=torch.float32)  # type: ignore[return-value]
 
     def nav_collate_fn(batch: List[Dict[str, object]]) -> Dict[str, object]:
         return {
@@ -572,6 +656,16 @@ def _build_torch_datasets():
             "action_gt": torch.stack([b["action_gt"] for b in batch], dim=0),
             "aux_polar_gt": torch.stack([b["aux_polar_gt"] for b in batch], dim=0),
             "polar_valid": torch.stack([b["polar_valid"] for b in batch], dim=0),
+            "rem_dist_gt": torch.stack([_v4_field(b, "rem_dist_gt") for b in batch], dim=0),
+            "rem_dist_m": torch.stack([_v4_field(b, "rem_dist_m") for b in batch], dim=0),
+            "rem_dist_valid": torch.stack([_v4_field(b, "rem_dist_valid") for b in batch], dim=0),
+            "stop_target": torch.stack(
+                [
+                    b["stop_target"] if "stop_target" in b else (b["action_gt"] == 0).to(torch.float32)
+                    for b in batch
+                ],
+                dim=0,
+            ),
             "episode_ids": [str(b["episode_id"]) for b in batch],
             "scenes": [str(b["scene"]) for b in batch],
             "step_indices": [int(b["step_idx"]) for b in batch],

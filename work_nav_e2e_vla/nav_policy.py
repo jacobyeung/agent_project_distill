@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import math
+import os
 import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -280,11 +281,97 @@ class NavPolicyConfig:
     stop_threshold: float = 0.5
     tiny: bool = False
     requires_teacher_files: bool = False
+    # ---- Nav VLA v4 STOP-recipe fields. Defaults reproduce v3 exactly, so bundles without these keys cold-load as v3.
+    # v4: False -> `stop_head` reads `h`, not the polar-conditioned `h_dec` (breaks the r=0 sentinel shortcut);
+    # `move_head` keeps `h_dec`.
+    stop_uses_polar_cond: bool = True
+    # v4: True -> small MLP `rem_dist_head(h)` regresses log1p(remaining GT path metres) (SmoothL1, masked by validity).
+    use_rem_dist_head: bool = False
+    rem_dist_weight: float = 0.5
+    # v4: 0.05 -> binary STOP targets smoothed to [eps, 1 - eps].
+    stop_label_smoothing: float = 0.0
+    # v4: 1.0 -> soft STOP targets on clean GT frames whose remaining path is <= stop_radius_m (provenance + loss switch).
+    stop_radius_m: float = 0.0
+    # Inference STOP rule: "prob" (p_stop >= stop_threshold, v3), "rem_dist" (pred_rem_dist_m <= stop_rem_dist_m),
+    # or "prob_or_rem_dist" (either).
+    stop_decision_mode: str = "prob"
+    stop_rem_dist_m: float = 1.0
     # Set automatically from loaded LM config
     lm_hidden_size: int = 4096
     vision_patch_size: int = 16
     vision_temporal_patch_size: int = 2
     vision_spatial_merge_size: int = 2
+
+
+STOP_DECISION_MODES: Tuple[str, ...] = ("prob", "rem_dist", "prob_or_rem_dist")
+
+
+def validate_stop_decision_config(cfg: Any) -> None:
+    """Fail closed on inconsistent v4 STOP settings (shared by `NavPolicyConfig` and `SpatialV2NavConfig`)."""
+    mode = str(getattr(cfg, "stop_decision_mode", "prob"))
+    if mode not in STOP_DECISION_MODES:
+        raise ValueError(f"stop_decision_mode must be one of {STOP_DECISION_MODES}, got {mode!r}")
+    if mode != "prob" and not bool(getattr(cfg, "use_rem_dist_head", False)):
+        raise ValueError(f"stop_decision_mode={mode!r} requires use_rem_dist_head=True")
+    eps = float(getattr(cfg, "stop_label_smoothing", 0.0))
+    if not (0.0 <= eps < 0.5):
+        raise ValueError(f"stop_label_smoothing must be in [0, 0.5), got {eps}")
+    if float(getattr(cfg, "stop_radius_m", 0.0)) < 0.0:
+        raise ValueError("stop_radius_m must be >= 0")
+    if float(getattr(cfg, "rem_dist_weight", 0.0)) < 0.0:
+        raise ValueError("rem_dist_weight must be >= 0")
+
+
+def rem_dist_log_to_m(pred_log: torch.Tensor) -> torch.Tensor:
+    """`expm1(max(pred_log, 0))`: predicted remaining path metres from the log1p-space regression output."""
+    return torch.expm1(pred_log.float().clamp(min=0.0))
+
+
+def smoothed_stop_bce(stop_logit: torch.Tensor, stop_target: torch.Tensor, eps: float) -> torch.Tensor:
+    """BCE-with-logits against binary STOP targets smoothed to `[eps, 1 - eps]` (eps = 0 is plain BCE)."""
+    tgt = stop_target.to(device=stop_logit.device, dtype=torch.float32)
+    if eps > 0.0:
+        tgt = tgt * (1.0 - 2.0 * float(eps)) + float(eps)
+    return F.binary_cross_entropy_with_logits(stop_logit.float(), tgt)
+
+
+def masked_rem_dist_loss(
+    pred_log: torch.Tensor,
+    rem_dist_gt: torch.Tensor,
+    rem_dist_valid: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """SmoothL1 on log1p(remaining metres), averaged over valid (clean GT) frames only."""
+    gt = rem_dist_gt.to(device=pred_log.device, dtype=torch.float32)
+    per = F.smooth_l1_loss(pred_log.float(), gt, reduction="none", beta=1.0)
+    if rem_dist_valid is None:
+        return per.mean()
+    v = rem_dist_valid.to(device=pred_log.device, dtype=torch.float32)
+    return (per * v).sum() / v.sum().clamp(min=1.0)
+
+
+def decide_stop(
+    stop_prob: float,
+    pred_rem_dist_m: Optional[float],
+    mode: str,
+    stop_threshold: float,
+    stop_rem_dist_m: float,
+) -> bool:
+    """Greedy STOP rule. `stop_threshold = inf` (trace mode) suppresses STOP in every mode."""
+    if math.isinf(float(stop_threshold)) and float(stop_threshold) > 0:
+        return False
+    by_prob = float(stop_prob) >= float(stop_threshold)
+    by_rem = pred_rem_dist_m is not None and float(pred_rem_dist_m) <= float(stop_rem_dist_m)
+    if mode == "prob":
+        return by_prob
+    if mode == "rem_dist":
+        if pred_rem_dist_m is None:
+            raise ValueError("stop_decision_mode='rem_dist' needs a rem_dist_head prediction")
+        return by_rem
+    if mode == "prob_or_rem_dist":
+        if pred_rem_dist_m is None:
+            raise ValueError("stop_decision_mode='prob_or_rem_dist' needs a rem_dist_head prediction")
+        return by_prob or by_rem
+    raise ValueError(f"Unknown stop_decision_mode {mode!r}")
 
 
 class NavActionHead(nn.Module):
@@ -309,9 +396,13 @@ class NavActionHead(nn.Module):
         detach_backbone: bool = False,
         factorized_stop_head: bool = False,
         subgoal_cond_move: bool = False,
+        stop_uses_polar_cond: bool = True,
+        use_rem_dist_head: bool = False,
     ) -> None:
         super().__init__()
         self.tap_layers = tuple(int(x) for x in tap_layers)
+        self.stop_uses_polar_cond = bool(stop_uses_polar_cond)
+        self.use_rem_dist_head = bool(use_rem_dist_head)
         self.d_model = int(d_model)
         self.use_aux_polar = bool(use_aux_polar)
         self.detach_backbone = bool(detach_backbone)
@@ -361,6 +452,16 @@ class NavActionHead(nn.Module):
             self.stop_head = None
             self.move_head = None
 
+        # v4 only. Built LAST so every v3 module keeps its exact parameter init and state-dict key set.
+        if self.use_rem_dist_head:
+            self.rem_dist_head: Optional[nn.Module] = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.SiLU(),
+                nn.Linear(d_model // 2, 1),
+            )
+        else:
+            self.rem_dist_head = None
+
     def forward(
         self,
         backbone_taps: Dict[int, torch.Tensor],
@@ -399,9 +500,13 @@ class NavActionHead(nn.Module):
         if self.polar_cond_mlp is not None and self.polar_cond_gate is not None and aux_polar is not None:
             h_dec = h + self.polar_cond_gate.to(h.dtype) * self.polar_cond_mlp(aux_polar.to(h.dtype))
 
+        rem_dist_log = self.rem_dist_head(h).squeeze(-1) if self.rem_dist_head is not None else None
+
         if self.factorized_stop_head:
             assert self.stop_head is not None and self.move_head is not None
-            stop_logit = self.stop_head(h_dec).squeeze(-1)  # [B]
+            # v3: STOP reads the polar-conditioned h_dec; v4 (stop_uses_polar_cond=False): STOP reads h directly.
+            stop_in = h_dec if self.stop_uses_polar_cond else h
+            stop_logit = self.stop_head(stop_in).squeeze(-1)  # [B]
             move_logits = self.move_head(h_dec)  # [B, 3]
             log_p_stop = F.logsigmoid(stop_logit.float()).unsqueeze(-1)
             log_p_not_stop = F.logsigmoid(-stop_logit.float()).unsqueeze(-1)
@@ -412,6 +517,7 @@ class NavActionHead(nn.Module):
                 "stop_logit": stop_logit,
                 "move_logits": move_logits,
                 "aux_polar": aux_polar,
+                "rem_dist_log": rem_dist_log,
                 "nav_hidden": h,
             }
 
@@ -422,6 +528,7 @@ class NavActionHead(nn.Module):
             "stop_logit": None,
             "move_logits": None,
             "aux_polar": aux_polar,
+            "rem_dist_log": rem_dist_log,
             "nav_hidden": h,
         }
 
@@ -501,7 +608,10 @@ class Qwen35NavPolicy(nn.Module):
             detach_backbone=cfg.detach_backbone,
             factorized_stop_head=cfg.factorized_stop_head,
             subgoal_cond_move=cfg.subgoal_cond_move,
+            stop_uses_polar_cond=getattr(cfg, "stop_uses_polar_cond", True),
+            use_rem_dist_head=getattr(cfg, "use_rem_dist_head", False),
         )
+        validate_stop_decision_config(cfg)
         self.enforce_gated_deltanet_fp32()
 
     @classmethod
@@ -814,6 +924,9 @@ class Qwen35NavPolicy(nn.Module):
         action_class_weights: Optional[torch.Tensor] = None,
         return_taps: bool = False,
         precomputed_vis_embeds: Optional[torch.Tensor] = None,
+        stop_target: Optional[torch.Tensor] = None,
+        rem_dist_gt: Optional[torch.Tensor] = None,
+        rem_dist_valid: Optional[torch.Tensor] = None,
     ) -> Dict[str, object]:
         """Forward pass with strict temporal causality over `[B, K, 3, H, W]` RGB history.
 
@@ -913,6 +1026,7 @@ class Qwen35NavPolicy(nn.Module):
         stop_logit = head_out.get("stop_logit")
         move_logits = head_out.get("move_logits")
         aux_polar = head_out["aux_polar"]
+        rem_dist_log = head_out.get("rem_dist_log")
         assert action_logits is not None
 
         result: Dict[str, object] = {
@@ -920,6 +1034,8 @@ class Qwen35NavPolicy(nn.Module):
             "stop_logit": stop_logit,
             "move_logits": move_logits,
             "aux_polar": aux_polar,
+            "pred_rem_dist_log": rem_dist_log,
+            "pred_rem_dist_m": rem_dist_log_to_m(rem_dist_log) if rem_dist_log is not None else None,
             "text_len": int(text_ids.shape[1]),
             "tok_per_frame": int(tok_per_frame),
         }
@@ -932,7 +1048,12 @@ class Qwen35NavPolicy(nn.Module):
             if self.cfg.factorized_stop_head:
                 assert stop_logit is not None and move_logits is not None
                 is_stop_gt = (action_gt_dev == 0).float()
-                stop_loss = F.binary_cross_entropy_with_logits(stop_logit.float(), is_stop_gt)
+                # v4 soft STOP targets apply only when the recipe enables them (stop_radius_m > 0); v3 keeps exact labels.
+                if stop_target is not None and float(getattr(self.cfg, "stop_radius_m", 0.0)) > 0.0:
+                    is_stop_gt = stop_target.to(device=device, dtype=torch.float32)
+                stop_loss = smoothed_stop_bce(
+                    stop_logit, is_stop_gt, float(getattr(self.cfg, "stop_label_smoothing", 0.0))
+                )
                 non_stop = action_gt_dev != 0
                 if bool(non_stop.any().item()):
                     move_loss = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1)
@@ -971,9 +1092,16 @@ class Qwen35NavPolicy(nn.Module):
             else:
                 polar_loss = torch.zeros((), device=device, dtype=torch.float32)
                 total_loss = action_loss
+            w_rem = float(getattr(self.cfg, "rem_dist_weight", 0.0))
+            if rem_dist_log is not None and rem_dist_gt is not None and w_rem > 0.0:
+                rem_loss = masked_rem_dist_loss(rem_dist_log, rem_dist_gt, rem_dist_valid)
+                total_loss = total_loss + w_rem * rem_loss
+            else:
+                rem_loss = torch.zeros((), device=device, dtype=torch.float32)
             result["loss"] = total_loss
             result["action_loss"] = action_loss
             result["polar_loss"] = polar_loss
+            result["rem_dist_loss"] = rem_loss
 
         return result
 
@@ -1032,6 +1160,10 @@ class Qwen35NavPolicy(nn.Module):
             precomputed_vis_embeds=vis_hist,
         )
         logits = out["action_logits"].float()[0]  # type: ignore[index]
+        rem_m_t = out.get("pred_rem_dist_m")
+        pred_rem_dist_m = float(rem_m_t.float()[0].item()) if rem_m_t is not None else None  # type: ignore[union-attr]
+        decision_mode = str(getattr(self.cfg, "stop_decision_mode", "prob"))
+        stop_rem_dist_m = float(getattr(self.cfg, "stop_rem_dist_m", 1.0))
         if self.cfg.factorized_stop_head and out.get("stop_logit") is not None and out.get("move_logits") is not None:
             stop_prob = float(torch.sigmoid(out["stop_logit"].float()[0]).item())  # type: ignore[union-attr]
             move_logits_0 = out["move_logits"].float()[0]  # type: ignore[union-attr]
@@ -1043,7 +1175,7 @@ class Qwen35NavPolicy(nn.Module):
             if temperature > 0.0:
                 action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
             else:
-                if stop_prob >= float(self.cfg.stop_threshold):
+                if decide_stop(stop_prob, pred_rem_dist_m, decision_mode, float(self.cfg.stop_threshold), stop_rem_dist_m):
                     action_id = 0
                 else:
                     action_id = 1 + int(torch.argmax(move_logits_0).item())
@@ -1052,8 +1184,17 @@ class Qwen35NavPolicy(nn.Module):
             stop_prob = float(probs[0].item())
             if temperature > 0.0:
                 action_id = int(torch.multinomial(F.softmax(logits / temperature, dim=-1), num_samples=1).item())
-            else:
+            elif math.isinf(float(self.cfg.stop_threshold)):
+                action_id = 1 + int(torch.argmax(logits[1:]).item())  # STOP suppressed (trace mode)
+            elif decision_mode == "prob":
                 action_id = int(torch.argmax(logits).item())
+            else:
+                if pred_rem_dist_m is None:
+                    raise ValueError(f"stop_decision_mode={decision_mode!r} needs a rem_dist_head prediction")
+                by_rem = float(pred_rem_dist_m) <= stop_rem_dist_m
+                by_argmax = int(torch.argmax(logits).item()) == 0
+                stop_now = by_rem if decision_mode == "rem_dist" else (by_rem or by_argmax)
+                action_id = 0 if stop_now else 1 + int(torch.argmax(logits[1:]).item())
         aux_polar = out["aux_polar"]
         polar_list = aux_polar.float()[0].cpu().tolist() if aux_polar is not None else None  # type: ignore[union-attr]
         return {
@@ -1062,6 +1203,7 @@ class Qwen35NavPolicy(nn.Module):
             "action_probs": probs.cpu().tolist(),
             "action_logits": logits.cpu().tolist(),
             "aux_polar": polar_list,
+            "pred_rem_dist_m": pred_rem_dist_m,
             "history_len": k_valid,
         }
 
@@ -1088,7 +1230,9 @@ def save_nav_policy_bundle(
         state_dict[k] = t
 
     weights_path = out_path / "policy_weights.safetensors"
-    safetensors_save_file(state_dict, str(weights_path))
+    tmp_weights = out_path / "policy_weights.safetensors.tmp"
+    safetensors_save_file(state_dict, str(tmp_weights))
+    os.replace(tmp_weights, weights_path)  # atomic overwrite (re-export of best_bundle never deletes anything)
 
     # Save LM architecture config + tokenizer files for 100% offline cold reload
     policy.lm.config.save_pretrained(str(out_path / "lm_config"))

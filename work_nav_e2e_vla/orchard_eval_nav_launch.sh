@@ -45,6 +45,13 @@
 #      host Mesa, any other `gcloud storage ls` error exits 4), LP_NUM_THREADS (mesa llvmpipe threads per Habitat process;
 #      default SLURM_CPUS_PER_TASK (else nproc) / EVAL_WORKERS clamped to 1..8), READY_TIMEOUT_S (1800),
 #      RUN_ID, GCS_DST, GCS_EVAL_ASSETS, LOCAL_BUNDLE_DIR / LOCAL_HAB_ENV / LOCAL_EVAL_ASSETS (pre-staged overrides).
+#      SPLIT=train_cal_dev (calibration-only, 84 held-out train episodes): defaults SPLIT_MANIFEST to
+#      ${CODE_DIR}/manifests/r2rce_train_cal_dev_manifest.json and GCS_EVAL_ASSETS_TAR to
+#      r2rce_train_cal_dev_eval_assets.tar.zst (else r2rce_val_unseen_eval_assets.tar.zst; a bare name resolves under
+#      GCS_EVAL_ASSETS, a gs:// URI is used as given). STOP_THRESHOLD / STOP_REM_DIST_M / STOP_DECISION_MODE override the
+#      bundle's STOP rule. TRACE_STOP_CURVE=1 (SPLIT=train_cal_dev only; refused elsewhere) suppresses STOP, traces
+#      per-step p_stop / pred_rem_dist_m / goal distance / path length, and the merge writes the exact offline
+#      SR(tau)/SPL(tau) `stop_calibration_curve` into summary.json.
 # ==============================================================================
 
 set -euo pipefail
@@ -72,13 +79,37 @@ if [ -n "${ACTION_EXIT_LAYER}" ]; then
   case "${ACTION_EXIT_LAYER}" in *[!0-9]*) echo "FATAL: ACTION_EXIT_LAYER must be an integer" >&2; exit 2 ;; esac
 fi
 [ "${EVAL_WORKERS}" -ge 1 ] && [ "${EVAL_WORKERS}" -le 8 ] || { echo "FATAL: EVAL_WORKERS must be 1..8" >&2; exit 2; }
-case "${SPLIT}" in val_unseen_600_s0|rand100) ;; *) echo "FATAL: SPLIT must be val_unseen_600_s0 or rand100, got '${SPLIT}'" >&2; exit 2 ;; esac
+case "${SPLIT}" in val_unseen_600_s0|rand100|train_cal_dev) ;; *) echo "FATAL: SPLIT must be val_unseen_600_s0, rand100 or train_cal_dev, got '${SPLIT}'" >&2; exit 2 ;; esac
+STOP_THRESHOLD="${STOP_THRESHOLD:-}"
+STOP_REM_DIST_M="${STOP_REM_DIST_M:-}"
+STOP_DECISION_MODE="${STOP_DECISION_MODE:-}"
+TRACE_STOP_CURVE="${TRACE_STOP_CURVE:-0}"
+is_float() { [[ "$1" =~ ^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?$ ]]; }
+[ -z "${STOP_THRESHOLD}" ] || is_float "${STOP_THRESHOLD}" || { echo "FATAL: STOP_THRESHOLD must be a non-negative number" >&2; exit 2; }
+[ -z "${STOP_REM_DIST_M}" ] || is_float "${STOP_REM_DIST_M}" || { echo "FATAL: STOP_REM_DIST_M must be a non-negative number" >&2; exit 2; }
+case "${STOP_DECISION_MODE}" in ''|prob|rem_dist|prob_or_rem_dist) ;; *) echo "FATAL: STOP_DECISION_MODE must be prob|rem_dist|prob_or_rem_dist" >&2; exit 2 ;; esac
+case "${TRACE_STOP_CURVE}" in 0|1) ;; *) echo "FATAL: TRACE_STOP_CURVE must be 0 or 1" >&2; exit 2 ;; esac
+if [ "${TRACE_STOP_CURVE}" = "1" ]; then
+  # STOP-threshold calibration may only ever look at the calibration-only split (never val_unseen / rand100).
+  [ "${SPLIT}" = "train_cal_dev" ] || { echo "FATAL: TRACE_STOP_CURVE=1 is only allowed with SPLIT=train_cal_dev (got ${SPLIT})" >&2; exit 2; }
+  [ "${TEMPERATURE}" = "0" ] || { echo "FATAL: TRACE_STOP_CURVE=1 needs greedy decoding (TEMPERATURE=0)" >&2; exit 2; }
+fi
 case "${HABITAT_GPU_MODE}" in auto|index|cvd|scan|default|mesa) ;; *) echo "FATAL: HABITAT_GPU_MODE must be auto|index|cvd|scan|default|mesa" >&2; exit 2 ;; esac
 case "${HABITAT_EGL_SCAN_MAX}" in *[!0-9]*) echo "FATAL: HABITAT_EGL_SCAN_MAX must be a non-negative integer" >&2; exit 2 ;; esac
 case ",${HABITAT_GPU_IDS}," in ,,) ;; *,,*|*[!0-9,]*) echo "FATAL: HABITAT_GPU_IDS must be a comma list of integers >= 0" >&2; exit 2 ;; esac
 
 BUCKET="${ORCH_BUCKET:-gs://cmu-gpucloud-jjyeung}"
 GCS_EVAL_ASSETS="${GCS_EVAL_ASSETS:-${BUCKET}/nav_e2e_vla/eval_assets}"
+if [ "${SPLIT}" = "train_cal_dev" ]; then
+  GCS_EVAL_ASSETS_TAR="${GCS_EVAL_ASSETS_TAR:-r2rce_train_cal_dev_eval_assets.tar.zst}"
+else
+  GCS_EVAL_ASSETS_TAR="${GCS_EVAL_ASSETS_TAR:-r2rce_val_unseen_eval_assets.tar.zst}"
+fi
+case "${GCS_EVAL_ASSETS_TAR}" in
+  gs://*) EVAL_ASSETS_URI="${GCS_EVAL_ASSETS_TAR}" ;;
+  */*|'') echo "FATAL: GCS_EVAL_ASSETS_TAR must be a gs:// URI or a bare object name, got '${GCS_EVAL_ASSETS_TAR}'" >&2; exit 2 ;;
+  *) EVAL_ASSETS_URI="${GCS_EVAL_ASSETS}/${GCS_EVAL_ASSETS_TAR}" ;;
+esac
 GCS_BUNDLE_URI="${GCS_BUNDLE_URI:-}"
 LOCAL_BUNDLE_DIR="${LOCAL_BUNDLE_DIR:-}"
 if [ -z "${GCS_BUNDLE_URI}" ] && [ -z "${LOCAL_BUNDLE_DIR}" ]; then
@@ -120,7 +151,8 @@ else
   BUNDLE_TAG="$(basename "$(dirname "${LOCAL_BUNDLE_DIR%/}")")"
 fi
 BUNDLE_TAG="${BUNDLE_TAG%.tar.zst}"
-RUN_ID="${RUN_ID:-evalhab_${BUNDLE_TAG}_${SPLIT}_me${MAX_EPISODES}_w${EVAL_WORKERS}_j${JOB_TAG}}"
+TRACE_TAG=""; [ "${TRACE_STOP_CURVE}" = "1" ] && TRACE_TAG="_trace"
+RUN_ID="${RUN_ID:-evalhab_${BUNDLE_TAG}_${SPLIT}${TRACE_TAG}_me${MAX_EPISODES}_w${EVAL_WORKERS}_j${JOB_TAG}}"
 WORK_ROOT="${WORK_ROOT:-/tmp/a15_nav_evalhab_${JOB_TAG}}"
 CACHE_ROOT="${WORK_ROOT}/cache"
 STAGE_ROOT="${WORK_ROOT}/stage"
@@ -288,7 +320,11 @@ fetch_verified() {
 }
 
 REPO_ROOT="${CODE_ROOT:-$(dirname "${CODE_DIR}")}"
-SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_g4_split_manifest.json}"
+if [ "${SPLIT}" = "train_cal_dev" ]; then
+  SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_train_cal_dev_manifest.json}"
+else
+  SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_g4_split_manifest.json}"
+fi
 [ -f "${SPLIT_MANIFEST}" ] || { echo "FATAL: missing split manifest ${SPLIT_MANIFEST}" >&2; exit 2; }
 if [ -f "${SPLIT_MANIFEST}.sha256" ]; then
   [ "$(awk '{print $1}' "${SPLIT_MANIFEST}.sha256")" = "$(sha256sum "${SPLIT_MANIFEST}" | awk '{print $1}')" ] \
@@ -300,9 +336,9 @@ if [ -n "${LOCAL_EVAL_ASSETS:-}" ]; then
   ASSETS_DIR="${LOCAL_EVAL_ASSETS}"
 else
   ASSETS_DIR="${STAGE_ROOT}/nav_eval_assets"
-  echo "[$(date -u +%FT%TZ)] Staging eval assets ${GCS_EVAL_ASSETS}/r2rce_val_unseen_eval_assets.tar.zst"
-  fetch_verified "${GCS_EVAL_ASSETS}/r2rce_val_unseen_eval_assets.tar.zst" "${STAGE_ROOT}/dl"
-  extract_zst_tar "${STAGE_ROOT}/dl/r2rce_val_unseen_eval_assets.tar.zst" "${ASSETS_DIR}"
+  echo "[$(date -u +%FT%TZ)] Staging eval assets ${EVAL_ASSETS_URI}"
+  fetch_verified "${EVAL_ASSETS_URI}" "${STAGE_ROOT}/dl"
+  extract_zst_tar "${STAGE_ROOT}/dl/$(basename "${EVAL_ASSETS_URI}")" "${ASSETS_DIR}"
 fi
 ASSETS_DIR="$(cd "${ASSETS_DIR}" && pwd -P)"
 NAVRUN_ROOT="${ASSETS_DIR}/navrun"
@@ -791,6 +827,14 @@ fi
 EXTRA_FLAGS=()
 [ -n "${FAST_DELTANET_BACKEND}" ] && EXTRA_FLAGS+=(--fast-deltanet-backend "${FAST_DELTANET_BACKEND}")
 [ -n "${ACTION_EXIT_LAYER}" ] && EXTRA_FLAGS+=(--action-exit-layer "${ACTION_EXIT_LAYER}")
+[ -n "${STOP_THRESHOLD}" ] && EXTRA_FLAGS+=(--stop-threshold "${STOP_THRESHOLD}")
+[ -n "${STOP_REM_DIST_M}" ] && EXTRA_FLAGS+=(--stop-rem-dist-m "${STOP_REM_DIST_M}")
+[ -n "${STOP_DECISION_MODE}" ] && EXTRA_FLAGS+=(--stop-decision-mode "${STOP_DECISION_MODE}")
+MERGE_FLAGS=()
+if [ "${TRACE_STOP_CURVE}" = "1" ]; then
+  EXTRA_FLAGS+=(--trace-stop-curve)
+  MERGE_FLAGS+=(--trace-stop-curve)
+fi
 
 SHM_DIR="${SHM_DIR:-}"
 if [ -z "${SHM_DIR}" ]; then
@@ -893,6 +937,7 @@ EVAL_PIDS=()
 # 8. Fail-closed merge: completeness + zero duplicates + pooled CIs/latency
 hab_py "${CODE_DIR}/eval_nav_closed_loop.py" --merge-only --num-workers "${EVAL_WORKERS}" \
   --split-key "${SPLIT}" --split-manifest "${SPLIT_MANIFEST}" --max-episodes "${MAX_EPISODES}" \
+  ${MERGE_FLAGS[@]+"${MERGE_FLAGS[@]}"} \
   --out-dir "${OUT_DIR}" >"${LOG_DIR}/merge.out" 2>"${LOG_DIR}/merge.err" \
   || { cat "${LOG_DIR}/merge.err" >&2; echo "FATAL: merge failed" >&2; exit 8; }
 [ -f "${OUT_DIR}/summary.json" ] && [ -f "${OUT_DIR}/EVAL_COMPLETE" ] || { echo "FATAL: merge wrote no summary.json" >&2; exit 8; }

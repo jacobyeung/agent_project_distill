@@ -409,6 +409,7 @@ class BalancedQuotaStepSampler(Sampler[int]):
         recovery_mix_frac: float = 0.0,
         seed: int = 17,
         rank: int = 0,
+        sample_stop_flags: Optional[Sequence[bool]] = None,
     ) -> None:
         self.quota = [int(q) for q in quota]
         if len(self.quota) != NUM_ACTIONS or sum(self.quota) <= 0:
@@ -429,6 +430,14 @@ class BalancedQuotaStepSampler(Sampler[int]):
         self.rec_buckets: List[np.ndarray] = []
         acts_arr = np.asarray(sample_actions, dtype=np.int64)
         rec_arr = np.asarray(sample_is_recovery, dtype=np.bool_)
+        if sample_stop_flags is not None:
+            # v4: the STOP bucket holds every soft-STOP frame (stop_target == 1); those frames leave the move buckets.
+            flags = np.asarray(sample_stop_flags, dtype=np.bool_)
+            if flags.shape != acts_arr.shape:
+                raise ValueError(f"sample_stop_flags length {flags.shape} != sample_actions length {acts_arr.shape}")
+            if bool(np.any((acts_arr == 0) & ~flags)):
+                raise ValueError("every terminal STOP frame (action 0) must carry stop_flag=True")
+            acts_arr = np.where(flags, 0, acts_arr)
         for c in range(NUM_ACTIONS):
             main_idx = np.nonzero((acts_arr == c) & (~rec_arr))[0]
             rec_idx = np.nonzero((acts_arr == c) & rec_arr)[0]
@@ -463,6 +472,209 @@ class BalancedQuotaStepSampler(Sampler[int]):
             rng.shuffle(block)
             indices.extend(block)
         return iter(indices)
+
+
+VAL_NEAR_STOP_RADIUS_M = 1.0
+VAL_REM_MAE_SCALE_M = 5.0
+
+
+def binary_auroc(scores: Sequence[float], labels: Sequence[bool]) -> Optional[float]:
+    """Exact ROC AUC via the Mann-Whitney U statistic with average ranks for ties (None if one class is absent)."""
+    sc = np.asarray(scores, dtype=np.float64)
+    lb = np.asarray(labels, dtype=np.bool_)
+    n_pos = int(lb.sum())
+    n_neg = int(lb.size - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return None
+    order = np.argsort(sc, kind="mergesort")
+    sorted_sc = sc[order]
+    ranks = np.empty(sc.size, dtype=np.float64)
+    i = 0
+    while i < sc.size:
+        j = i
+        while j + 1 < sc.size and sorted_sc[j + 1] == sorted_sc[i]:
+            j += 1
+        ranks[order[i : j + 1]] = 0.5 * (i + j) + 1.0
+        i = j + 1
+    u = float(ranks[lb].sum()) - n_pos * (n_pos + 1) / 2.0
+    return u / float(n_pos * n_neg)
+
+
+def compute_open_loop_val_metrics(
+    stop_prob: Sequence[float],
+    move_pred: Sequence[int],
+    pred_rem_dist_m: Optional[Sequence[float]],
+    action_gt: Sequence[int],
+    rem_dist_m: Sequence[float],
+    rem_dist_valid: Sequence[float],
+    near_radius_m: float = VAL_NEAR_STOP_RADIUS_M,
+) -> Dict[str, object]:
+    """Held-out `train_cal_dev` open-loop STOP / move / remaining-distance metrics and the composite selection score."""
+    sp = np.asarray(stop_prob, dtype=np.float64)
+    mp = np.asarray(move_pred, dtype=np.int64)
+    ag = np.asarray(action_gt, dtype=np.int64)
+    gt_rem = np.asarray(rem_dist_m, dtype=np.float64)
+    rv = np.asarray(rem_dist_valid, dtype=np.float64) > 0.5
+    term_auc = binary_auroc(sp, ag == 0)
+    near_auc = binary_auroc(sp[rv], gt_rem[rv] <= float(near_radius_m)) if bool(rv.any()) else None
+    non_stop = ag != 0
+    move3_acc = float(np.mean(mp[non_stop] == ag[non_stop])) if bool(non_stop.any()) else None
+    rem_mae = None
+    if pred_rem_dist_m is not None and bool(rv.any()):
+        pr = np.asarray(pred_rem_dist_m, dtype=np.float64)
+        rem_mae = float(np.mean(np.abs(pr[rv] - gt_rem[rv])))
+    near_s = 0.5 if near_auc is None else float(near_auc)
+    move_s = 0.0 if move3_acc is None else float(move3_acc)
+    if pred_rem_dist_m is not None:
+        rem_s = max(0.0, 1.0 - (rem_mae if rem_mae is not None else VAL_REM_MAE_SCALE_M) / VAL_REM_MAE_SCALE_M)
+        composite = 0.5 * near_s + 0.3 * move_s + 0.2 * rem_s
+    else:
+        composite = 0.6 * near_s + 0.4 * move_s
+    term = ag == 0
+    return {
+        "val_num_samples": int(ag.size),
+        "val_num_terminal_stop": int(term.sum()),
+        "val_num_near1m": int((rv & (gt_rem <= float(near_radius_m))).sum()),
+        "val_terminal_stop_auroc": term_auc,
+        "val_near1m_stop_auroc": near_auc,
+        "val_rem_dist_mae_m": rem_mae,
+        "val_move3_acc": move3_acc,
+        "val_terminal_stop_prob_median": float(np.median(sp[term])) if bool(term.any()) else None,
+        "val_nonterminal_stop_prob_median": float(np.median(sp[~term])) if bool((~term).any()) else None,
+        "val_composite_score": float(composite),
+    }
+
+
+def select_val_indices(n_total: int, max_samples: int, seed: int = 0) -> List[int]:
+    """All indices, or a fixed-seed sorted subsample of `max_samples` (identical on every rank)."""
+    if max_samples <= 0 or max_samples >= n_total:
+        return list(range(n_total))
+    rng = np.random.default_rng(seed)
+    return sorted(int(i) for i in rng.choice(n_total, size=int(max_samples), replace=False))
+
+
+def run_open_loop_validation(
+    policy: torch.nn.Module,
+    val_dataset: object,
+    indices: Sequence[int],
+    batch_size: int,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+) -> Optional[Dict[str, object]]:
+    """Open-loop held-out validation on ALL ranks; returns metrics on rank 0 (None elsewhere).
+
+    Every rank runs exactly the same number of forward calls (`ceil(ceil(N / world) / batch)`, padded with a
+    masked-out repeat of `indices[0]`) so FSDP2 all-gathers can never deadlock; per-rank rows are pooled with
+    `all_gather_object`. Restores `policy.train()` afterwards.
+    """
+    n = len(indices)
+    if n == 0:
+        raise ValueError("Empty validation set")
+    world = max(int(world_size), 1)
+    my_idx = list(indices[rank::world])
+    per_rank_max = (n + world - 1) // world
+    n_batches = (per_rank_max + batch_size - 1) // batch_size
+    rows: List[Tuple[float, int, float, int, float, float]] = []
+    has_rem = False
+    was_training = policy.training
+    policy.eval()
+    try:
+        with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            for b in range(n_batches):
+                chunk = my_idx[b * batch_size : (b + 1) * batch_size]
+                n_real = len(chunk)
+                full = chunk + [int(indices[0])] * (batch_size - n_real)
+                batch = nav_collate_fn([val_dataset[i] for i in full])  # type: ignore[index]
+                out = policy(
+                    rgb_history=batch["rgb_history"],
+                    frame_mask=batch["frame_mask"],
+                    instructions=batch["instructions"],
+                    proprio=batch["proprio"],
+                )
+                if out.get("stop_logit") is not None and out.get("move_logits") is not None:
+                    sp = torch.sigmoid(out["stop_logit"].detach().float()).cpu()
+                    mv = 1 + out["move_logits"].detach().float().argmax(dim=-1).cpu()
+                else:
+                    al = out["action_logits"].detach().float()
+                    sp = torch.softmax(al, dim=-1)[:, 0].cpu()
+                    mv = 1 + al[:, 1:].argmax(dim=-1).cpu()
+                rem_t = out.get("pred_rem_dist_m")
+                rem_c = None
+                if rem_t is not None:
+                    has_rem = True
+                    rem_c = rem_t.detach().float().cpu()
+                for j in range(n_real):
+                    rows.append(
+                        (
+                            float(sp[j]),
+                            int(mv[j]),
+                            float(rem_c[j]) if rem_c is not None else float("nan"),
+                            int(batch["action_gt"][j]),
+                            float(batch["rem_dist_m"][j]),
+                            float(batch["rem_dist_valid"][j]),
+                        )
+                    )
+    finally:
+        if was_training:
+            policy.train()
+    if dist.is_initialized() and world > 1:
+        gathered: List[object] = [None] * world
+        dist.all_gather_object(gathered, (rows, has_rem))
+    else:
+        gathered = [(rows, has_rem)]
+    if rank != 0:
+        return None
+    all_rows: List[Tuple[float, int, float, int, float, float]] = []
+    any_rem = False
+    for part in gathered:
+        r_rows, r_rem = part  # type: ignore[misc]
+        all_rows.extend(r_rows)
+        any_rem = any_rem or bool(r_rem)
+    if len(all_rows) != n:
+        raise RuntimeError(f"Validation gathered {len(all_rows)} rows, expected {n}")
+    cols = list(zip(*all_rows))
+    return compute_open_loop_val_metrics(
+        stop_prob=cols[0],
+        move_pred=cols[1],
+        pred_rem_dist_m=cols[2] if any_rem else None,
+        action_gt=cols[3],
+        rem_dist_m=cols[4],
+        rem_dist_valid=cols[5],
+    )
+
+
+def _out_to_cpu(out: Dict[str, object]) -> Dict[str, Optional[torch.Tensor]]:
+    keys = ("action_logits", "stop_logit", "move_logits", "aux_polar", "pred_rem_dist_log")
+    return {
+        k: (out[k].detach().float().cpu() if isinstance(out.get(k), torch.Tensor) else None)  # type: ignore[union-attr]
+        for k in keys
+    }
+
+
+def parity_max_abs_diffs(ref: Dict[str, Optional[torch.Tensor]], rel: Dict[str, Optional[torch.Tensor]]) -> Dict[str, object]:
+    """Max |ref - rel| per head output; a head present on only one side is a hard mismatch (inf)."""
+    names = {
+        "action_logits": "logits_max_abs_diff",
+        "stop_logit": "stop_max_abs_diff",
+        "move_logits": "move_max_abs_diff",
+        "aux_polar": "polar_max_abs_diff",
+        "pred_rem_dist_log": "rem_dist_max_abs_diff",
+    }
+    out: Dict[str, object] = {}
+    for k, name in names.items():
+        a, b = ref.get(k), rel.get(k)
+        if a is None and b is None:
+            out[name] = 0.0 if k in ("action_logits", "aux_polar") else None
+        elif a is None or b is None:
+            out[name] = float("inf")
+        else:
+            out[name] = float((a - b).abs().max().item())
+    return out
+
+
+def parity_ok(diffs: Dict[str, object], tol: float) -> bool:
+    return all((v is None) or (float(v) < tol) for v in diffs.values())  # type: ignore[arg-type]
 
 
 def parse_args() -> argparse.Namespace:
@@ -504,6 +716,33 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--recovery-shard-dir", type=str, default="", help="Optional train-only wall-recovery shard directory")
     ap.add_argument("--recovery-mix-frac", type=float, default=0.18, help="Fraction of non-STOP balanced slots drawn from recovery shards")
     ap.add_argument("--exclude-scenes", type=str, default="", help="Optional comma-separated train scenes held out for calibration dev")
+    # ---- Nav VLA v4 STOP recipe (every default reproduces v3)
+    ap.add_argument("--stop-radius-m", type=float, default=0.0, help="Soft STOP targets on clean GT frames with remaining path <= this (v4: 1.0)")
+    ap.add_argument(
+        "--stop-uses-polar-cond",
+        dest="stop_uses_polar_cond",
+        action="store_true",
+        default=True,
+        help="STOP head reads the polar-conditioned h_dec (v3 default)",
+    )
+    ap.add_argument(
+        "--no-stop-uses-polar-cond",
+        dest="stop_uses_polar_cond",
+        action="store_false",
+        help="STOP head reads h directly (v4; move head keeps h_dec)",
+    )
+    ap.add_argument("--use-rem-dist-head", action="store_true", help="Add rem_dist_head(h) regressing log1p(remaining GT path m) (v4)")
+    ap.add_argument("--rem-dist-weight", type=float, default=0.5)
+    ap.add_argument("--stop-label-smoothing", type=float, default=0.0, help="Smooth binary STOP targets to [eps, 1-eps] (v4: 0.05)")
+    ap.add_argument("--stop-decision-mode", type=str, default="prob", choices=["prob", "rem_dist", "prob_or_rem_dist"])
+    ap.add_argument("--stop-rem-dist-m", type=float, default=1.0)
+    ap.add_argument(
+        "--val-every",
+        type=int,
+        default=0,
+        help="Open-loop validation every N steps on the --exclude-scenes (train_cal_dev) episodes; 0 = off (v4: 250)",
+    )
+    ap.add_argument("--val-max-samples", type=int, default=0, help="Fixed-seed validation subsample size (0 = all frames)")
     ap.add_argument(
         "--action-class-weights",
         type=str,
@@ -586,6 +825,16 @@ def main() -> None:
 
     use_ds = bool(args.deepspeed)
     use_fsdp2 = args.sharding == "fsdp2"
+    if args.val_every < 0:
+        raise ValueError("--val-every must be >= 0")
+    if args.val_every > 0 and use_ds:
+        raise ValueError("--val-every is supported with --sharding fsdp2 / none, not --deepspeed")
+    if args.stop_radius_m < 0.0:
+        raise ValueError("--stop-radius-m must be >= 0")
+    if not (0.0 <= args.stop_label_smoothing < 0.5):
+        raise ValueError("--stop-label-smoothing must be in [0, 0.5)")
+    if args.stop_decision_mode != "prob" and not args.use_rem_dist_head:
+        raise ValueError(f"--stop-decision-mode {args.stop_decision_mode} requires --use-rem-dist-head")
 
     rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
@@ -614,8 +863,11 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Build dataset with hard scene-leakage exclusion guard
-    need_action_labels = bool(args.balanced_batch_quota or args.stop_oversample_prob > 0.0 or args.recovery_shard_dir)
+    need_action_labels = bool(
+        args.balanced_batch_quota or args.stop_oversample_prob > 0.0 or args.recovery_shard_dir or args.stop_radius_m > 0.0
+    )
     excluded_scenes_list: List[str] = []
+    blocked_scenes: List[str] = []
     if args.synthetic_data:
         dataset = SyntheticCausalNavDataset(
             num_samples=max(64, args.steps * args.batch_size * args.grad_accum),
@@ -640,8 +892,34 @@ def main() -> None:
             blocked_scenes=blocked_scenes,
             extra_shard_dirs=extra_dirs,
             load_action_labels=need_action_labels,
+            stop_radius_m=args.stop_radius_m,
         )
         dataset_scenes = sorted({ep["scene"] for ep in dataset.episodes})
+
+    # 1b. Held-out open-loop validation set: ONLY the --exclude-scenes (train_cal_dev) episodes of the main shards
+    val_dataset = None
+    val_indices: List[int] = []
+    if args.val_every > 0:
+        if args.synthetic_data or not excluded_scenes_list:
+            raise ValueError("--val-every > 0 needs real --shard-dir data and a non-empty --exclude-scenes held-out set")
+        val_dataset = R2RCETrajectoryDataset(
+            shard_dir=args.shard_dir,
+            history_frames=args.history_frames,
+            image_size=args.image_size,
+            history_mode=args.history_mode,
+            allowed_scenes=excluded_scenes_list,
+            blocked_scenes=blocked_scenes,
+            extra_shard_dirs=None,
+            load_action_labels=True,
+            stop_radius_m=VAL_NEAR_STOP_RADIUS_M,
+        )
+        val_scenes = sorted({str(ep["scene"]) for ep in val_dataset.episodes})
+        overlap = sorted({x.casefold() for x in val_scenes} & {x.casefold() for x in dataset_scenes})
+        if overlap:
+            raise RuntimeError(f"Validation scenes overlap training scenes: {overlap}")
+        if len(val_dataset) == 0:
+            raise RuntimeError(f"No validation frames for excluded scenes {excluded_scenes_list} in {args.shard_dir}")
+        val_indices = select_val_indices(len(val_dataset), args.val_max_samples, seed=0)
 
     action_class_weights_t, action_class_weights_info = compute_action_class_weights(
         args.action_class_weights,
@@ -666,6 +944,13 @@ def main() -> None:
         else:
             s_actions = [int(dataset[i]["action_gt"]) for i in range(len(dataset))]
             s_rec = [False] * len(dataset)
+        s_stop_flags: Optional[List[bool]] = None
+        if args.stop_radius_m > 0.0:
+            flags = getattr(dataset, "sample_stop_flags", None)
+            if flags is not None and len(flags) == len(dataset):
+                s_stop_flags = list(flags)
+            else:
+                s_stop_flags = [float(dataset[i]["stop_target"]) > 0.5 for i in range(len(dataset))]
         sampler = BalancedQuotaStepSampler(
             sample_actions=s_actions,
             sample_is_recovery=s_rec,
@@ -675,8 +960,11 @@ def main() -> None:
             recovery_mix_frac=args.recovery_mix_frac if args.recovery_shard_dir else 0.0,
             seed=args.seed,
             rank=rank,
+            sample_stop_flags=s_stop_flags,
         )
         balanced_quota_info = {
+            "stop_bucket": "soft_stop_target" if s_stop_flags is not None else "terminal_action_0",
+            "stop_radius_m": float(args.stop_radius_m),
             "quota": {ACTION_NAMES[i]: int(quota[i]) for i in range(NUM_ACTIONS)},
             "recovery_shard_dir": args.recovery_shard_dir or None,
             "recovery_mix_frac": float(args.recovery_mix_frac) if args.recovery_shard_dir else 0.0,
@@ -762,6 +1050,13 @@ def main() -> None:
             detach_backbone=False,
             freeze_qwen_vision=bool(args.freeze_qwen_vision),
             tiny=args.tiny,
+            stop_uses_polar_cond=False,  # structural: Spatial-V2 always computes stop_head(h)
+            use_rem_dist_head=bool(args.use_rem_dist_head),
+            rem_dist_weight=float(args.rem_dist_weight),
+            stop_label_smoothing=float(args.stop_label_smoothing),
+            stop_radius_m=float(args.stop_radius_m),
+            stop_decision_mode=str(args.stop_decision_mode),
+            stop_rem_dist_m=float(args.stop_rem_dist_m),
         )
         policy, _s2_meta = SpatialV2NavPolicy.from_sealed_bundle(
             bundle_dir=s2_bundle_src,
@@ -828,6 +1123,13 @@ def main() -> None:
             subgoal_cond_move=args.subgoal_cond_move,
             stop_threshold=args.stop_threshold,
             tiny=args.tiny,
+            stop_uses_polar_cond=bool(args.stop_uses_polar_cond),
+            use_rem_dist_head=bool(args.use_rem_dist_head),
+            rem_dist_weight=float(args.rem_dist_weight),
+            stop_label_smoothing=float(args.stop_label_smoothing),
+            stop_radius_m=float(args.stop_radius_m),
+            stop_decision_mode=str(args.stop_decision_mode),
+            stop_rem_dist_m=float(args.stop_rem_dist_m),
         )
         policy = Qwen35NavPolicy.from_backbone(
             cfg=cfg,
@@ -898,6 +1200,15 @@ def main() -> None:
     effective_freeze_qwen_vision = bool(
         args.freeze_qwen_vision or (policy.cfg.freeze_qwen_vision if use_s2_bridge else False)
     )
+    v4_recipe_info: Dict[str, object] = {
+        "stop_radius_m": float(policy.cfg.stop_radius_m),
+        "stop_uses_polar_cond": bool(policy.cfg.stop_uses_polar_cond),
+        "use_rem_dist_head": bool(policy.cfg.use_rem_dist_head),
+        "rem_dist_weight": float(policy.cfg.rem_dist_weight),
+        "stop_label_smoothing": float(policy.cfg.stop_label_smoothing),
+        "stop_decision_mode": str(policy.cfg.stop_decision_mode),
+        "stop_rem_dist_m": float(policy.cfg.stop_rem_dist_m),
+    }
     if is_main:
         print(
             json.dumps(
@@ -926,6 +1237,9 @@ def main() -> None:
                     "balanced_quota": balanced_quota_info,
                     "stop_oversample": stop_oversample_info,
                     "action_class_weights": action_class_weights_info,
+                    "nav_recipe_v4": v4_recipe_info,
+                    "val_every": int(args.val_every),
+                    "val_samples": len(val_indices),
                     "weights_vram_gib": round(weights_vram_gib, 3),
                     "deepspeed": bool(use_ds),
                     "world_size": world_size,
@@ -933,6 +1247,59 @@ def main() -> None:
             ),
             flush=True,
         )
+
+    best_bundle_dir = args.out_dir / "best_bundle"
+    best_val_step: Optional[int] = None
+    best_val_metrics: Optional[Dict[str, object]] = None
+    val_history: List[Dict[str, object]] = []
+
+    def export_best_bundle(step_now: int, metrics_now: Dict[str, object]) -> None:
+        """(Re)export `best_bundle/` in place: weights go to `*.tmp` then `os.replace` (nothing is ever deleted)."""
+        meta = {
+            "arm": args.arm,
+            "best_val_step": int(step_now),
+            "best_val_metrics": metrics_now,
+            "trainable_scope": args.trainable_scope,
+            "sharding": args.sharding,
+        }
+        if use_s2_bridge:
+            policy.export_consolidated_bundle(  # type: ignore[union-attr]
+                best_bundle_dir,
+                metrics={"step": int(step_now), **{k: v for k, v in metrics_now.items() if v is not None}},
+                is_dist=is_dist,
+                sharding=args.sharding,
+                rank=rank,
+                extra_metadata=meta,
+                optimizer_steps=int(step_now),
+            )
+        elif use_fsdp2:
+            full_sd_best = gather_qwen35_fsdp2_state_dict(policy)  # type: ignore[arg-type]
+            if is_main:
+                export_qwen35_bundle_from_state_dict(
+                    policy_cfg=policy.cfg,  # type: ignore[union-attr]
+                    lm_config=copy.deepcopy(policy.lm.config),  # type: ignore[union-attr]
+                    tokenizer=policy.tokenizer,  # type: ignore[union-attr]
+                    full_sd=full_sd_best,
+                    out_dir=best_bundle_dir,
+                    export_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+                    extra_meta=meta,
+                )
+            del full_sd_best
+        else:
+            policy.enforce_gated_deltanet_fp32()  # type: ignore[union-attr]
+            save_nav_policy_bundle(policy, best_bundle_dir, extra_meta=meta)  # type: ignore[arg-type]
+        if is_main:
+            best_bundle_dir.mkdir(parents=True, exist_ok=True)
+            tmp_meta = best_bundle_dir / "best_val.json.tmp"
+            tmp_meta.write_text(
+                json.dumps({"best_val_step": int(step_now), "best_val_metrics": metrics_now}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_meta, best_bundle_dir / "best_val.json")
+        if dist.is_initialized():
+            dist.barrier()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # 3. Training loop
     policy.train()
@@ -961,6 +1328,7 @@ def main() -> None:
         acc_loss = 0.0
         acc_act_loss = 0.0
         acc_pol_loss = 0.0
+        acc_rem_loss = 0.0
         acc_correct = 0
         acc_total = 0
         step_gt_counts = [0] * NUM_ACTIONS
@@ -986,6 +1354,9 @@ def main() -> None:
                     aux_polar_gt=batch["aux_polar_gt"],
                     polar_valid=batch["polar_valid"],
                     action_class_weights=action_class_weights_t,
+                    stop_target=batch["stop_target"],
+                    rem_dist_gt=batch["rem_dist_gt"],
+                    rem_dist_valid=batch["rem_dist_valid"],
                 )
                 loss = out["loss"]
                 ds_engine.backward(loss)
@@ -1005,6 +1376,9 @@ def main() -> None:
                         aux_polar_gt=batch["aux_polar_gt"],
                         polar_valid=batch["polar_valid"],
                         action_class_weights=action_class_weights_t,
+                        stop_target=batch["stop_target"],
+                        rem_dist_gt=batch["rem_dist_gt"],
+                        rem_dist_valid=batch["rem_dist_valid"],
                     )
                     loss = out["loss"]
                 (loss / float(args.grad_accum)).backward()
@@ -1012,6 +1386,8 @@ def main() -> None:
             loss_val = float(loss.detach().float().item())
             act_val = float(out["action_loss"].detach().float().item())
             pol_val = float(out["polar_loss"].detach().float().item())
+            rem_l = out.get("rem_dist_loss")
+            rem_val = float(rem_l.detach().float().item()) if isinstance(rem_l, torch.Tensor) else 0.0
             if not (math.isfinite(loss_val) and math.isfinite(act_val) and math.isfinite(pol_val)):
                 nonfinite_steps += 1
                 raise RuntimeError(
@@ -1038,6 +1414,7 @@ def main() -> None:
             acc_loss += loss_val / float(args.grad_accum)
             acc_act_loss += act_val / float(args.grad_accum)
             acc_pol_loss += pol_val / float(args.grad_accum)
+            acc_rem_loss += rem_val / float(args.grad_accum)
 
         if ds_engine is None:
             grad_norm = float(
@@ -1067,6 +1444,7 @@ def main() -> None:
             "loss": round(acc_loss, 5),
             "action_loss": round(acc_act_loss, 5),
             "polar_loss": round(acc_pol_loss, 5),
+            "rem_dist_loss": round(acc_rem_loss, 5),
             "train_acc": round(acc_correct / max(acc_total, 1), 4),
             "gt_counts": step_gt_counts,
             "pred_counts": step_pred_counts,
@@ -1088,6 +1466,46 @@ def main() -> None:
                 )
                 conf_win.fill(0)
 
+        # 3b. Held-out train_cal_dev open-loop validation on ALL ranks + best-checkpoint export (zero deletions)
+        if val_dataset is not None and (step % args.val_every == 0 or step == args.steps):
+            t_val = time.time()
+            val_metrics = run_open_loop_validation(
+                policy,
+                val_dataset,
+                val_indices,
+                batch_size=args.batch_size,
+                rank=rank,
+                world_size=world_size,
+                device=device,
+            )
+            decision: List[object] = [None]
+            if is_main:
+                assert val_metrics is not None
+                score = float(val_metrics["val_composite_score"])
+                is_best = (best_val_metrics is None) or (score > float(best_val_metrics["val_composite_score"]))
+                decision = [{"is_best": bool(is_best), "metrics": val_metrics}]
+            if dist.is_initialized() and world_size > 1:
+                dist.broadcast_object_list(decision, src=0)
+            dec = decision[0]
+            assert isinstance(dec, dict)
+            if dec["is_best"]:
+                export_best_bundle(step, dec["metrics"])  # collective under FSDP2: every rank calls it
+                best_val_step = step
+                best_val_metrics = dict(dec["metrics"])
+            val_rec = {
+                "event": "val",
+                "step": step,
+                **dec["metrics"],
+                "is_best": bool(dec["is_best"]),
+                "best_val_step": best_val_step,
+                "val_s": round(time.time() - t_val, 2),
+            }
+            val_history.append(val_rec)
+            if is_main:
+                with metrics_path.open("a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(val_rec) + "\n")
+                print(f"[val step={step}] " + json.dumps(val_rec), flush=True)
+
     # 4. Export consolidated offline single-checkpoint bundle (capturing pre-export logits before export when verifying)
     if ds_engine is None:
         del optimizer
@@ -1106,6 +1524,7 @@ def main() -> None:
     s2_pre_logits: Optional[torch.Tensor] = None
     s2_pre_stop: Optional[torch.Tensor] = None
     s2_pre_polar: Optional[torch.Tensor] = None
+    s2_pre_ref: Optional[Dict[str, Optional[torch.Tensor]]] = None
 
     if use_s2_bridge:
         if args.verify_cold_reload and ds_engine is None:
@@ -1146,6 +1565,7 @@ def main() -> None:
                     s2_pre_logits = pre_out["action_logits"].detach().float().cpu()
                     s2_pre_stop = pre_out["stop_logit"].detach().float().cpu()
                     s2_pre_polar = pre_out["aux_polar"].detach().float().cpu() if pre_out["aux_polar"] is not None else None
+                    s2_pre_ref = _out_to_cpu(pre_out)
                     del ref_pol
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
@@ -1171,6 +1591,7 @@ def main() -> None:
                     s2_pre_logits = pre_out["action_logits"].detach().float().cpu()
                     s2_pre_stop = pre_out["stop_logit"].detach().float().cpu()
                     s2_pre_polar = pre_out["aux_polar"].detach().float().cpu() if pre_out["aux_polar"] is not None else None
+                    s2_pre_ref = _out_to_cpu(pre_out)
 
         bundle_manifest = policy.export_consolidated_bundle(
             final_bundle_dir,
@@ -1285,6 +1706,8 @@ def main() -> None:
             rel_logits = rel_out["action_logits"].detach().float().cpu()
             rel_stop = rel_out["stop_logit"].detach().float().cpu()
             rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
+            assert s2_pre_ref is not None
+            s2_diffs = parity_max_abs_diffs(s2_pre_ref, _out_to_cpu(rel_out))
             del reloaded
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1315,12 +1738,15 @@ def main() -> None:
                     and logits_max_diff < tol
                     and stop_max_diff < tol
                     and polar_max_diff < tol
+                    and parity_ok(s2_diffs, tol)
                 ),
                 "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
                 "nav_head_trained": bool(rel_meta.get("nav_head_trained", False)),
                 "logits_max_abs_diff": logits_max_diff,
                 "stop_max_abs_diff": stop_max_diff,
                 "polar_max_abs_diff": polar_max_diff,
+                "move_max_abs_diff": s2_diffs["move_max_abs_diff"],
+                "rem_dist_max_abs_diff": s2_diffs["rem_dist_max_abs_diff"],
                 "parity_tolerance": tol,
                 "export_dtype": str(s2_reload_dtype),  # legacy key: the reload/parity compute dtype
                 "compute_dtype": str(s2_reload_dtype).replace("torch.", ""),
@@ -1369,6 +1795,7 @@ def main() -> None:
                 )
             ref_logits = ref_out["action_logits"].detach().float().cpu()
             ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
+            ref_all = _out_to_cpu(ref_out)
             del ref_policy
             qwen35_fsdp2_export_sd = None
             if torch.cuda.is_available():
@@ -1393,6 +1820,7 @@ def main() -> None:
                 )
             rel_logits = rel_out["action_logits"].detach().float().cpu()
             rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
+            q_diffs = parity_max_abs_diffs(ref_all, _out_to_cpu(rel_out))
             del reloaded
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1409,10 +1837,14 @@ def main() -> None:
                     and int(rel_meta["verified_fp32_count"]) == EXPECTED_DELTANET_FP32_COUNT
                     and logits_max_diff < 1e-6
                     and polar_max_diff < 1e-6
+                    and parity_ok(q_diffs, 1e-6)
                 ),
                 "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
                 "logits_max_abs_diff": logits_max_diff,
                 "polar_max_abs_diff": polar_max_diff,
+                "stop_max_abs_diff": q_diffs["stop_max_abs_diff"],
+                "move_max_abs_diff": q_diffs["move_max_abs_diff"],
+                "rem_dist_max_abs_diff": q_diffs["rem_dist_max_abs_diff"],
                 "export_dtype": str(qwen35_fsdp2_export_dtype),
                 "ref_logits": ref_logits[0].tolist(),
                 "rel_logits": rel_logits[0].tolist(),
@@ -1435,6 +1867,7 @@ def main() -> None:
                 )
             ref_logits = ref_out["action_logits"].detach().float().cpu()
             ref_polar = ref_out["aux_polar"].detach().float().cpu() if ref_out["aux_polar"] is not None else None
+            ref_all = _out_to_cpu(ref_out)
 
             # Free live training model before cold reload to prove cold start & keep VRAM low
             del policy
@@ -1456,6 +1889,7 @@ def main() -> None:
                 )
             rel_logits = rel_out["action_logits"].detach().float().cpu()
             rel_polar = rel_out["aux_polar"].detach().float().cpu() if rel_out["aux_polar"] is not None else None
+            sp_diffs = parity_max_abs_diffs(ref_all, _out_to_cpu(rel_out))
             logits_max_diff = float((ref_logits - rel_logits).abs().max().item())
             polar_max_diff = (
                 float((ref_polar - rel_polar).abs().max().item())
@@ -1463,10 +1897,13 @@ def main() -> None:
                 else 0.0
             )
             cold_reload_receipt = {
-                "passed": logits_max_diff <= 1e-2 and polar_max_diff <= 1e-2,
+                "passed": logits_max_diff <= 1e-2 and polar_max_diff <= 1e-2 and parity_ok(sp_diffs, 1e-2),
                 "verified_fp32_count": int(rel_meta["verified_fp32_count"]),
                 "logits_max_abs_diff": logits_max_diff,
                 "polar_max_abs_diff": polar_max_diff,
+                "stop_max_abs_diff": sp_diffs["stop_max_abs_diff"],
+                "move_max_abs_diff": sp_diffs["move_max_abs_diff"],
+                "rem_dist_max_abs_diff": sp_diffs["rem_dist_max_abs_diff"],
                 "ref_logits": ref_logits[0].tolist(),
                 "rel_logits": rel_logits[0].tolist(),
             }
@@ -1506,6 +1943,13 @@ def main() -> None:
             "stop_oversample": stop_oversample_info,
             "action_class_weights": action_class_weights_info,
             "excluded_scenes": excluded_scenes_list,
+            "nav_recipe_v4": v4_recipe_info,
+            "val_every": int(args.val_every),
+            "val_samples": len(val_indices),
+            "best_val_step": best_val_step,
+            "best_val_metrics": best_val_metrics,
+            "best_bundle_dir": str(best_bundle_dir) if best_val_step is not None else None,
+            "val_history": val_history,
             "seed": args.seed,
             "nonfinite_steps": nonfinite_steps,
             "total_params": param_counts["total_params"],
@@ -1521,6 +1965,11 @@ def main() -> None:
             else None,
             "last_quarter_mean_action_loss": round(
                 float(np.mean([r["action_loss"] for r in step_logs[last_q_start:]])), 5
+            )
+            if step_logs[last_q_start:]
+            else None,
+            "last_quarter_mean_rem_dist_loss": round(
+                float(np.mean([r.get("rem_dist_loss", 0.0) for r in step_logs[last_q_start:]])), 5
             )
             if step_logs[last_q_start:]
             else None,

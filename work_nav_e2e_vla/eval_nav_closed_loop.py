@@ -109,9 +109,122 @@ SPLIT_TO_DATASET = {
     "rand100": "val_unseen",
     "val_unseen_full": "val_unseen",
     "train_10pct_s0": "train",
+    "train_cal_dev": "train",
 }
 
 METRIC_KEYS_VLN = ("NE", "SR", "SPL", "OSR", "TL", "nDTW", "SDTW")
+
+# Only a split whose manifest role is exactly this may be traced for offline STOP-threshold calibration.
+CALIBRATION_SPLIT_ROLE = "TRAIN_CAL_DEV_CALIBRATION_ONLY"
+NEVER_TRACE_SPLIT_KEYS = ("val_unseen_600_s0", "val_unseen_full", "rand100", "test")
+STOP_DECISION_MODES = ("prob", "rem_dist", "prob_or_rem_dist")
+SUCCESS_RADIUS_M = 3.0
+STOP_TRACE_FIELDS = ("step", "stop_prob", "pred_rem_dist_m", "dist_to_goal_m", "path_len_m")
+# Offline grids: log-spaced 1e-4..1e-1 (4 per decade) + linear 0.10..0.95 for p_stop; 0.25..3.0 m for pred_rem_dist_m.
+STOP_PROB_TAU_GRID = tuple(
+    sorted({round(10.0 ** (-4.0 + 0.25 * i), 8) for i in range(13)} | {round(0.10 + 0.05 * i, 8) for i in range(18)})
+)
+REM_DIST_TAU_GRID_M = tuple(round(0.25 * i, 8) for i in range(1, 13))
+
+
+def resolve_raw_split(manifest: dict, split_key: str) -> str:
+    """Raw R2R-CE split for a manifest split: explicit `raw_split`, else the built-in map, else `val_unseen`."""
+    entry = manifest["splits"][split_key]
+    return str(entry.get("raw_split") or SPLIT_TO_DATASET.get(split_key, "val_unseen"))
+
+
+def assert_trace_allowed(manifest: dict, split_key: str) -> None:
+    """`--trace-stop-curve` tunes STOP thresholds, so it is refused on anything but the calibration-only split."""
+    role = manifest.get("splits", {}).get(split_key, {}).get("role")
+    if split_key in NEVER_TRACE_SPLIT_KEYS or role != CALIBRATION_SPLIT_ROLE:
+        raise ValueError(
+            f"--trace-stop-curve is only allowed on split_role={CALIBRATION_SPLIT_ROLE!r}; refusing split_key="
+            f"{split_key!r} (role={role!r}) so evaluation splits can never be tuned"
+        )
+
+
+def _first_crossing(values: Sequence[Optional[float]], pred) -> Optional[int]:
+    for i, v in enumerate(values):
+        if v is not None and pred(float(v)):
+            return i
+    return None
+
+
+def _offline_episode_outcome(row: dict, stop_idx: Optional[int], radius_m: float) -> Tuple[float, float, float, bool]:
+    """(SR, SPL, NE, stopped) of one traced episode had STOP fired at trace index `stop_idx` (navrun.metrics rules)."""
+    trace = row["stop_trace"]
+    shortest = float(row.get("stop_trace_shortest_m", row["shortest_m"]))
+    if stop_idx is None:
+        return 0.0, 0.0, float(row["NE"]), False
+    dist = float(trace[stop_idx][3])
+    tl = float(trace[stop_idx][4])
+    sr = float(dist < radius_m)
+    spl = (shortest / max(shortest, tl) if shortest > 0 else float(tl == 0)) if sr else 0.0
+    return sr, spl, dist, True
+
+
+def _curve_for(rows: Sequence[dict], col: int, taus: Sequence[float], crosses, radius_m: float) -> List[dict]:
+    out: List[dict] = []
+    for tau in taus:
+        srs, spls, nes, stops, stop_steps = [], [], [], 0, []
+        for r in rows:
+            vals = [t[col] for t in r["stop_trace"]]
+            idx = _first_crossing(vals, lambda v, _t=tau: crosses(v, _t))
+            sr, spl, ne, stopped = _offline_episode_outcome(r, idx, radius_m)
+            srs.append(sr)
+            spls.append(spl)
+            nes.append(ne)
+            if stopped:
+                stops += 1
+                stop_steps.append(int(r["stop_trace"][idx][0]))
+        n = max(len(rows), 1)
+        out.append(
+            {
+                "tau": float(tau),
+                "SR": float(sum(srs) / n),
+                "SPL": float(sum(spls) / n),
+                "NE": float(sum(nes) / n),
+                "stop_rate": float(stops / n),
+                "mean_stop_step": float(np.mean(stop_steps)) if stop_steps else None,
+            }
+        )
+    return out
+
+
+def compute_stop_calibration_curve(
+    rows: Sequence[dict],
+    radius_m: float = SUCCESS_RADIUS_M,
+    prob_taus: Sequence[float] = STOP_PROB_TAU_GRID,
+    rem_taus_m: Sequence[float] = REM_DIST_TAU_GRID_M,
+) -> Dict[str, object]:
+    """Exact offline SR(tau) / SPL(tau) from STOP-suppressed greedy traces.
+
+    Under greedy decoding the rollout with threshold tau is identical to the traced rollout up to the first step whose
+    p_stop >= tau (or pred_rem_dist_m <= tau), where it stops; so one traced pass gives every tau's SR / SPL / NE.
+    """
+    traced = [r for r in rows if isinstance(r.get("stop_trace"), list)]
+    if len(traced) != len(rows) or not rows:
+        raise ValueError(f"stop calibration needs a stop_trace on every row ({len(traced)}/{len(rows)})")
+    prob_curve = _curve_for(traced, 1, prob_taus, lambda v, t: v >= t, radius_m)
+    has_rem = all(all(t[2] is not None for t in r["stop_trace"]) for r in traced)
+    rem_curve = _curve_for(traced, 2, rem_taus_m, lambda v, t: v <= t, radius_m) if has_rem else None
+
+    def _best(curve: Optional[List[dict]], key: str) -> Optional[dict]:
+        if not curve:
+            return None
+        return max(curve, key=lambda e: (e[key], e["SPL"] if key == "SR" else e["SR"]))
+
+    return {
+        "n_episodes": len(traced),
+        "radius_m": float(radius_m),
+        "fields": list(STOP_TRACE_FIELDS),
+        "stop_prob": prob_curve,
+        "pred_rem_dist_m": rem_curve,
+        "best_stop_prob_by_SR": _best(prob_curve, "SR"),
+        "best_stop_prob_by_SPL": _best(prob_curve, "SPL"),
+        "best_pred_rem_dist_m_by_SR": _best(rem_curve, "SR"),
+        "best_pred_rem_dist_m_by_SPL": _best(rem_curve, "SPL"),
+    }
 
 
 def _sigterm_to_systemexit(signum, frame) -> None:  # noqa: ARG001
@@ -266,6 +379,10 @@ class PolicyIPCClient:
         action_exit_layer: Optional[int] = None,
         allow_untrained_nav_head: bool = False,
         cuda_visible_devices: Optional[str] = None,
+        stop_threshold: Optional[float] = None,
+        stop_rem_dist_m: Optional[float] = None,
+        stop_decision_mode: Optional[str] = None,
+        suppress_stop: bool = False,
     ) -> None:
         if not tiny:
             validate_eval_bundle_for_closed_loop(
@@ -309,6 +426,14 @@ class PolicyIPCClient:
             cmd.extend(["--action-exit-layer", str(int(action_exit_layer))])
         if allow_untrained_nav_head:
             cmd.append("--allow-untrained-nav-head")
+        if stop_threshold is not None:
+            cmd.extend(["--stop-threshold", repr(float(stop_threshold))])
+        if stop_rem_dist_m is not None:
+            cmd.extend(["--stop-rem-dist-m", repr(float(stop_rem_dist_m))])
+        if stop_decision_mode:
+            cmd.extend(["--stop-decision-mode", str(stop_decision_mode)])
+        if suppress_stop:
+            cmd.append("--suppress-stop")
 
         env = os.environ.copy()
         env["PYTHONPATH"] = worker_pythonpath
@@ -377,7 +502,7 @@ class PolicyIPCClient:
         self.rgb_buf.flush()
         resp = self._send({"cmd": "step", "proprio": [float(x) for x in proprio], "temperature": float(temperature)})
         # Fail closed on any non-finite policy output (the worker checks too).
-        for key in ("action_logits", "action_probs", "aux_polar", "policy_ms"):
+        for key in ("action_logits", "action_probs", "aux_polar", "policy_ms", "pred_rem_dist_m"):
             if not _all_finite(resp.get(key)):
                 raise RuntimeError(f"Non-finite policy output {key}={resp.get(key)!r}")
         act_id = resp.get("action_id")
@@ -488,7 +613,7 @@ def load_eval_episodes(
     ep_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
     ep_id_set = set(ep_ids)
 
-    raw_split = SPLIT_TO_DATASET[split_key]
+    raw_split = resolve_raw_split(manifest, split_key)
     raw_path = R2R / raw_split / f"{raw_split}.json.gz"
     by_id = {str(ep.episode_id): ep for ep in load_episodes(raw_path) if str(ep.episode_id) in ep_id_set}
     # Preserve deterministic manifest order
@@ -595,8 +720,19 @@ def evaluate_closed_loop(
     habitat_gpu_device_id: Optional[int] = None,
     worker_cuda_visible_devices: Optional[str] = None,
     habitat_gpu_mode: Optional[str] = None,
+    stop_threshold: Optional[float] = None,
+    stop_rem_dist_m: Optional[float] = None,
+    stop_decision_mode: Optional[str] = None,
+    trace_stop_curve: bool = False,
 ) -> dict:
     sharded = worker_idx is not None
+    if stop_decision_mode is not None and stop_decision_mode not in STOP_DECISION_MODES:
+        raise ValueError(f"stop_decision_mode must be one of {STOP_DECISION_MODES}, got {stop_decision_mode!r}")
+    if trace_stop_curve:
+        # Fail closed BEFORE any simulator / policy start-up: only the calibration-only split may be traced.
+        assert_trace_allowed(json.loads(Path(split_manifest_path).read_text(encoding="utf-8")), split_key)
+        if float(temperature) != 0.0 or int(min_stop_steps) != 0:
+            raise ValueError("--trace-stop-curve needs greedy decoding: --temperature 0 and --min-stop-steps 0")
     if habitat_gpu_device_id is not None and int(habitat_gpu_device_id) < -1:
         raise ValueError(f"habitat_gpu_device_id must be >= -1 (-1 = default EGL device), got {habitat_gpu_device_id}")
     if not sharded and num_workers != 1:
@@ -658,6 +794,10 @@ def evaluate_closed_loop(
             action_exit_layer=action_exit_layer,
             allow_untrained_nav_head=allow_untrained_nav_head,
             cuda_visible_devices=worker_cuda_visible_devices,
+            stop_threshold=stop_threshold,
+            stop_rem_dist_m=stop_rem_dist_m,
+            stop_decision_mode=stop_decision_mode,
+            suppress_stop=bool(trace_stop_curve),
         )
         if ready_marker_file is not None:
             ready_marker_file.parent.mkdir(parents=True, exist_ok=True)
@@ -702,6 +842,8 @@ def evaluate_closed_loop(
                 ep_step_ms: List[float] = []
                 ep_stop_probs: List[float] = []
                 ep_polar_r_m: List[float] = []
+                ep_rem_pred_m: List[float] = []
+                ep_trace: List[list] = []
 
                 for step_i in range(max_steps):
                     t_step_total = time.perf_counter()
@@ -716,7 +858,21 @@ def evaluate_closed_loop(
                     aux_p = resp.get("aux_polar")
                     if aux_p is not None and len(aux_p) > 0:
                         ep_polar_r_m.append(float(math.expm1(max(float(aux_p[0]), 0.0))))
+                    rem_pred = resp.get("pred_rem_dist_m")
+                    if rem_pred is not None:
+                        ep_rem_pred_m.append(float(rem_pred))
                     act_id = int(resp["action_id"])
+                    if trace_stop_curve:
+                        # Metric-only per-step record (never seen by the policy); STOP is suppressed (tau = inf)
+                        sp_raw = resp.get("stop_prob")
+                        sp_val = float(sp_raw) if sp_raw is not None else (float(act_probs[0]) if act_probs else 0.0)
+                        path_len = float(np.linalg.norm(np.diff(np.asarray(env.positions, dtype=np.float64), axis=0), axis=1).sum()) if len(env.positions) > 1 else 0.0
+                        ep_trace.append(
+                            [int(step_i), sp_val, None if rem_pred is None else float(rem_pred), float(distances[step_i]), path_len]
+                        )
+                        if act_id == 0:
+                            logits = resp["action_logits"]
+                            act_id = 1 + int(np.argmax(logits[1:]))
                     if min_stop_steps > 0 and act_id == 0 and step_i < min_stop_steps:
                         # Optional diagnostic guard (default 0 = pure greedy policy)
                         logits = resp["action_logits"]
@@ -782,6 +938,7 @@ def evaluate_closed_loop(
                     "max_stop_prob": round(float(max(ep_stop_probs)), 5) if ep_stop_probs else None,
                     "mean_stop_prob": round(float(np.mean(ep_stop_probs)), 5) if ep_stop_probs else None,
                     "min_pred_polar_r_m": round(float(min(ep_polar_r_m)), 4) if ep_polar_r_m else None,
+                    "min_pred_rem_dist_m": round(float(min(ep_rem_pred_m)), 4) if ep_rem_pred_m else None,
                     "min_dist_to_goal_m": round(float(min(distances)), 4),
                     "shortest_m": round(shortest, 4),
                     "SR": m["SR"],
@@ -795,6 +952,10 @@ def evaluate_closed_loop(
                     "p95_policy_ms": round(float(np.percentile(ep_policy_ms, 95)), 3) if ep_policy_ms else None,
                     "elapsed_s": round(time.time() - t_ep, 2),
                 }
+                if trace_stop_curve:
+                    row["stop_trace_fields"] = list(STOP_TRACE_FIELDS)
+                    row["stop_trace_shortest_m"] = float(shortest)
+                    row["stop_trace"] = ep_trace
                 if sharded:
                     row["worker_idx"] = int(worker_idx)
                 episode_rows.append(row)
@@ -830,6 +991,11 @@ def evaluate_closed_loop(
         "hfov_deg": hfov_deg,
         "temperature": float(temperature),
         "min_stop_steps": int(min_stop_steps),
+        "stop_threshold_override": None if stop_threshold is None else float(stop_threshold),
+        "stop_rem_dist_m_override": None if stop_rem_dist_m is None else float(stop_rem_dist_m),
+        "stop_decision_mode_override": stop_decision_mode,
+        "trace_stop_curve": bool(trace_stop_curve),
+        "raw_split": resolve_raw_split(manifest, split_key),
         "navrun_root": str(Path(navrun_paths.ROOT)),
         "navrun_inputs": str(Path(navrun_paths.INPUTS)),
         **renderer_provenance(habitat_gpu_mode, blank_frames_seen),
@@ -876,6 +1042,8 @@ def evaluate_closed_loop(
         "elapsed_s": elapsed_s,
         "episodes_jsonl": str(episodes_jsonl),
     }
+    if trace_stop_curve:
+        summary["stop_calibration_curve"] = compute_stop_calibration_curve(episode_rows)
     (out_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     (out_dir / "EVAL_COMPLETE").write_text("ok\n", encoding="utf-8")
     print("[EVAL_COMPLETE] " + json.dumps(summary, indent=2), flush=True)
@@ -888,6 +1056,10 @@ MERGE_EQUAL_META_KEYS = (
     "hfov_deg",
     "temperature",
     "min_stop_steps",
+    "stop_threshold_override",
+    "stop_rem_dist_m_override",
+    "stop_decision_mode_override",
+    "trace_stop_curve",
     # renderer provenance: pooling shards rendered on different EGL backends / numba stub states is invalid
     "habitat_gpu_mode",
     "libgl_always_software",
@@ -926,6 +1098,7 @@ def merge_worker_outputs(
     split_key: str,
     split_manifest_path: Path = DEFAULT_SPLIT_MANIFEST,
     max_episodes: int = 0,
+    trace_stop_curve: bool = False,
 ) -> dict:
     """Fail-closed merge of `w{i}_episodes.jsonl` + `w{i}_meta.json` into pooled `summary.json`."""
     if num_workers < 1:
@@ -938,6 +1111,8 @@ def merge_worker_outputs(
     expected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
     if not expected_ids:
         raise RuntimeError(f"No manifest episodes for split_key={split_key}")
+    if trace_stop_curve:
+        assert_trace_allowed(manifest, split_key)
     want_ordered = manifest["splits"][split_key].get("ordered_id_sha256")
     if max_episodes <= 0 and want_ordered and ordered_id_sha256(expected_ids) != want_ordered:
         raise RuntimeError(f"Manifest {split_key} ordered_id_sha256 mismatch")
@@ -995,6 +1170,9 @@ def merge_worker_outputs(
     if len(bundle_dirs) > 1:
         problems.append(f"workers evaluated different bundles: {bundle_dirs}")
     problems.extend(cross_worker_config_mismatches(worker_meta))
+    traced_meta = bool(worker_meta and worker_meta[0].get("trace_stop_curve"))
+    if trace_stop_curve and worker_meta and not traced_meta:
+        problems.append("--trace-stop-curve merge requested but worker shards were not traced")
     if problems:
         raise RuntimeError("MERGE_FAILED (fail-closed): " + "; ".join(problems))
 
@@ -1009,6 +1187,8 @@ def merge_worker_outputs(
         "blank_frames_seen": int(sum(int(m.get("blank_frames_seen") or 0) for m in worker_meta)),
     }
 
+    if traced_meta:
+        assert_trace_allowed(manifest, split_key)
     order = {eid: i for i, eid in enumerate(expected_ids)}
     merged = sorted(all_rows, key=lambda r: order[str(r["episode_id"])])
     if sum(1 for r in merged if r.get("steps", 0) > 0) and len(policy_ms) != sum(int(r["steps"]) for r in merged):
@@ -1030,12 +1210,19 @@ def merge_worker_outputs(
         "hfov_deg": worker_meta[0].get("hfov_deg"),
         "temperature": worker_meta[0].get("temperature"),
         "min_stop_steps": worker_meta[0].get("min_stop_steps"),
+        "stop_threshold_override": worker_meta[0].get("stop_threshold_override"),
+        "stop_rem_dist_m_override": worker_meta[0].get("stop_rem_dist_m_override"),
+        "stop_decision_mode_override": worker_meta[0].get("stop_decision_mode_override"),
+        "trace_stop_curve": traced_meta,
+        "raw_split": resolve_raw_split(manifest, split_key),
         **provenance,
         "worker_ready": [m.get("worker_ready") for m in worker_meta],
         **build_summary(merged, policy_ms, e2e_ms, action_counts),
         "elapsed_s_max_worker": max(float(m.get("elapsed_s", 0.0)) for m in worker_meta),
         "episodes_jsonl": str(out_dir / "episodes.jsonl"),
     }
+    if traced_meta:
+        summary["stop_calibration_curve"] = compute_stop_calibration_curve(merged)
     eval_meta = {
         "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "num_workers": int(num_workers),
@@ -1045,6 +1232,10 @@ def merge_worker_outputs(
         "num_episodes_expected": len(expected_ids),
         "num_episodes_merged": len(merged),
         "duplicates": 0,
+        "stop_threshold_override": worker_meta[0].get("stop_threshold_override"),
+        "stop_rem_dist_m_override": worker_meta[0].get("stop_rem_dist_m_override"),
+        "stop_decision_mode_override": worker_meta[0].get("stop_decision_mode_override"),
+        "trace_stop_curve": traced_meta,
         **provenance,
         "workers": worker_meta,
     }
@@ -1128,6 +1319,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         action="store_true",
         help="Unit tests only: allow evaluating an untrained Spatial-V2 nav head or QA-only bundle",
     )
+    ap.add_argument("--stop-threshold", type=float, default=None, help="Override the bundle's p(STOP) threshold")
+    ap.add_argument("--stop-rem-dist-m", type=float, default=None, help="Override the bundle's remaining-distance STOP threshold (m)")
+    ap.add_argument(
+        "--stop-decision-mode",
+        type=str,
+        default=None,
+        choices=list(STOP_DECISION_MODES),
+        help="Override the bundle's STOP rule (prob | rem_dist | prob_or_rem_dist)",
+    )
+    ap.add_argument(
+        "--trace-stop-curve",
+        action="store_true",
+        help=f"Calibration only (split role {CALIBRATION_SPLIT_ROLE}): suppress STOP, trace per-step p_stop / "
+        "pred_rem_dist_m / goal distance / path length, and compute the exact offline SR(tau)/SPL(tau) curve",
+    )
     args = ap.parse_args(argv)
     if args.habitat_gpu_device_id is not None and args.habitat_gpu_device_id < -1:
         ap.error(f"--habitat-gpu-device-id must be >= -1, got {args.habitat_gpu_device_id}")
@@ -1142,6 +1348,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             split_key=args.split_key,
             split_manifest_path=args.split_manifest,
             max_episodes=args.max_episodes,
+            trace_stop_curve=args.trace_stop_curve,
         )
         return
 
@@ -1172,6 +1379,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         habitat_gpu_device_id=args.habitat_gpu_device_id,
         worker_cuda_visible_devices=args.worker_cuda_visible_devices,
         habitat_gpu_mode=args.habitat_gpu_mode,
+        stop_threshold=args.stop_threshold,
+        stop_rem_dist_m=args.stop_rem_dist_m,
+        stop_decision_mode=args.stop_decision_mode,
+        trace_stop_curve=args.trace_stop_curve,
     )
 
 

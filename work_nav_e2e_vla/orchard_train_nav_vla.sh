@@ -28,6 +28,9 @@
 #   sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
 #   # N1 (step-544, heads dropped, artifact SHA verified, FSDP2 default):
 #   sbatch -J a15_cot_apnav02 orchard_train_nav_vla.sh N1 2500 17
+#   # Nav VLA v4 STOP-collapse recipe (needs the v4 code tar; uploads best_bundle/ + final_bundle/):
+#   GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst NAV_RECIPE=v4 ARM=N0 \
+#     spatial_v2/orchard_submit_gcs.sh train_nav
 #   # Legacy DeepSpeed ZeRO-3 opt-in:
 #   SHARDING=deepspeed sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
 #   # Env form (positional args win; otherwise exported ARM / STEPS / SEED; defaults N0 / 2500 / 17):
@@ -45,6 +48,32 @@ case "${SEED}" in ''|*[!0-9]*) echo "FATAL: SEED must be an integer, got '${SEED
 NGPUS="${NGPUS:-4}"
 SHARDING="${SHARDING:-fsdp2}"
 EXCLUDE_SCENES="${EXCLUDE_SCENES:-1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F}"
+# Nav VLA recipe: v3 (default, unchanged) or v4 (STOP-collapse fix). Every v4 knob can still be overridden by env.
+#   v4 = soft STOP within STOP_RADIUS_M=1.0 m of the GT end, decoupled STOP head (STOP_USES_POLAR_COND=0, N0/N1 only),
+#        rem-dist head (USE_REM_DIST_HEAD=1, REM_DIST_WEIGHT=0.5), STOP_LABEL_SMOOTHING=0.05, natural-prior quota
+#        BALANCED_BATCH_QUOTA=1,9,3,3, held-out train_cal_dev validation every VAL_EVERY=250 steps + best_bundle/.
+NAV_RECIPE="${NAV_RECIPE:-v3}"
+case "${NAV_RECIPE}" in
+  v3) _D_STOP_RADIUS_M=0.0; _D_STOP_USES_POLAR_COND=1; _D_USE_REM_DIST_HEAD=0; _D_STOP_LABEL_SMOOTHING=0.0
+      _D_BALANCED_BATCH_QUOTA=1,3,2,2; _D_VAL_EVERY=0 ;;
+  v4) _D_STOP_RADIUS_M=1.0; _D_STOP_USES_POLAR_COND=0; _D_USE_REM_DIST_HEAD=1; _D_STOP_LABEL_SMOOTHING=0.05
+      _D_BALANCED_BATCH_QUOTA=1,9,3,3; _D_VAL_EVERY=250 ;;
+  *) echo "FATAL: NAV_RECIPE must be v3 or v4, got '${NAV_RECIPE}'" >&2; exit 2 ;;
+esac
+STOP_RADIUS_M="${STOP_RADIUS_M:-${_D_STOP_RADIUS_M}}"
+STOP_USES_POLAR_COND="${STOP_USES_POLAR_COND:-${_D_STOP_USES_POLAR_COND}}"
+USE_REM_DIST_HEAD="${USE_REM_DIST_HEAD:-${_D_USE_REM_DIST_HEAD}}"
+REM_DIST_WEIGHT="${REM_DIST_WEIGHT:-0.5}"
+STOP_LABEL_SMOOTHING="${STOP_LABEL_SMOOTHING:-${_D_STOP_LABEL_SMOOTHING}}"
+STOP_DECISION_MODE="${STOP_DECISION_MODE:-prob}"
+STOP_REM_DIST_M="${STOP_REM_DIST_M:-1.0}"
+VAL_EVERY="${VAL_EVERY:-${_D_VAL_EVERY}}"
+VAL_MAX_SAMPLES="${VAL_MAX_SAMPLES:-0}"
+case "${STOP_USES_POLAR_COND}" in 0|1) ;; *) echo "FATAL: STOP_USES_POLAR_COND must be 0 or 1" >&2; exit 2 ;; esac
+case "${USE_REM_DIST_HEAD}" in 0|1) ;; *) echo "FATAL: USE_REM_DIST_HEAD must be 0 or 1" >&2; exit 2 ;; esac
+case "${VAL_EVERY}" in ''|*[!0-9]*) echo "FATAL: VAL_EVERY must be a non-negative integer" >&2; exit 2 ;; esac
+case "${VAL_MAX_SAMPLES}" in ''|*[!0-9]*) echo "FATAL: VAL_MAX_SAMPLES must be a non-negative integer" >&2; exit 2 ;; esac
+case "${STOP_DECISION_MODE}" in prob|rem_dist|prob_or_rem_dist) ;; *) echo "FATAL: STOP_DECISION_MODE must be prob|rem_dist|prob_or_rem_dist" >&2; exit 2 ;; esac
 
 BATCH_SIZE="${BATCH_SIZE:-4}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"     # 4 GPUs x bs=4 x ga=4 = global batch 64 (16/rank/step = 2x [1,3,2,2])
@@ -59,7 +88,7 @@ SUBGOAL_COND_MOVE="${SUBGOAL_COND_MOVE:-1}"
 DROP_PREV_ACTION="${DROP_PREV_ACTION:-1}"
 PROPRIO_MODE="${PROPRIO_MODE:-none}"
 DROP_SIM_XY="${DROP_SIM_XY:-1}"
-BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-1,3,2,2}"
+BALANCED_BATCH_QUOTA="${BALANCED_BATCH_QUOTA:-${_D_BALANCED_BATCH_QUOTA}}"
 ACTION_CLASS_WEIGHTS="${ACTION_CLASS_WEIGHTS:-none}"
 ACTION_WEIGHT_CAP="${ACTION_WEIGHT_CAP:-4.0}"
 STOP_OVERSAMPLE_PROB="${STOP_OVERSAMPLE_PROB:-0.0}"
@@ -67,12 +96,20 @@ GCS_RECOVERY_TAR="${GCS_RECOVERY_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/data
 RECOVERY_MIX_FRAC="${RECOVERY_MIX_FRAC:-0.18}"
 WARMUP_STEPS="${WARMUP_STEPS:-125}"
 MASTER_PORT="${MASTER_PORT:-29527}"
-GCS_NAV_CODE_TAR="${GCS_NAV_CODE_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst}"
+if [ "${NAV_RECIPE}" = "v4" ]; then
+  GCS_NAV_CODE_TAR="${GCS_NAV_CODE_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst}"
+else
+  GCS_NAV_CODE_TAR="${GCS_NAV_CODE_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst}"
+fi
 GCS_S2_CODE_TAR="${GCS_S2_CODE_TAR:-gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst}"
 
 JOB_TAG="${SLURM_JOB_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
-RUN_ID="${RUN_ID:-nav_e2e_${ARM}_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
-WORK_ROOT="/tmp/a15_nav_${JOB_TAG}"
+if [ "${NAV_RECIPE}" = "v4" ]; then
+  RUN_ID="${RUN_ID:-nav_e2e_${ARM}_v4_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+else
+  RUN_ID="${RUN_ID:-nav_e2e_${ARM}_10pct_s${SEED}_k${STEPS}_j${JOB_TAG}}"
+fi
+WORK_ROOT="${WORK_ROOT:-/tmp/a15_nav_${JOB_TAG}}"  # override only for dry-run tests
 CACHE_ROOT="${WORK_ROOT}/cache"
 STAGE_ROOT="${WORK_ROOT}/stage"
 OUT_DIR="${WORK_ROOT}/out/${RUN_ID}"
@@ -381,6 +418,24 @@ fi
 if [ -n "${EXCLUDE_SCENES:-}" ] && [ "${EXCLUDE_SCENES^^}" != "NONE" ]; then
   EXTRA_FLAGS+=(--exclude-scenes "${EXCLUDE_SCENES}")
 fi
+# Nav VLA v4 flags: passed only when they differ from the v3 defaults, so a v3 command line is byte-identical.
+V4_FLAGS=()
+[ "${STOP_RADIUS_M}" != "0" ] && [ "${STOP_RADIUS_M}" != "0.0" ] && V4_FLAGS+=(--stop-radius-m "${STOP_RADIUS_M}")
+[ "${USE_REM_DIST_HEAD}" = "1" ] && V4_FLAGS+=(--use-rem-dist-head --rem-dist-weight "${REM_DIST_WEIGHT}")
+[ "${STOP_LABEL_SMOOTHING}" != "0" ] && [ "${STOP_LABEL_SMOOTHING}" != "0.0" ] && V4_FLAGS+=(--stop-label-smoothing "${STOP_LABEL_SMOOTHING}")
+[ "${STOP_DECISION_MODE}" != "prob" ] && V4_FLAGS+=(--stop-decision-mode "${STOP_DECISION_MODE}" --stop-rem-dist-m "${STOP_REM_DIST_M}")
+if [ "${VAL_EVERY}" -gt 0 ]; then
+  if [ -z "${EXCLUDE_SCENES:-}" ] || [ "${EXCLUDE_SCENES^^}" = "NONE" ]; then
+    echo "FATAL: VAL_EVERY=${VAL_EVERY} needs the held-out EXCLUDE_SCENES (train_cal_dev) set" >&2; exit 2
+  fi
+  V4_FLAGS+=(--val-every "${VAL_EVERY}")
+  [ "${VAL_MAX_SAMPLES}" -gt 0 ] && V4_FLAGS+=(--val-max-samples "${VAL_MAX_SAMPLES}")
+fi
+echo "[$(date -u +%FT%TZ)] NAV_RECIPE=${NAV_RECIPE} quota=${BALANCED_BATCH_QUOTA} v4_flags=[${V4_FLAGS[*]:-}]"
+[ "${STOP_USES_POLAR_COND}" = "0" ] && V4_FLAGS+=(--no-stop-uses-polar-cond)
+if [ "${#V4_FLAGS[@]}" -gt 0 ] && [ "${SHARDING}" = "deepspeed" ] && [ "${VAL_EVERY}" -gt 0 ]; then
+  echo "REFUSED: VAL_EVERY>0 (NAV_RECIPE=v4) needs SHARDING=fsdp2" >&2; exit 4
+fi
 
 if [ "${SHARDING}" = "fsdp2" ]; then
   LAUNCH_CMD=("${PYTHON_BIN}" -B -m torch.distributed.run --standalone --nproc_per_node="${NGPUS}" --master_port="${MASTER_PORT}")
@@ -421,6 +476,7 @@ rc=0
   --action-class-weights "${ACTION_CLASS_WEIGHTS}" \
   --action-weight-cap "${ACTION_WEIGHT_CAP}" \
   "${EXTRA_FLAGS[@]}" \
+  ${V4_FLAGS[@]+"${V4_FLAGS[@]}"} \
   --warmup-steps "${WARMUP_STEPS}" \
   --seed "${SEED}" || rc=$?
 
@@ -428,6 +484,11 @@ rc=0
 if [ "${rc}" -eq 0 ] && [ -f "${OUT_DIR}/TRAIN_COMPLETE" ]; then
   echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
   gcloud storage cp -r "${OUT_DIR}/final_bundle" "${GCS_DST}/"
+  if [ -d "${OUT_DIR}/best_bundle" ]; then
+    # Held-out train_cal_dev best checkpoint (VAL_EVERY > 0); best_val.json records its step and metrics.
+    gcloud storage cp -r "${OUT_DIR}/best_bundle" "${GCS_DST}/"
+    gcloud storage ls "${GCS_DST}/best_bundle/policy_weights.safetensors" "${GCS_DST}/best_bundle/best_val.json" >/dev/null
+  fi
   gcloud storage cp "${OUT_DIR}/run_summary.json" "${OUT_DIR}/metrics.jsonl" "${OUT_DIR}/TRAIN_COMPLETE" "${GCS_DST}/"
   gcloud storage ls "${GCS_DST}/TRAIN_COMPLETE" "${GCS_DST}/run_summary.json" "${GCS_DST}/final_bundle/policy_weights.safetensors" >/dev/null
   echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST}"

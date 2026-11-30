@@ -48,6 +48,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from nav_policy import (  # noqa: E402
+    STOP_DECISION_MODES,
     NavPolicyConfig,
     Qwen35NavPolicy,
     load_nav_policy_bundle,
@@ -63,7 +64,7 @@ def emit(payload: Dict[str, object]) -> None:
 def nonfinite_fields(act_out: Dict[str, object]) -> List[str]:
     """Names of policy outputs holding any NaN/Inf (lists of floats or scalars)."""
     bad: List[str] = []
-    for key in ("action_logits", "action_probs", "aux_polar", "stop_prob"):
+    for key in ("action_logits", "action_probs", "aux_polar", "stop_prob", "pred_rem_dist_m"):
         val = act_out.get(key)
         if val is None:
             continue
@@ -94,6 +95,44 @@ def bundle_provenance(effective_bundle: str, meta: Dict[str, object], is_s2: boo
         "bundle_format": str(meta.get("format", "spatial_v2")),
         "da3_metric_exported": da3,
         "nav_bridge_config_present": bcfg_p.is_file(),
+    }
+
+
+def apply_stop_overrides(
+    cfg: object,
+    stop_threshold: Optional[float] = None,
+    stop_rem_dist_m: Optional[float] = None,
+    stop_decision_mode: Optional[str] = None,
+    suppress_stop: bool = False,
+) -> Dict[str, object]:
+    """Apply eval-time STOP-rule overrides onto a loaded policy config; returns the effective settings.
+
+    `suppress_stop` (calibration traces only) sets `stop_threshold = inf`, which `decide_stop` never crosses.
+    """
+    if stop_decision_mode is not None:
+        if stop_decision_mode not in STOP_DECISION_MODES:
+            raise ValueError(f"--stop-decision-mode must be one of {STOP_DECISION_MODES}, got {stop_decision_mode!r}")
+        if stop_decision_mode != "prob" and not bool(getattr(cfg, "use_rem_dist_head", False)):
+            raise ValueError(f"--stop-decision-mode {stop_decision_mode} needs a bundle with use_rem_dist_head=True")
+        setattr(cfg, "stop_decision_mode", stop_decision_mode)
+    if stop_threshold is not None:
+        if not (0.0 <= float(stop_threshold) <= 1.0):
+            raise ValueError(f"--stop-threshold must be in [0, 1], got {stop_threshold}")
+        setattr(cfg, "stop_threshold", float(stop_threshold))
+    if stop_rem_dist_m is not None:
+        if not (math.isfinite(float(stop_rem_dist_m)) and float(stop_rem_dist_m) >= 0.0):
+            raise ValueError(f"--stop-rem-dist-m must be a finite value >= 0, got {stop_rem_dist_m}")
+        setattr(cfg, "stop_rem_dist_m", float(stop_rem_dist_m))
+    if suppress_stop:
+        setattr(cfg, "stop_threshold", float("inf"))
+    thr = float(getattr(cfg, "stop_threshold", 0.5))
+    return {
+        "stop_threshold": thr if math.isfinite(thr) else None,
+        "stop_suppressed": bool(suppress_stop),
+        "stop_decision_mode": str(getattr(cfg, "stop_decision_mode", "prob")),
+        "stop_rem_dist_m": float(getattr(cfg, "stop_rem_dist_m", 1.0)),
+        "use_rem_dist_head": bool(getattr(cfg, "use_rem_dist_head", False)),
+        "stop_uses_polar_cond": getattr(cfg, "stop_uses_polar_cond", None),
     }
 
 
@@ -129,6 +168,10 @@ def main() -> None:
     ap.add_argument("--image-size", type=int, default=256)
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--warmup-steps", type=int, default=2)
+    ap.add_argument("--stop-threshold", type=float, default=None, help="Override the bundle's p(STOP) threshold")
+    ap.add_argument("--stop-rem-dist-m", type=float, default=None, help="Override the remaining-distance STOP threshold (m)")
+    ap.add_argument("--stop-decision-mode", type=str, default=None, choices=list(STOP_DECISION_MODES))
+    ap.add_argument("--suppress-stop", action="store_true", help="Calibration traces only: never emit STOP (tau = inf)")
     args = ap.parse_args()
 
     device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
@@ -160,6 +203,13 @@ def main() -> None:
         else:
             policy, meta = load_nav_policy_bundle(effective_bundle, device=device, param_dtype=param_dtype)
     policy.eval()
+    stop_settings = apply_stop_overrides(
+        policy.cfg,
+        stop_threshold=args.stop_threshold,
+        stop_rem_dist_m=args.stop_rem_dist_m,
+        stop_decision_mode=args.stop_decision_mode,
+        suppress_stop=bool(args.suppress_stop),
+    )
     provenance = bundle_provenance("" if args.tiny else effective_bundle, meta, is_s2)
 
     img_size = int(policy.cfg.image_size)
@@ -215,6 +265,7 @@ def main() -> None:
             "history_frames": int(policy.cfg.history_frames),
             "action_exit_layer": getattr(policy.cfg, "action_exit_layer", None),
             "fast_deltanet_backend": getattr(policy.cfg, "fast_deltanet_backend", None),
+            **stop_settings,
             "load_s": load_s,
             "peak_vram_gib": peak_vram_gib,
         }

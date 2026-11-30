@@ -1,0 +1,43 @@
+# Lane: `spatial_v2_v11/orchard_nav_n0_v4_full2500` — Official Stage-4b `N0_v4` (`NAV_RECIPE=v4`, `2,500` Steps) on Orchard `4× H100`
+
+## Context
+Diagnostic `diag_n0_stop_collapse.md` proved `N0` v3's `36.3%` OSR vs `0.33%` SR came from 3 training-recipe causes (single-frame STOP memorization `20×`, `polar_cond` `r=0` sentinel shortcut into `stop_head`, and `3:2:2` turn-oversampling).
+Checkpoint `#57` built and dual-env verified (`79/79` `p1cpu` + `79/79` `tf530`) the backward-compatible **Nav VLA v4 recipe** in `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst` (`sha256 b15a1108184abb74da36b2bf89e542d2b3be325e2a9bf7884b830b56fcfaa7f8`):
+- Soft STOP positives within `<= 1.0 m` remaining GT path (`5,701` frames vs `998`), `stop_uses_polar_cond=False`, dense `rem_dist_head` (`w=0.5`), `stop_label_smoothing=0.05`, natural-prior `1,9,3,3` quota (`~1.75×` STOP replay, `60/20/20` move split), in-loop held-out `train_cal_dev` validation every `250` steps exporting `best_bundle/` alongside `final_bundle/`.
+
+This is a **brand-new v4 baseline training run** (Stage-2 `177075` rerun stays strictly held awaiting user approval; Audit #7 runs in parallel per launch-while-cross-check policy).
+
+## Exact Procedure
+1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
+   - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch pre-existing `preempt` jobs `174491`/`174492`).
+   - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` (`b15a1108...`) exists via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
+   - Run `ORCH_SUBMIT_DRY_RUN=1` first, verify `GCS_CODE_TAR` points to `nav_e2e_code_v4_fsdp2.tar.zst` and `--mem=512G`, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
+     ```bash
+     ssh orchard 'export GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst \
+       NAV_RECIPE=v4 \
+       ARM=N0 \
+       STEPS=2500 \
+       SEED=17 \
+       RUN_ID=nav_e2e_N0_v4_10pct_s17_k2500 \
+       GCS_DST=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500 \
+       GCS_LIVE_LOG_URI=gs://cmu-gpucloud-jjyeung/orchard_live_logs/nav_e2e_N0_v4_10pct_s17_k2500 \
+       SBATCH_EXTRA="-J a15_nav_n0v4 --time=14:00:00"; \
+       bash -s train_nav' < /scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh
+     ```
+   - Save returned `JOB_ID` to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n0_v4_full2500_submit.txt`.
+2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation Closely, Then 5-Minute Cadence:**
+   - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
+   - Verify at step 30: `NAV_RECIPE=v4`, `72/72` FP32 GDN, `59,111` samples / `56` scenes (`5/5` `EXCLUDE_SCENES`), `5,701` soft-STOP positives, `1,9,3,3` quota, finite `loss`/`rem_dist_loss`, peak VRAM `< 50 GiB`, RSS `< 250/512 GiB`.
+   - Verify at step 250 (`~22 min` in): first FSDP2 in-loop `train_cal_dev` validation completes with NO deadlock, logs finite `val_terminal_stop_auroc`, `val_near1m_stop_auroc`, `val_rem_dist_mae_m`, `val_move3_acc`, and exports `best_bundle/` cleanly!
+   - Remember background shell 2h limit: cleanly restart the 5-min poller before 2h (or exit cleanly reporting current step so orchestrator hands off!).
+   - **STOP IMMEDIATELY ON FAILURE (ZERO automatic retries!):** Pull full GCS live logs + `sacct`, diagnose exact root cause, write failure receipt, and stop.
+3. **Verify All Acceptance Checks on `COMPLETED 0:0`:**
+   - Download `run_summary.json`, `metrics.jsonl`, `TRAIN_COMPLETE`, `best_bundle/nav_policy_config.json`, `best_bundle/best_val.json` (if present), and `final_bundle/nav_policy_config.json` from `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500/` into `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n0_v4_full2500/`.
+   - Confirm BOTH `best_bundle/policy_weights.safetensors` and `final_bundle/policy_weights.safetensors` + `TRAIN_COMPLETE` exist on GCS.
+   - Write `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_orchard_nav_n0_v4_full2500.md` reporting full `val_history` across steps `250..2500` (`val_terminal_stop_auroc`, `val_near1m_stop_auroc`, `val_rem_dist_mae_m`, `val_move3_acc`, `best_val_step`), training convergence, cold-reload parity (`0.0` across all 4 heads), `72/72` FP32 GDN, `MaxRSS`, peak VRAM, and elapsed time.
+   - Clean up ALL background shells before returning and report back in `<= 15` lines.
+
+## Hard Constraints
+- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2** (`177075` rerun is held awaiting user approval).
+- **ZERO automatic retries, ZERO writes to `/project` or `/home`, ZERO code edits, ZERO deletions, ZERO Git.**
+- **ONLY `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.**
