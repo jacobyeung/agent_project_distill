@@ -1,0 +1,116 @@
+{
+  "written_utc": "2026-11-30T20:25Z",
+  "written_et": "2026-11-30 15:25 EST",
+  "role": "distill_orch (Spatial-V2 v1.1 single-checkpoint distillation + VLA orchestrator on trinity-2-18; separate from CVPR SPLIT agent_project orchestrator)",
+  "head": {
+    "repo_distill_push": "spatial-v2 (Checkpoint #63 2631b04 + this Checkpoint #64 handoff commit; remote git@github.com:jacobyeung/agent_project_distill.git)",
+    "prior_handoff_doc": "/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/HANDOFF_DISTILL_ORCH_20261130_1521EST.md",
+    "findings_ledger": "/data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md"
+  },
+  "user_rulings_today": [
+    "2026-11-30 15:20-15:21 EST (verbatim): Q1 cluster-killed reruns scoped to Trinity only ('One yes'), Q2 heavy-IO threshold raised to >2 TB on Orchard/GCS/scratch while keeping >30 GB on Trinity /home and /data* NFS ('two, yes'), Q3 Orchard recovery & Stage-2/N0_v4 launch ('Three. Hold off, I will launch a new orchestrator agent.'). Applied to /home/jjyeung/.claude/CLAUDE.md lines 8 and 18."
+  ],
+  "results_banked_today": [
+    {
+      "item": "Official 6-bench zero-tool Spatial QA baselines (8,865 Qs, HF_PREFILL_ANSWER=1, <0.13% trunc)",
+      "numbers": "B0-direct (JOB 177423) vs B1 m544 (JOB 177412): vsi5130 51.05% vs 63.57% (+12.52 pp), revsi999 44.59% vs 44.93%, vsti450 58.20% vs 51.33% (-6.87 pp), dsi 44.10% vs 41.80% (-2.30 pp), egoexo4d_2ab 25.46% vs 26.93%, dev_twins 26.73% (34.42%*) vs 29.54%.",
+      "pointer": "gs://cmu-gpucloud-jjyeung/spatial_v2/eval7/; /data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md"
+    },
+    {
+      "item": "Official Stage-4a LIBERO Manipulation VLA baselines (876 eps: 500 LIBERO-Spatial + 376 zero-demo LIBERO-Plus +Cam)",
+      "numbers": "B0 (JOB 176727) 87.20% Spatial / 83.24% +Cam / 85.50% pooled vs B1 m544 (JOB 176717) 85.00% Spatial / 53.46% +Cam (-29.78 pp) / 71.46% pooled (-14.04 pp, McNemar p=6.6e-16).",
+      "pointer": "gs://cmu-gpucloud-jjyeung/vla_libero/B{0,1}_spd5_s0_s17_k10_j1767{27,17}/"
+    },
+    {
+      "item": "Orchard Habitat Mesa 26.3.1 software EGL solved, Neon-audited (PASS), and NVIDIA-vs-Mesa pixel-parity verified",
+      "numbers": "60 frames across 3 unseen MP3D scenes on RTX 3080 Ti: PSNR 45.57 dB (>=35), SSIM 0.9970 (>=0.99), MAD 0.654/255, p95 |delta| 2/255. Orchard 4-GPU H100 smoke (JOB 177637) PASS (0 blank frames).",
+      "pointer": "bluesky_20261128/reports/receipt_mesa_vs_nvidia_render_parity.md; gs://cmu-gpucloud-jjyeung/nav_e2e_vla/eval_assets/nav_mesa_llvmpipe_26.3.1.tar.zst (be6f6f8f)"
+    },
+    {
+      "item": "Official Stage-4b R2R-CE v3 closed-loop baselines (val_unseen_600_s0, 600/600 eps, 11/11 unseen scenes, 0 blank frames)",
+      "numbers": "N0 v3 (177444/177638): SR 0.33% [0.0,1.1], SPL 0.20%, OSR 36.33% [31.8,40.7], NE 8.09m, coll 5.07%, policy/e2e p95 61.8/83.9ms. N1 v3 (177539/177644): SR 1.50% [0.8,2.0], SPL 0.90%, OSR 40.67% [32.8,47.4], NE 8.17m, coll 5.49%, policy/e2e p95 62.2/83.9ms.",
+      "pointer": "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_{N0,N1}_10pct_s17_k2500/; gs://cmu-gpucloud-jjyeung/nav_e2e_vla/eval/evalhab_{N0,N1}_k2500_val_unseen_600_s0/"
+    },
+    {
+      "item": "Root-cause diagnosis of v3 STOP collapse + Nav VLA v4 live H100 open-loop proof + FINAL signed-off v4 code tar",
+      "numbers": "Live H100 N0_v4 (JOB 177653 through step 1902/2500 before shared-node SIGBUS): 7 held-out train_cal_dev passes hit val_near1m_stop_auroc 0.9302, val_terminal_stop_auroc 0.9076, val_move3_acc 75.25%, rem_dist_mae 1.88m, 16.9x STOP separation (0.864 vs 0.051 median p_stop). Final v4 code after 4 Astra-6.2 audits: 110/110 sequential PASS in BOTH p1cpu (5.12.1) and tf530 (5.3.0), zero reruns.",
+      "pointer": "Commit 2631b04; bluesky_20261128/reports/receipt_fix_audit7d_final_nav_v4.md; gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst (sha256 cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a, 195,877 B); train_cal_dev assets cb47340c"
+    },
+    {
+      "item": "Read-only Orchard recovery inventory & audited 14/14-patched restore kit draft (zero Orchard touches)",
+      "numbers": "d5_s0.json recovered byte-for-byte (sha256 3159848f...86cd9, 50 eps / 6,281 frames); plus_camera_ids.json regenerator pinned to sha 9be97c3a...f658; bash -n PASS, 9/9 Python AST PASS, 0 deletion tokens.",
+      "pointer": "Commit 2631b04; bluesky_20261128/reports/{orchard_recovery_inventory,audit_orchard_restore_draft,receipt_patch_orchard_restore_kit}.md; bluesky_20261128/orchard_restore_draft/rebuild_orchard_envs.sh"
+    }
+  ],
+  "active_runs": [],
+  "external_untouched_orchard_jobs": [
+    {
+      "job_ids": ["174491", "174492"],
+      "partition": "preempt",
+      "state": "PD (pre-existing, not owned by distill_orch)",
+      "rule": "NEVER cancel or touch."
+    }
+  ],
+  "survives_vs_dies_inventory": {
+    "survives_session_close": [
+      "All code, reports, briefs, and restore kit on GitHub origin/spatial-v2 (Checkpoint #63 2631b04 + #64) and locally in /scratch/jjyeung/repo_distill_push and /scratch/jjyeung/orch_home_distill/bluesky_20261128/.",
+      "All verified datasets, code tars, Habitat/Mesa tars, and completed B0/B1/N0/N1 checkpoints on GCS gs://cmu-gpucloud-jjyeung/.",
+      "Intact Trinity gcloud credentials at /scratch/jjyeung/gcloud_cfg_orchard/ (7.6 MB) and wrapper /scratch/jjyeung/gcloud_local/gcloud_orchard.sh.",
+      "Design record /data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md and updated global rules /home/jjyeung/.claude/CLAUDE.md."
+    ],
+    "dies_with_session_needs_rearm": [
+      {
+        "item": "queue_watcher.sh (stopped cleanly at handoff)",
+        "resume_cmd": "bash /home/jjyeung/agent_project/agent/scripts/queue_watcher.sh (run in background)"
+      },
+      {
+        "item": "lanemsg agy-relay (exits when outgoing agy session ends)",
+        "resume_cmd": "Auto-started when new orchestrator runs lanemsg register / adopt"
+      },
+      {
+        "item": "15-min orchestrator check timer (cancelled cleanly at handoff)",
+        "resume_cmd": "Schedule new timer once active runs start"
+      }
+    ]
+  },
+  "lane_rebinding": {
+    "live_lanes_to_adopt": [],
+    "note": "All spatial_v2_v11/* worker and audit lanes completed cleanly and wrote receipts before handoff; zero active subagent processes on trinity-2-18 or trinity-2-28."
+  },
+  "round_registry": {
+    "latest_github_checkpoint": "#64 (Checkpoint #63 = 2631b04)",
+    "latest_nav_v4_audit": "Audit #7d closed (FINAL sign-off, 110/110 sequential dual-env PASS, sha256 cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a)",
+    "gcs_verified_code_tars": {
+      "stage2": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst (f22c174e)",
+      "stage3": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst (159e269e)",
+      "vla_libero_s2": "gs://cmu-gpucloud-jjyeung/vla_libero/code/vla_libero_s2_code_v1.tar.zst (a89f2e0f)",
+      "nav_v3_untouched": "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst (65c68ca6)",
+      "nav_v4_final": "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst (cc1aefc0)"
+    }
+  },
+  "open_user_decisions": [
+    {
+      "id": "SAVED_USER_QUESTIONS.md#L337",
+      "topic": "Orchard /project/community/jjyeung/ active deletion sweep (2026-11-30 09:00-09:08 EST) & restore clearance",
+      "status": "OPEN — USER 15:21 EST held off for new orchestrator",
+      "first_check_when_cleared": "Inspect what remains on Orchard /project/community/jjyeung/ (specifically whether okh7/i_bb09a77d/m.tar survived!) and run bluesky_20261128/orchard_restore_draft/rebuild_orchard_envs.sh (starting with minimal gcloud + e_sv + Qwen3.5-9B so Stage-2 launches immediately, then e_lb/osmesa/LIBERO + PACK_TO_GCS=1)."
+    }
+  ],
+  "do_not_redo": [
+    "B0 and B1 6-bench zero-tool Spatial QA evals (JOB 177423, 177412 — banked on GCS).",
+    "B0 and B1 LIBERO-Spatial + LIBERO-Plus +Cam 10k VLA baselines (JOB 176727, 176717 — banked on GCS).",
+    "N0 and N1 v3 600-ep closed-loop Habitat Mesa evals (JOB 177638, 177644 — banked on GCS).",
+    "NVIDIA EGL vs Mesa 26.3.1 render parity test (PSNR 45.57 dB, SSIM 0.9970 — PASS).",
+    "Further Nav VLA v4 static audit loops (already closed 4 Astra-6.2 audits #7/#7b/#7c/#7d and 110/110 sequential dual-env PASS; next test is real Orchard H100 training + closed-loop train_cal_dev trace!).",
+    "Re-drafting Orchard restore kit from scratch (already drafted, audited against all 8 launchers, and 14/14 findings patched in bluesky_20261128/orchard_restore_draft/)."
+  ],
+  "session_notes": [
+    "NEVER run p1cpu and tf530 pytest suites in parallel on trinity-2-28 (2-rank torchrun rendezvous collides on free TCP ports with EADDRINUSE); run sequentially.",
+    "NEVER touch GPUs on trinity-2-28 (occupied by mgaur; CPU-only tests only on 2-28). Trinity-2-18 has 7x RTX 3080 Ti idle.",
+    "NEVER retry hung SSH to trinity-0-13 or trinity-3-30.",
+    "ALWAYS use /scratch/jjyeung/gcloud_local/gcloud_orchard.sh from Trinity (Orchard /home/.config/gcloud only has flame-login SA which gets 403 on cmu-gpucloud-jjyeung).",
+    "NEVER pipe 2>&1 into zstd/tar when packing .tar.zst, and always verify repacks with zstd -dc | tar -tf - + re-download sha256sum -c.",
+    "NEVER reuse an old GCS_DST containing stale files from an earlier Nav v4 export (end-of-run publish_best_bundle enforces exact remote file-set equality and fails closed).",
+    "Codex CLI quota exhausted until Dec 3; single targeted nv_agent.sh --model astra-6.2 --effort high --read-only works cleanly in 3-4 min (use sparingly, no parallel spikes)."
+  ]
+}
