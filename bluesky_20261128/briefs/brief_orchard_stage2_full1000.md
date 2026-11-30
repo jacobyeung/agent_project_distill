@@ -21,7 +21,7 @@ All 5 Spatial-V2 v1.1 pipeline stages have passed Orchard `4x H100` smokes, and 
        USE_GAUGE_TWINS=0 \
        GCS_OUT_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v11_final \
        GCS_LIVE_LOG_URI=gs://cmu-gpucloud-jjyeung/orchard_live_logs/s2_v11_full1000 \
-       SBATCH_EXTRA="-J a15_s2_full1000 --time=10:00:00"
+       SBATCH_EXTRA="-J a15_s2_full1000 --time=10:00:00"; \
        bash -s stage2' < /scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh
      ```
    - Save the returned `JOB_ID` to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/s2_v11_full1000_submit.txt`.

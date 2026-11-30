@@ -1832,3 +1832,60 @@ def test_orchard_launcher_client_preflight_before_bundle_pull_gl_default_and_sin
         assert res.returncode == 0, res.stderr[-3000:]
         out = f["gcs"] / "bkt" / "out" / root
         assert (out / "eval" / "eval_summary.json").is_file() and not (out / "eval" / "eval").exists()
+
+
+# ---------------------------------------------------------------------------
+# Orchard JOB 177434: e_lb/bin/python and e_sv/bin/python are PEP-405 venv symlinks to one base python3.10
+# ---------------------------------------------------------------------------
+
+_FAKE_BASE_PY = r"""#!/usr/bin/env bash
+{ echo "ARGV $*"; echo "ENV PYTHONPATH=${PYTHONPATH:-} HOME=${HOME} MUJOCO_GL=${MUJOCO_GL:-} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH:-} PYOPENGL_PLATFORM=${PYOPENGL_PLATFORM:-}"; echo "ARGV0 $0"; } >> "${FAKE_PY_LOG}"
+out=""; prev=""
+for a in "$@"; do [ "${prev}" = "--out-dir" ] && out="${a}"; prev="${a}"; done
+if [ -n "${out}" ]; then mkdir -p "${out}"; echo '{"cells": {}}' > "${out}/eval_summary.json"; fi
+exit 0
+"""
+
+
+def test_orchard_launcher_split_env_when_venv_pythons_symlink_same_base(tmp_path: Path):
+    """Two venvs whose bin/python symlink to the SAME executable stay split: preflight first, then --policy-python."""
+    root = tmp_path / "sym"
+    base = root / "venvs" / "base" / "bin" / "python3.10"
+    base.parent.mkdir(parents=True)
+    base.write_text(_FAKE_BASE_PY)
+    base.chmod(0o755)
+    py = {}
+    for env_name in ("e_lb", "e_sv"):
+        (root / "venvs" / env_name / "bin").mkdir(parents=True)
+        py[env_name] = root / "venvs" / env_name / "bin" / "python"
+        py[env_name].symlink_to(base)
+    assert os.path.realpath(py["e_lb"]) == os.path.realpath(py["e_sv"]) == os.path.realpath(base)
+
+    shared = root / "fake" / "gcloud.log"
+    res, _, f = _run_eval_only_launcher(root, with_plus_ids=True, env_over={
+        "PYTHON_BIN": str(py["e_sv"]), "EVAL_PYTHON_BIN": str(py["e_lb"]), "FAKE_PY_LOG": str(shared)})
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    assert "SPLIT_EVAL_ENV=1" in res.stdout, res.stdout[-3000:]
+    lines = shared.read_text().splitlines()
+    pre = [i for i, ln in enumerate(lines) if "eval client OK" in ln]  # inside the multi-line -c preflight script
+    pull = [i for i, ln in enumerate(lines) if "storage cp -r gs://bkt/vla/s4_smoke/vla_consolidated_bundle/*" in ln]
+    assert len(pre) == 1 and len(pull) == 1 and pre[0] < pull[0], lines
+    argv0_after_pre = next(ln for ln in lines[pre[0]:] if ln.startswith("ARGV0 "))
+    assert argv0_after_pre == f"ARGV0 {py['e_lb']}", lines  # preflight ran through the e_lb symlink, not base
+    evals = [i for i, ln in enumerate(lines) if ln.startswith("ARGV ") and "eval_spatial_v2_libero.py" in ln]
+    assert len(evals) == 2, lines
+    for i in evals:
+        assert f"--policy-python {py['e_sv']} " in lines[i] and "--policy-pythonpath" in lines[i], lines[i]
+        assert lines[i + 2] == f"ARGV0 {py['e_lb']}", lines[i:i + 3]
+        assert f"{f['proj']}/kit/shims" in lines[i + 1]
+
+    # Control: the same venv interpreter reached through a symlinked bin dir stays in-process (no split).
+    alias = root / "venvs" / "e_sv_alias_bin"
+    alias.symlink_to(py["e_sv"].parent)
+    shared2 = tmp_path / "same" / "fake" / "gcloud.log"
+    res, _, _ = _run_eval_only_launcher(tmp_path / "same", with_plus_ids=True, env_over={
+        "PYTHON_BIN": str(py["e_sv"]), "EVAL_PYTHON_BIN": str(alias / "python"), "FAKE_PY_LOG": str(shared2)})
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert "SPLIT_EVAL_ENV=0" in res.stdout, res.stdout[-3000:]
+    log2 = shared2.read_text()
+    assert "eval client OK" not in log2 and "--policy-python" not in log2, log2

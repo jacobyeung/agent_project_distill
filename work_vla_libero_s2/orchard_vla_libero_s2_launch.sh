@@ -43,7 +43,8 @@
 # Closed-loop eval runs in two pinned envs (Orchard has no single env with both stacks): the MuJoCo client runs under
 # EVAL_PYTHON_BIN (e_lb: mujoco 3.2.3, robosuite 1.4.0, torch 2.6 CPU, no transformers) and spawns
 # libero_policy_worker.py under PYTHON_BIN (e_sv: torch 2.6 cu124, transformers 5.3, DA3) via --policy-python.
-# When EVAL_PYTHON_BIN == PYTHON_BIN the policy runs in-process.
+# When EVAL_PYTHON_BIN and PYTHON_BIN name the same venv interpreter (same canonical bin dir + basename) the policy
+# runs in-process.
 # ==============================================================================
 
 set -euo pipefail
@@ -251,13 +252,22 @@ orch_gl_default() {  # kit vl_env.sh sim_env: MUJOCO_GL from st/gl (whitespace s
 }
 EVAL_HOME="${WORK_ROOT}/fake_home"  # robosuite/LIBERO/NVIDIA GL never touch the real ~/ (.libero, .cache, .nv)
 EVAL_CLIENT_PYTHONPATH="${PYTHONPATH}"
+# Interpreter identity = canonical parent dir + basename. Never follow the final python symlink: PEP-405 venvs
+# (e_lb/bin/python, e_sv/bin/python) symlink to the same base python3.10, yet each loads its own site-packages.
+py_env_identity() {
+  local p="$1" d
+  case "${p}" in */*) ;; *) p="$(command -v "${p}" 2>/dev/null || echo "${p}")" ;; esac
+  d="$(cd "$(dirname "${p}")" 2>/dev/null && pwd -P)" || d="$(dirname "${p}")"
+  printf '%s/%s\n' "${d}" "$(basename "${p}")"
+}
 SPLIT_EVAL_ENV=0
-if [ "$(readlink -f "${EVAL_PYTHON_BIN}")" != "$(readlink -f "${PYTHON_BIN}")" ]; then
+if [ "$(py_env_identity "${EVAL_PYTHON_BIN}")" != "$(py_env_identity "${PYTHON_BIN}")" ]; then
   SPLIT_EVAL_ENV=1
   KIT_SHIMS="${ORCHARD_LIBERO_ROOT}/kit/shims"
   EVAL_CLIENT_PYTHONPATH="${CODE_ROOT}:${SCRIPT_DIR}"
   if [ -d "${KIT_SHIMS}" ] && [ "${EVAL_KIT_SHIMS:-1}" = "1" ]; then EVAL_CLIENT_PYTHONPATH="${KIT_SHIMS}:${EVAL_CLIENT_PYTHONPATH}"; fi
 fi
+echo "[$(date -u +%FT%TZ)] SPLIT_EVAL_ENV=${SPLIT_EVAL_ENV} (client $(py_env_identity "${EVAL_PYTHON_BIN}"), policy $(py_env_identity "${PYTHON_BIN}"))"
 EVAL_CLIENT_PREFLIGHT_DONE=0
 eval_client_preflight() {
   [ "${SPLIT_EVAL_ENV}" = "1" ] || return 0
