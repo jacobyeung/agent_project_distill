@@ -71,6 +71,9 @@ DEFAULT_PLUS_CAMERA_IDS = Path(
 )
 WORKER_SCRIPT = THIS_DIR / "libero_policy_worker.py"
 IPC_PREFIX = "IPC_JSON:"
+# Set by the SIGTERM handler main() installs: close() then gives the policy worker a short grace before terminate().
+_TERMINATING = False
+SIGTERM_QUIT_GRACE_S = 5.0
 
 
 class NonFiniteActionChunkError(RuntimeError):
@@ -593,7 +596,11 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
         self._reader.start()
         atexit.register(self.close)
 
-        ready = self._recv(timeout_s=float(startup_timeout_s))
+        try:
+            ready = self._recv(timeout_s=float(startup_timeout_s))
+        except BaseException:  # SIGTERM (SystemExit) / timeout during the cold load: never leave the worker running
+            self.close()
+            raise
         if not ready.get("ready"):
             self.close()
             raise RuntimeError(f"libero_policy_worker failed to start: {ready}")
@@ -712,7 +719,7 @@ class RemoteSpatialV2LiberoPolicy(SpatialV2LiberoPolicy):
             return
         try:
             self._send({"cmd": "quit"})
-            proc.wait(timeout=60)
+            proc.wait(timeout=SIGTERM_QUIT_GRACE_S if _TERMINATING else 60)
         except Exception:  # noqa: BLE001 - shutdown is best effort; terminate below
             pass
         if proc.poll() is None:
@@ -1107,8 +1114,10 @@ def worker_jsonl_files(cell_dir: Path) -> List[Tuple[int, Path]]:
     return _numbered_files(cell_dir, r"w(\d+)\.jsonl")
 
 
-def _load_worker_meta(path: Path, *, cell_spec: str, worker: int, workers: int) -> Dict[str, Any]:
-    """Existing meta (resume) keeps its earlier runs; a different cell or sharding fails closed."""
+def _load_worker_meta(
+    path: Path, *, cell_spec: str, worker: int, workers: int, bundle_dir: str | Path, episode_keys_sha256: str
+) -> Dict[str, Any]:
+    """Existing meta (resume) keeps its earlier runs; a different cell, sharding, bundle or episode set fails closed."""
     if not path.is_file():
         return {}
     prev = json.loads(path.read_text(encoding="utf-8"))
@@ -1116,6 +1125,18 @@ def _load_worker_meta(path: Path, *, cell_spec: str, worker: int, workers: int) 
         raise RuntimeError(
             f"{path} was written for cell={prev.get('cell')!r} worker={prev.get('worker')}/{prev.get('workers')}, not "
             f"cell={cell_spec!r} worker={worker}/{workers}; resume with the same sharding or use a fresh --out-dir"
+        )
+    prev_bundle = prev.get("bundle_dir")
+    if prev_bundle is None or Path(str(prev_bundle)).resolve() != Path(str(bundle_dir)).resolve():
+        raise RuntimeError(
+            f"{path} was written for bundle {prev_bundle!r}, not {str(bundle_dir)!r}; resume with the same "
+            f"--bundle-dir or use a fresh --out-dir"
+        )
+    prev_sha = prev.get("episode_keys_sha256", (prev.get("libero_binding") or {}).get("episode_keys_sha256"))
+    if prev_sha != episode_keys_sha256:
+        raise RuntimeError(
+            f"{path} planned episode set episode_keys_sha256={prev_sha!r}, not {episode_keys_sha256!r}; resume with "
+            f"the same cell caps or use a fresh --out-dir"
         )
     return prev
 
@@ -1382,7 +1403,10 @@ def run_libero_cell(
     max_steps = MAX_STEPS_BY_SUITE.get(suite_name, 220)
 
     meta_path = cell_dir / f"w{worker}_meta.json"
-    meta = _load_worker_meta(meta_path, cell_spec=cell_spec, worker=worker, workers=workers)
+    meta = _load_worker_meta(
+        meta_path, cell_spec=cell_spec, worker=worker, workers=workers,
+        bundle_dir=str(getattr(policy, "bundle_dir", "")), episode_keys_sha256=binding_receipt["episode_keys_sha256"],
+    )
     lat0 = len(policy.latencies_ms)
     ipc0 = len(getattr(policy, "ipc_roundtrip_ms", []) or [])
     chunks0 = int(getattr(policy, "action_chunks_total", 0))
@@ -1407,6 +1431,8 @@ def run_libero_cell(
         worker=int(worker),
         workers=int(workers),
         worker_pairs=[[int(t), int(k)] for t, k in pairs],
+        smoke_caps={"max_tasks": int(limit_tasks), "max_episodes_per_task": int(max_episodes_per_task)},
+        episode_keys_sha256=binding_receipt["episode_keys_sha256"],
         libero_binding=binding_receipt,
         bundle_dir=str(getattr(policy, "bundle_dir", "")),
         geo_to_base_mode=getattr(policy, "geo_to_base_mode", None),
@@ -1650,6 +1676,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                     help="Parallel worker: write only w{worker}.jsonl + w{worker}_meta.json (no summary.json / eval_summary.json)")
     ap.add_argument("--merge-only", action="store_true",
                     help="Load no policy; strictly merge w0..w{workers-1} shards of --cells into summary.json + eval_summary.json")
+    ap.add_argument("--ready-marker-file", type=str, default="",
+                    help="Write this JSON file atomically once the policy is loaded and warmed up, before any MuJoCo "
+                         "step (the launcher serializes EVAL_WORKERS cold loads on it)")
     ap.add_argument("--warmup-calls", type=int, default=1,
                     help="Untimed dummy forwards at policy startup (in the worker for --policy-python)")
     ap.add_argument("--limit-tasks", "--max-tasks", dest="limit_tasks", type=int, default=0,
@@ -1678,14 +1707,70 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return args
 
 
+def _sigterm_to_system_exit(signum: int, frame: Any) -> None:
+    """SIGTERM -> SystemExit(143) once, so `finally: policy.close()` and atexit stop the policy worker subprocess."""
+    global _TERMINATING
+    if _TERMINATING:  # already unwinding: let close() finish its bounded quit/terminate/kill sequence
+        return
+    _TERMINATING = True
+    raise SystemExit(143)
+
+
+def _install_sigterm_handler() -> Any:
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    return signal.signal(signal.SIGTERM, _sigterm_to_system_exit)
+
+
+def write_ready_marker(path: str | Path, args: argparse.Namespace, policy: Any) -> None:
+    """Atomic `--ready-marker-file`: the policy is loaded and warmed up (its host-RAM load peak is over)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(p, {
+        "ready": True,
+        "pid": int(os.getpid()),
+        "worker": int(args.worker),
+        "workers": int(args.workers),
+        "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "warmup": dict(getattr(policy, "warmup_receipt", None) or {"calls": 0}),
+    })
+    print(f"[LIBERO Eval] ready marker -> {p}", flush=True)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    import signal
+
+    global _TERMINATING
     args = parse_args(argv)
+    _TERMINATING = False
+    prev_handler = _install_sigterm_handler()
+    try:
+        _main(args)
+    finally:
+        if prev_handler is not None:
+            signal.signal(signal.SIGTERM, prev_handler)
+
+
+def _main(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.merge_only:  # no policy, no GPU, no LIBERO import: aggregate the --no-merge worker shards only
         _run_eval(args, None, out_dir)
         return
+    policy: Any = None
+    try:
+        policy = _build_policy(args)
+        _run_eval(args, policy, out_dir)
+    finally:
+        if policy is not None and hasattr(policy, "close"):
+            policy.close()
+
+
+def _build_policy(args: argparse.Namespace) -> Any:
     if args.policy_python:
         policy = RemoteSpatialV2LiberoPolicy(
             bundle_dir=args.bundle_dir,
@@ -1712,11 +1797,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             replan_steps=args.replan_steps,
             tokenizer_path=args.tokenizer_path or None,
         )
-    try:
-        _run_eval(args, policy, out_dir)
-    finally:
-        if hasattr(policy, "close"):
-            policy.close()
+    return policy
 
 
 def resolve_device(name: str) -> str:
@@ -1733,6 +1814,8 @@ def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
     if args.offline_smoke:
         if hasattr(policy, "warmup"):
             policy.warmup(args.warmup_calls)
+        if args.ready_marker_file:
+            write_ready_marker(args.ready_marker_file, args, policy)
         receipt = run_offline_pose_free_smoke(policy, out_dir=out_dir, num_steps=args.smoke_steps, seed=args.seed)
         print(json.dumps(receipt, indent=2), flush=True)
         return
@@ -1746,10 +1829,16 @@ def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
             cell_summaries[cell] = aggregate_libero_cell(
                 libero_cell_dir(out_dir, cell), cell, strict=True, expected_workers=args.workers
             )
+            want_caps = {"max_tasks": int(args.limit_tasks), "max_episodes_per_task": int(args.max_episodes_per_task)}
             for _, fp in worker_meta_files(libero_cell_dir(out_dir, cell)):
                 m = json.loads(fp.read_text(encoding="utf-8"))
-                if str(Path(m.get("bundle_dir") or "")) != str(Path(args.bundle_dir)):
+                if Path(str(m.get("bundle_dir") or "")).resolve() != Path(str(args.bundle_dir)).resolve():
                     raise RuntimeError(f"{fp} was written for bundle {m.get('bundle_dir')!r}, not {args.bundle_dir!r}")
+                if m.get("smoke_caps") != want_caps:
+                    raise RuntimeError(
+                        f"--merge-only: {fp} smoke_caps={m.get('smoke_caps')!r} differ from this call's "
+                        f"--max-tasks/--max-episodes-per-task {want_caps!r}; pass the workers' exact smoke flags"
+                    )
                 metas0 = metas0 or m
         geo_to_base_mode = metas0.get("geo_to_base_mode")
         fp32_receipt = metas0.get("fp32_receipt")
@@ -1761,6 +1850,8 @@ def _run_eval(args: argparse.Namespace, policy: Any, out_dir: Path) -> None:
             raise FileNotFoundError(f"plus_camera cell requested but --plus-camera-ids {plus_ids} does not exist")
         if hasattr(policy, "warmup"):
             policy.warmup(args.warmup_calls)
+        if args.ready_marker_file:  # policy loaded + warmed up; no MuJoCo env exists yet
+            write_ready_marker(args.ready_marker_file, args, policy)
         for cell in cells:
             cell_summaries[cell] = run_libero_cell(
                 policy,

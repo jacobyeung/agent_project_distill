@@ -2445,14 +2445,21 @@ _EVAL_WORKERS_LB_PY = r"""#!/usr/bin/env bash
 args="$*"
 echo "CALL ${args} || ENV CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES-<unset>} VLA_LOG_DIR=${VLA_LOG_DIR-} HOME=${HOME} MESA=${MESA_SHADER_CACHE_DIR-} TRITON=${TRITON_CACHE_DIR-} OMP=${OMP_NUM_THREADS-} LIBERO_CONFIG_PATH=${LIBERO_CONFIG_PATH-}" >> "${FAKE_PY_LOG}"
 case "${args}" in *eval_spatial_v2_libero.py*) ;; *) exit 0 ;; esac
-out=""; prev=""
-for a in "$@"; do [ "${prev}" = "--out-dir" ] && out="${a}"; prev="${a}"; done
+out=""; marker=""; prev=""
+for a in "$@"; do
+  [ "${prev}" = "--out-dir" ] && out="${a}"
+  [ "${prev}" = "--ready-marker-file" ] && marker="${a}"
+  prev="${a}"
+done
 if [[ "${args}" == *--no-merge* ]]; then
   w="$(sed -E 's/.*--worker ([0-9]+).*/\1/' <<< "${args}")"
-  if [ -n "${FAIL_WORKER:-}" ]; then
-    if [ "${w}" = "${FAIL_WORKER}" ]; then echo "EXIT w${w} rc=7" >> "${FAKE_PY_LOG}"; exit 7; fi
-    exec sleep 60
+  if [ -n "${FAIL_WORKER:-}" ] && [ "${w}" = "${FAIL_WORKER}" ]; then echo "EXIT w${w} rc=7" >> "${FAKE_PY_LOG}"; exit 7; fi
+  if [ -n "${marker}" ] && [ "${NO_READY_MARKER:-0}" != "1" ]; then  # cold load + warmup, then the atomic marker
+    sleep "${READY_DELAY_S:-0}"
+    echo "{\"ready\": true, \"worker\": ${w}}" > "${marker}.tmp" && mv "${marker}.tmp" "${marker}"
+    echo "READY w${w}" >> "${FAKE_PY_LOG}"
   fi
+  [ -n "${FAIL_WORKER:-}" ] && exec sleep 60
   [ "${w}" = "0" ] && sleep 1
   echo "EXIT w${w} rc=0" >> "${FAKE_PY_LOG}"
   exit 0
@@ -2538,3 +2545,227 @@ def test_orchard_launcher_eval_workers_parallel_isolated_fail_closed_then_merge_
     ev = [ln for ln in f["py_log"].read_text().splitlines() if "eval_spatial_v2_libero.py" in ln]
     assert len(ev) == 2 and not any(x in ln for ln in ev for x in ("--workers", "--no-merge", "--merge-only"))
     assert all(f"CUDA_VISIBLE_DEVICES=0 VLA_LOG_DIR={work}/logs HOME={work}/fake_home " in ln for ln in ev), ev
+
+
+# ---------------------------------------------------------------------------
+# Audit-4 P1 fixes: SIGTERM closes the policy worker, resume fails closed on a bundle/episode-set change, ready-marker
+# serialized cold loads with early abort, and --merge-only checks the workers' smoke caps.
+# ---------------------------------------------------------------------------
+
+_FAKE_POLICY_WORKER = r'''
+import json, os, sys, time
+d = os.environ["FAKE_WORKER_DIR"]
+with open(os.path.join(d, "worker.pid"), "w") as fh:
+    fh.write(str(os.getpid()))
+if os.environ["FAKE_WORKER_MODE"] == "hang_load":  # 43 GB cold load in progress: never reads stdin
+    time.sleep(600)
+    sys.exit(0)
+ready = {"ready": True, "fp32_receipt": {}, "geo_to_base_mode": "learned_se3", "chunk_size": 8, "action_dim": 7,
+         "single_checkpoint_verified": True, "warmup": {"calls": 1}}
+sys.stdout.write(IPC_PREFIX + json.dumps(ready) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:  # a predict is a long forward that never replies; quit exits cleanly
+    if json.loads(line).get("cmd") == "quit":
+        with open(os.path.join(d, "quit_received"), "w") as fh:
+            fh.write("1")
+        sys.exit(0)
+'''
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _wait_for(pred, timeout_s: float, what: str) -> None:
+    import time as _time
+
+    t_end = _time.monotonic() + timeout_s
+    while not pred():
+        assert _time.monotonic() < t_end, f"timed out waiting for {what}"
+        _time.sleep(0.1)
+
+
+def test_sigterm_closes_policy_worker_subprocess_during_cold_load_and_after_ready(tmp_path: Path):
+    """P1-1: SIGTERM to the e_lb client (what run_eval_cell sends a sibling) exits 143 and stops the e_sv worker:
+    a worker stuck in its cold load is terminated; a ready worker gets `quit` from `finally: policy.close()`."""
+    import signal
+    import subprocess
+    import time as _time
+
+    worker = tmp_path / "fake_policy_worker.py"
+    worker.write_text(f"IPC_PREFIX = {eval_mod.IPC_PREFIX!r}\n" + _FAKE_POLICY_WORKER, encoding="utf-8")
+    client_code = ("import sys; from pathlib import Path; import eval_spatial_v2_libero as e; "
+                   "e.WORKER_SCRIPT = Path(sys.argv[1]); e.main(sys.argv[2:])")
+    for mode in ("hang_load", "ready_then_hang"):
+        d = tmp_path / mode
+        d.mkdir()
+        marker = d / "ready.json"
+        env = {**os.environ, "FAKE_WORKER_MODE": mode, "FAKE_WORKER_DIR": str(d), "CUDA_VISIBLE_DEVICES": "",
+               "PYTHONPATH": os.pathsep.join([p for p in (os.environ.get("PYTHONPATH", ""), str(ROOT), str(THIS_DIR)) if p]),
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        cmd = [sys.executable, "-B", "-c", client_code, str(worker), "--bundle-dir", str(d / "bundle"),
+               "--out-dir", str(d / "out"), "--device", "cpu", "--policy-python", sys.executable,
+               "--offline-smoke", "--ready-marker-file", str(marker)]
+        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            _wait_for(lambda: (d / "worker.pid").is_file() and (d / "worker.pid").read_text().strip(), 180.0, "worker pid")
+            wpid = int((d / "worker.pid").read_text())
+            if mode == "ready_then_hang":
+                _wait_for(marker.is_file, 60.0, "ready marker")
+                assert json.loads(marker.read_text())["ready"] is True
+                _time.sleep(1.0)  # client now blocks on the predict reply
+            else:
+                _time.sleep(1.0)
+                assert not marker.exists()  # never marked ready during the cold load
+            assert _pid_alive(wpid) and proc.poll() is None
+            t0 = _time.monotonic()
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=90)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        assert proc.returncode == 143, out[-3000:]
+        assert _time.monotonic() - t0 < eval_mod.SIGTERM_QUIT_GRACE_S + 30.0
+        _wait_for(lambda: not _pid_alive(wpid), 10.0, f"worker {wpid} to exit ({mode})")
+        assert (d / "quit_received").is_file() == (mode == "ready_then_hang")
+
+
+def test_resume_fails_closed_on_bundle_or_episode_set_change_and_merge_only_checks_smoke_caps(tmp_path: Path, monkeypatch):
+    """P1-2: resuming into an --out-dir written for another bundle or episode set fails closed (an equivalent path to
+    the same bundle resumes). P1-4: --merge-only fails closed unless every worker meta's smoke_caps match its CLI caps.
+    P1-3 (client side): --ready-marker-file is written after warmup, before the first MuJoCo env exists."""
+    monkeypatch.delenv("LIBERO_HOME", raising=False)
+    monkeypatch.setattr(eval_mod, "SpatialV2LiberoPolicy", _ShardStubPolicy)
+    master = tmp_path / "LIBERO-master"
+    ids_json = tmp_path / "plus_camera_ids.json"
+    ids_json.write_text(json.dumps({"ids": {"libero_spatial": [3, 7]}}), encoding="utf-8")
+    bundle_a, bundle_b = tmp_path / "bundle_a", tmp_path / "bundle_b"
+    bundle_a.mkdir()
+    out = tmp_path / "eval"
+    caps = ["--max-tasks", "2", "--max-episodes-per-task", "3"]
+    cell = ["--cells", "libero_spatial:50"]
+
+    def base(bundle) -> list:
+        return ["--bundle-dir", str(bundle), "--out-dir", str(out), "--device", "cpu", "--plus-camera-ids", str(ids_json)]
+
+    _install_fake_libero(monkeypatch, master, plus=False)
+    marker = tmp_path / "ready" / "w0.ready.json"
+    envs_mod = sys.modules["libero.libero.envs"]
+    seen = []
+
+    class _MarkerCheckEnv(envs_mod.OffScreenRenderEnv):
+        def __init__(self, *a, **kw):
+            seen.append(marker.is_file())
+            super().__init__(*a, **kw)
+
+    monkeypatch.setattr(envs_mod, "OffScreenRenderEnv", _MarkerCheckEnv)
+    eval_mod.main(base(bundle_a) + cell + caps + ["--workers", "2", "--worker", "0", "--no-merge",
+                                                   "--ready-marker-file", str(marker)])
+    assert seen and all(seen)  # marker existed before the first env was built
+    mk = json.loads(marker.read_text())
+    assert mk["ready"] is True and mk["worker"] == 0 and mk["workers"] == 2 and mk["pid"] == os.getpid()
+    eval_mod.main(base(bundle_a) + cell + caps + ["--workers", "2", "--worker", "1", "--no-merge"])
+    cell_dir = out / "libero_spatial"
+    m0 = json.loads((cell_dir / "w0_meta.json").read_text())
+    assert m0["smoke_caps"] == {"max_tasks": 2, "max_episodes_per_task": 3}
+    assert m0["episode_keys_sha256"] == m0["libero_binding"]["episode_keys_sha256"]
+
+    # P1-2: Bundle B into Bundle A's --out-dir fails before any episode runs; w0 rows and runs stay untouched
+    rows_before = (cell_dir / "w0.jsonl").read_text()
+    with pytest.raises(RuntimeError, match="was written for bundle"):
+        eval_mod.main(base(bundle_b) + cell + caps + ["--workers", "2", "--worker", "0", "--no-merge"])
+    assert (cell_dir / "w0.jsonl").read_text() == rows_before
+    assert json.loads((cell_dir / "w0_meta.json").read_text())["bundle_dir"] == str(bundle_a)
+    # ... a different planned episode set (other caps) fails closed too
+    with pytest.raises(RuntimeError, match="episode_keys_sha256"):
+        eval_mod.main(base(bundle_a) + cell + ["--max-tasks", "2", "--max-episodes-per-task", "2", "--workers", "2",
+                                               "--worker", "0", "--no-merge"])
+    # ... while an equivalent path to the same bundle resumes (nothing left to do)
+    eval_mod.main(base(tmp_path / "x" / ".." / "bundle_a") + cell + caps + ["--workers", "2", "--worker", "0", "--no-merge"])
+    m0r = json.loads((cell_dir / "w0_meta.json").read_text())
+    assert len(m0r["runs"]) == 2 and m0r["runs"][-1]["episodes_todo"] == 0 and m0r["runs"][-1]["completed"] is True
+    assert (cell_dir / "w0.jsonl").read_text() == rows_before
+
+    # P1-4: --merge-only without (or with other) smoke flags fails closed; the workers' exact flags merge
+    assert not (out / "eval_summary.json").exists()
+    with pytest.raises(RuntimeError, match="smoke_caps"):
+        eval_mod.main(base(bundle_a) + cell + ["--workers", "2", "--merge-only"])
+    with pytest.raises(RuntimeError, match="smoke_caps"):
+        eval_mod.main(base(bundle_a) + cell + ["--max-tasks", "2", "--workers", "2", "--merge-only"])
+    assert not (out / "eval_summary.json").exists()
+    legacy = json.loads((cell_dir / "w1_meta.json").read_text())
+    legacy_text = json.dumps(legacy)
+    legacy.pop("smoke_caps")
+    (cell_dir / "w1_meta.json").write_text(json.dumps(legacy))
+    with pytest.raises(RuntimeError, match="smoke_caps=None"):
+        eval_mod.main(base(bundle_a) + cell + caps + ["--workers", "2", "--merge-only"])
+    (cell_dir / "w1_meta.json").write_text(legacy_text)
+    eval_mod.main(base(bundle_a) + cell + caps + ["--workers", "2", "--merge-only"])
+    ev = json.loads((out / "eval_summary.json").read_text())
+    assert ev["smoke_caps"] == {"max_tasks": 2, "max_episodes_per_task": 3}
+    assert ev["cells"]["libero_spatial:50"]["complete"] is True and ev["cells"]["libero_spatial:50"]["episodes"] == 6
+
+
+def test_orchard_launcher_ready_marker_serializes_cold_loads_and_aborts_early_on_worker_crash(tmp_path: Path):
+    """P1-3 + P1-1 (launcher): EVAL_WORKERS=2 with EVAL_WORKER_STAGGER_S=0 starts worker 1 only after worker 0's ready
+    marker; worker 0 crashing before ready (ready or fixed-sleep stagger) stops the launch at once without spawning
+    worker 1; a worker that never marks ready falls through after EVAL_WORKER_READY_TIMEOUT_S with a warning."""
+    import time as _time
+
+    common = {"EVAL_SKIP_GPU_COUNT_CHECK": "1", "EVAL_WORKER_POLL_S": "0.2", "CUDA_VISIBLE_DEVICES": "",
+              "SLURM_CPUS_PER_TASK": "32", "EVAL_WORKERS": "2"}
+
+    def run(name: str, **over):
+        return _run_eval_only_launcher(tmp_path / name, with_plus_ids=True, py_lb_body=_EVAL_WORKERS_LB_PY,
+                                       env_drop=("VLA_LOG_DIR",), env_over={**common, **over})
+
+    # 1. Default ready mode: per cell, CALL w0 -> READY w0 (after a 1.5 s "cold load") -> CALL w1
+    res, work, f = run("ready", READY_DELAY_S="1.5")
+    assert res.returncode == 0, f"STDOUT:\n{res.stdout[-3000:]}\nSTDERR:\n{res.stderr[-3000:]}"
+    assert "(stagger ready)" in res.stdout and "worker 0 ready; launching worker 1" in res.stdout
+    log = f["py_log"].read_text().splitlines()
+    for cell in ("--cells libero_spatial:1", "--cells plus_camera:libero_spatial"):
+        (c0,) = [i for i, ln in enumerate(log) if cell in ln and "--worker 0 --no-merge" in ln]
+        (c1,) = [i for i, ln in enumerate(log) if cell in ln and "--worker 1 --no-merge" in ln]
+        (r0,) = [i for i, ln in enumerate(log) if ln == "READY w0" and c0 < i < c1]
+        (mg,) = [i for i, ln in enumerate(log) if cell in ln and "--merge-only" in ln]
+        assert c0 < r0 < c1 < mg
+        assert "--ready-marker-file" in log[c0] and "--ready-marker-file" in log[c1]
+        assert "--ready-marker-file" not in log[mg]
+    markers = sorted((work / "eval_ready").glob("cell.*/w*.ready.json"))
+    assert len(markers) == 4 and len({m.parent for m in markers}) == 2  # a fresh marker dir per cell
+
+    # 2. Worker 0 crashes during its cold load: no worker 1, no merge, fails fast despite the 600 s ready timeout
+    for name, over in (("crash_ready", {}), ("crash_sleep", {"EVAL_WORKER_STAGGER_S": "30"})):
+        t0 = _time.monotonic()
+        res, work, f = run(name, FAIL_WORKER="0", EVAL_WORKER_READY_TIMEOUT_S="600", **over)
+        assert _time.monotonic() - t0 < 25.0, name
+        assert res.returncode != 0 and "worker(s) w0(rc=7) exited non-zero" in res.stderr, res.stderr[-3000:]
+        assert "launched 1 of 2" in res.stderr
+        log = f["py_log"].read_text()
+        assert log.count("--no-merge") == 1 and "--worker 1 " not in log and "--merge-only" not in log
+        assert ("--ready-marker-file" in log) == (name == "crash_ready")
+        assert not (f["gcs"] / "bkt" / "out" / "evalonly_test" / "eval").exists()
+
+    # 3. Worker 1 crashes after worker 0 is ready: worker 0 (sleeping 60 s) is terminated
+    t0 = _time.monotonic()
+    res, _, f = run("crash_w1", FAIL_WORKER="1")
+    assert _time.monotonic() - t0 < 25.0 and res.returncode != 0
+    assert "worker(s) w1(rc=7) exited non-zero" in res.stderr and "launched 2 of 2" in res.stderr
+
+    # 4. No ready marker ever: the 1 s timeout (or worker 0's exit) warns and launches worker 1; the run completes
+    res, _, f = run("no_marker", NO_READY_MARKER="1", EVAL_WORKER_READY_TIMEOUT_S="1")
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert "WARNING worker 0" in res.stderr and f["py_log"].read_text().count("--no-merge") == 4
+
+    # 5. Bad stagger settings fail closed before any eval call
+    for over, msg in (({"EVAL_WORKER_STAGGER_MODE": "bogus"}, "must be ready, sleep or none"),
+                      ({"EVAL_WORKER_READY_TIMEOUT_S": "0"}, "EVAL_WORKER_READY_TIMEOUT_S=0"),
+                      ({"EVAL_WORKER_STAGGER_S": "x"}, "EVAL_WORKER_STAGGER_S=x")):
+        res, _, f = run("bad_" + "_".join(over), **over)
+        assert res.returncode != 0 and msg in res.stderr, res.stderr[-2000:]
+        assert not f["py_log"].is_file() or "eval_spatial_v2_libero.py" not in f["py_log"].read_text()

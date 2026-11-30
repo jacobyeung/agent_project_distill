@@ -38,6 +38,10 @@
 #   (unset = the full 500-episode LIBERO-Spatial + 376-episode +Cam cells). EVAL_WORKERS=N (default 1) runs N client+worker
 #   pairs per cell on GPUs 0..N-1 (`--workers N --worker w --no-merge`), fails closed if any exits non-zero, then one
 #   `--merge-only` pass writes summary.json + eval_summary.json; full 876-episode runs use EVAL_WORKERS=4.
+#   Cold loads run one at a time by default (EVAL_WORKER_STAGGER_MODE=ready): worker w+1 starts only after worker w
+#   writes its --ready-marker-file (policy loaded + warmed up), or after EVAL_WORKER_READY_TIMEOUT_S (default 600 s,
+#   then a warning). EVAL_WORKER_STAGGER_S>0 selects a fixed sleep instead; EVAL_WORKER_STAGGER_MODE=none starts all
+#   workers at once. Any worker exiting non-zero during the stagger stops the launch and terminates its siblings.
 #   3-minute MuJoCo smoke on both installations:
 #   EVAL_ONLY_BUNDLE_GCS=gs://cmu-gpucloud-jjyeung/vla_libero/spatial_v2/s4_vla2_smoke20_r5/vla_consolidated_bundle \
 #     EVAL_CELLS=libero_spatial:1,plus_camera:libero_spatial EVAL_MAX_TASKS=1 EVAL_MAX_EPISODES_PER_TASK=1 \
@@ -72,6 +76,10 @@ EVAL_ONLY_BUNDLE_GCS="${EVAL_ONLY_BUNDLE_GCS:-}"
 EVAL_MAX_TASKS="${EVAL_MAX_TASKS:-}"
 EVAL_MAX_EPISODES_PER_TASK="${EVAL_MAX_EPISODES_PER_TASK:-}"
 EVAL_WORKERS="${EVAL_WORKERS:-1}"   # parallel eval client+worker pairs per cell, one GPU each (validated below)
+EVAL_WORKER_STAGGER_S="${EVAL_WORKER_STAGGER_S:-0}"   # fixed sleep between worker launches (selects mode sleep)
+if [ "${EVAL_WORKER_STAGGER_S}" != "0" ]; then _stagger_default=sleep; else _stagger_default=ready; fi
+EVAL_WORKER_STAGGER_MODE="${EVAL_WORKER_STAGGER_MODE:-${_stagger_default}}"   # ready | sleep | none
+EVAL_WORKER_READY_TIMEOUT_S="${EVAL_WORKER_READY_TIMEOUT_S:-600}"
 if [ -n "${EVAL_ONLY_BUNDLE_GCS}" ]; then
   EVAL_ONLY=1
   RUN_EVAL=1
@@ -200,6 +208,11 @@ fi
 
 fatal() { echo "FATAL: $*" >&2; exit 1; }
 [[ "${EVAL_WORKERS}" =~ ^[1-9][0-9]*$ ]] || fatal "EVAL_WORKERS=${EVAL_WORKERS} must be a positive integer >= 1"
+case "${EVAL_WORKER_STAGGER_MODE}" in ready|sleep|none) ;; *)
+  fatal "EVAL_WORKER_STAGGER_MODE=${EVAL_WORKER_STAGGER_MODE} must be ready, sleep or none" ;; esac
+[[ "${EVAL_WORKER_STAGGER_S}" =~ ^[0-9]+$ ]] || fatal "EVAL_WORKER_STAGGER_S=${EVAL_WORKER_STAGGER_S} must be a whole number of seconds"
+[[ "${EVAL_WORKER_READY_TIMEOUT_S}" =~ ^[1-9][0-9]*$ ]] \
+  || fatal "EVAL_WORKER_READY_TIMEOUT_S=${EVAL_WORKER_READY_TIMEOUT_S} must be a positive whole number of seconds"
 extract_archive() {
   local archive="$1" dest="$2"
   mkdir -p "${dest}"
@@ -595,33 +608,77 @@ if [ "${RUN_EVAL}" = "1" ] && [ -d "${EXPORT_BUNDLE_DIR}" ]; then
       "${EVAL_CMD[@]}"
       return
     fi
-    local w gpu failed="" alive rc
-    local -a pids=()
-    echo "[$(date -u +%FT%TZ)] Eval ${label}: ${EVAL_WORKERS} parallel workers"
+    local w gpu failed="" alive rc ready_dir="" marker t_end
+    local -a pids=() ready_args=()
+    echo "[$(date -u +%FT%TZ)] Eval ${label}: ${EVAL_WORKERS} parallel workers (stagger ${EVAL_WORKER_STAGGER_MODE})"
+    if [ "${EVAL_WORKER_STAGGER_MODE}" = "ready" ]; then
+      mkdir -p "${WORK_ROOT}/eval_ready"
+      ready_dir="$(mktemp -d "${WORK_ROOT}/eval_ready/cell.XXXXXX")" || fatal "Eval ${label}: cannot create a ready-marker dir"
+    fi
+    # Reap exited workers (bash dynamic scope: run_eval_cell's pids/failed/alive); non-zero exits go to ${failed}.
+    eval_reap_workers() {
+      local i rc_i
+      alive=0
+      for i in "${!pids[@]}"; do
+        [ -n "${pids[$i]}" ] || continue
+        if kill -0 "${pids[$i]}" 2>/dev/null; then alive=$((alive + 1)); continue; fi
+        rc_i=0
+        wait "${pids[$i]}" || rc_i=$?
+        pids[$i]=""
+        if [ "${rc_i}" != "0" ]; then failed="${failed} w${i}(rc=${rc_i})"; fi
+      done
+    }
+    eval_stop_workers_fatal() {  # <launched count>
+      local i
+      for i in "${!pids[@]}"; do if [ -n "${pids[$i]}" ]; then kill -TERM "${pids[$i]}" 2>/dev/null || true; fi; done
+      for i in "${!pids[@]}"; do if [ -n "${pids[$i]}" ]; then wait "${pids[$i]}" 2>/dev/null || true; fi; done
+      fatal "Eval ${label}: worker(s)${failed} exited non-zero; stopped the other workers (launched $1 of ${EVAL_WORKERS}) and skipped --merge-only"
+    }
     for ((w = 0; w < EVAL_WORKERS; w++)); do
       gpu="$(eval_gpu_for "${w}")"
+      ready_args=()
+      marker=""
+      if [ -n "${ready_dir}" ]; then marker="${ready_dir}/w${w}.ready.json"; ready_args=(--ready-marker-file "${marker}"); fi
       eval_client_cmd "${root}" "${cfg}" "${gpu}" "${WORK_ROOT}/logs/w${w}" "${EVAL_HOME}/w${w}" "w${w}" \
-        "$@" --workers "${EVAL_WORKERS}" --worker "${w}" --no-merge
+        "$@" --workers "${EVAL_WORKERS}" --worker "${w}" --no-merge ${ready_args[@]+"${ready_args[@]}"}
       echo "[$(date -u +%FT%TZ)] Eval ${label}: worker ${w} -> CUDA_VISIBLE_DEVICES=${gpu} VLA_LOG_DIR=${WORK_ROOT}/logs/w${w} HOME=${EVAL_HOME}/w${w}"
       "${EVAL_CMD[@]}" > >(sed -u "s/^/[w${w}] /") 2> >(sed -u "s/^/[w${w}] /" >&2) &
-      pids+=("$!")
-      if [ "${EVAL_WORKER_STAGGER_S:-0}" != "0" ] && [ "${w}" -lt "$((EVAL_WORKERS - 1))" ]; then sleep "${EVAL_WORKER_STAGGER_S}"; fi
+      pids[$w]="$!"
+      [ "${w}" -lt "$((EVAL_WORKERS - 1))" ] || break
+      # Stagger before worker w+1; every poll reaps all launched workers, so a failure stops the launch at once.
+      case "${EVAL_WORKER_STAGGER_MODE}" in
+        ready)
+          t_end=$((SECONDS + EVAL_WORKER_READY_TIMEOUT_S))
+          while [ ! -e "${marker}" ]; do
+            eval_reap_workers
+            [ -z "${failed}" ] || eval_stop_workers_fatal "$((w + 1))"
+            if [ -z "${pids[$w]}" ]; then
+              echo "[$(date -u +%FT%TZ)] Eval ${label}: WARNING worker ${w} exited 0 without a ready marker; launching worker $((w + 1))" >&2
+              break
+            fi
+            if [ "${SECONDS}" -ge "${t_end}" ]; then
+              echo "[$(date -u +%FT%TZ)] Eval ${label}: WARNING worker ${w} not ready after ${EVAL_WORKER_READY_TIMEOUT_S} s; launching worker $((w + 1)) anyway" >&2
+              break
+            fi
+            sleep "${EVAL_WORKER_POLL_S:-5}"
+          done
+          [ ! -e "${marker}" ] || echo "[$(date -u +%FT%TZ)] Eval ${label}: worker ${w} ready; launching worker $((w + 1))"
+          ;;
+        sleep)
+          t_end=$((SECONDS + EVAL_WORKER_STAGGER_S))
+          while [ "${SECONDS}" -lt "${t_end}" ]; do
+            eval_reap_workers
+            [ -z "${failed}" ] || eval_stop_workers_fatal "$((w + 1))"
+            sleep "${EVAL_WORKER_POLL_S:-5}"
+          done
+          ;;
+      esac
+      eval_reap_workers
+      [ -z "${failed}" ] || eval_stop_workers_fatal "$((w + 1))"
     done
     while :; do
-      alive=0
-      for w in "${!pids[@]}"; do
-        [ -n "${pids[$w]}" ] || continue
-        if kill -0 "${pids[$w]}" 2>/dev/null; then alive=$((alive + 1)); continue; fi
-        rc=0
-        wait "${pids[$w]}" || rc=$?
-        pids[$w]=""
-        if [ "${rc}" != "0" ]; then failed="${failed} w${w}(rc=${rc})"; fi
-      done
-      if [ -n "${failed}" ]; then
-        for w in "${!pids[@]}"; do if [ -n "${pids[$w]}" ]; then kill -TERM "${pids[$w]}" 2>/dev/null || true; fi; done
-        for w in "${!pids[@]}"; do if [ -n "${pids[$w]}" ]; then wait "${pids[$w]}" 2>/dev/null || true; fi; done
-        fatal "Eval ${label}: worker(s)${failed} exited non-zero; stopped the other workers and skipped --merge-only"
-      fi
+      eval_reap_workers
+      [ -z "${failed}" ] || eval_stop_workers_fatal "${EVAL_WORKERS}"
       [ "${alive}" = "0" ] && break
       sleep "${EVAL_WORKER_POLL_S:-5}"
     done
