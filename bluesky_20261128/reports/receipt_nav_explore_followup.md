@@ -1,6 +1,6 @@
 # Receipt: navigation exploration follow-up (lane `spatial_v2_v11/nav_explore_followup`, trinity-2-18)
 
-2026-12-01, from 14:11 ET. Relative paths resolve under `/scratch/jjyeung/orch_home_distill/bluesky_20261128/`. Status: IN PROGRESS (written as I go).
+2026-12-01, 14:11-17:05 ET. Relative paths resolve under `/scratch/jjyeung/orch_home_distill/bluesky_20261128/`. Status: HANDED BACK 17:05 ET. Item 2 done (DART data collected, checked, on GCS, cleared for X3 by the orchestrator's 15:45 ruling); item 4 done; item 3 blocked (178634 still pending on preempt). Item 1 finished after hand-back: 178633 started 17:56 ET, completed 18:22 ET, analysis below.
 
 ## Queue state at take-over (14:15 ET)
 - 178633 (A, positions 56-83) and 178634 (P-H) are pending on `preempt`. Slurm start estimates slipped from 18:48 / 19:00 ET (hand-back) to **2026-12-02 03:00 ET (178633)** and **2026-12-02 12:00 ET (178634)** (`squeue --start`, 14:15 ET). This lane may not move either job (178633 is with the user; 178634 may be cancelled only if its body is wrong). Items 1 and 3 therefore wait on preempt.
@@ -63,14 +63,23 @@ Prompt and answer: `stage/nav_explore/codex_read_dart/{prompt.md,final_message.m
 - Codex's verdict, quoted: "VERDICT: BLOCKER — The required per-episode smoke threshold failed for episode 516, with 57.3% follower agreement against the stated 60%."
 - X3's own pass bar (plan section 5) is unchanged.
 
-## 1. Reference A (84 episodes)
-(pending: 178633)
+## 1. Reference A (84 episodes): DONE after hand-back (18:22 ET)
+178633 started at 17:56 ET on preempt (orchard-community-3), after this lane's 17:05 hand-back, and COMPLETED 0:0 in 24:35 (28 episodes, positions 56-83, corrected frames, same body as 178479). I ran the plan's section 3 analysis at 18:25 ET.
+- **Per-episode reference for the v5 paired comparison: `logs/nav_explore/results/x1250_all84/episodes_union.jsonl`** (84 distinct episodes = the train_cal_dev manifest; sha256 1ef15959...0334; positions 56-83 alone in `.../x1250_all84/diag_N0_v4_step1250_trainpipe_caldev_trace_t3/`). Read-outs: `compare_vs_178335.txt`, `progress_rule_sr.txt`, `analyze_trace_v1_out.txt`, `probe_out.txt`, `instrlen_rule.txt`, `behaviour_84.txt` in the same directory.
+- Five-line summary (step 1250, corrected frames, 84 episodes, STOP-suppressed traces, success = first qualifying step within 3 m):
+  1. model, own p_stop >= 0.5: **18/84** (positions 56-83: 4/28);
+  2. no-model walk-8.76 m rule: **18/84** (6/28);
+  3. instruction-length rule (walk 7.50 + 0.071 x words m): **18/84** (7/28);
+  4. oracle success (ever within 3 m): **37/84**; closest approach < 1 m 22/84; median closest 3.94 m;
+  5. closed-loop stop AUROC(p_stop, d < 1 m): **0.697** (d < 3 m 0.594); Spearman(pred rem, d) 0.026, Spearman(pred rem, path walked) -0.667.
+- Behaviour: forward share 0.865, blocked share of forwards 0.534. Held-out-scene linear probe on h (leave-one-scene-out): near-1 m AUROC 0.691 mean, own p_stop 0.744.
+- On all 84 episodes the model's STOP ties both no-model rules (18 = 18 = 18); on positions 56-83 it trails them (4 vs 6 and 7). Against the section 5 bar for X1-X3 this reference sits at: SR 18/84 (bar >= 10/84, already met by the reference itself), AUROC 0.697 (bar >= 0.80), Spearman 0.03 (bar >= 0.5), blocked share 0.53 (bar <= 0.25), SR over the walk rule +0 (bar >= +5). Paired comparisons should use the walk-rule and AUROC bars; the absolute SR bar no longer separates anything at step 1250.
 
-## 3. Head probe
-(pending: 178634)
+## 3. Head probe: BLOCKED, not run
+178634 stayed pending on `preempt` (estimate 2026-12-02 18:05 at 17:01 ET). Read-out when it finishes: copy `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/headprobe/navx_headprobe_s1250/navx_headprobe_metrics.json` and run `python -I -B stage/nav_explore/summarize_headprobe.py <file>` (prints each pre-stated bar, the tap-sensitivity read-out and the matched-branch test on the 27 pairs, bar >= 0.70 toward the other branch, <= 0.55 = instruction not used).
 
 ## 4. X1-X3 table (built ahead; this lane never submits them)
-Submit = `timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/<dir>/submit.sh` (`dry_submit.sh` refuses `bA_*` names by design). All three: 300-step fine-tune from the step-1250 bundle (weights sha256 7bf83fe6...f0cb), `advanced` 4 GPUs, 5 h limit, about 3.1 GPU-h, then the 84-episode `train_cal_dev` trace (3 x 1 GPU x about 25 min) with corrected frames. Dry checks re-run at the end of this lane (times below).
+Submit = `timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/<dir>/submit.sh` (`dry_submit.sh` refuses `bA_*` names by design). All three: 300-step fine-tune from the step-1250 bundle (weights sha256 7bf83fe6...f0cb), `advanced` 4 GPUs, 5 h limit, about 3.1 GPU-h, then the 84-episode `train_cal_dev` trace (3 x 1 GPU x about 25 min) with corrected frames. Dry checks re-run at the end of this lane: X1 `bA_v6nd` PASS 17:02:03, X2 `bA_v6op` PASS 17:02:13, X3 `bA_v6dartt` PASS 17:02:23 ET (`logs/nav_explore/<dir>/dry_check.txt`).
 
 | exp | dir (RUN_ID) | code tar | data it needs | data exists? | gate the plan set (section 5) |
 |---|---|---|---|---|---|
@@ -83,7 +92,10 @@ Superseded X3 builds (not to be submitted; their shards do not exist): `bA_v6dar
 Pass bar for each (plan section 5, fixed before any run; `train_cal_dev`, corrected evaluator, against step 1250 on the same 84 episodes and against the v5 test): SR at p >= 0.5 >= 10/84; closed-loop AUROC(p_stop, d < 1 m) >= 0.80; Spearman(pred rem, d) >= 0.5; median distance at STOP < 3 m; blocked share <= 25%; SR beats the walk-8.76 m rule by >= 5; on GT frames, move accuracy at turn initiations >= 0.25 with continuation >= 0.80; closed-loop forward share <= 0.75; paired wins/losses against step 1250 and the walk rule. Fail: SR <= 5/84 or AUROC < 0.70; the copycat read-out fails if initiation accuracy stays below 0.15. X3 alone (rank 1): blocked share <= 25%, oracle success >= +6 and paired SR gain over the walk rule >= +5 against X2 and step 1250.
 
 ## Refused by the permission system
-None so far.
+Nothing was refused. I made no attempt to move 178633 in any form.
 
 ## Ranking changes
-(pending)
+Appended to `reports/nav_exploration_plan.md` as section 9 (nothing above it changed): the DART collection's cost gate is gone (CPU, 6 minutes; Orchard and Trinity collectors write byte-identical frames); DART and v5 on-policy data cover different failures (DART: STOP targets 29%, blocked 2.7%; v5: STOP 1.4%, blocked 38%), so X3's deciding read-outs are the STOP ones and initiation accuracy, and a combined v5 + DART arm is a new, unbuilt candidate that needs a trainer change (the union check refuses two shard sets over the same 150 episodes); the smoke-bar ruling with both readings. No change from A or P-H (not run).
+
+## Files this lane created
+`stage/nav_explore/`: `code_v6c/`, `code_v6d/`, `code_v5c_extract/` (the v5c tar's tree, renamed from my first extraction), tars and diffs `nav_e2e_code_v6{c,d}_histfix_dart*`, `make_dart_job_v6c.sh`, `check_dart_collect_v2.py`, `watchdog_fu.sh`, `an_instrlen_rule_args.py`, `localtest/dart_habitat/`, `trinity_dart/` (driver, launcher, uploader, `train_shards_subset/` 124 MB), `codex_read_dart/`. `logs/nav_explore/`: `dart_smoke_v6c/`, `dart_c{0,1,2}/` and `dart_d{0,1,2}/` (dry-checked, never submitted), `dart_d0/`, `dart_d1p/`, `dart_d2p/` (submitted, cancelled pending), `bA_v6dartc/`, `bA_v6dartd/`, `bA_v6dartd2/` (superseded), `bA_v6dartt/` (X3), `dart_cpu_test/`, `dart_trinity_smoke2/`, `dart_trinity/` (310 MB shards), `dart_orchard_smoke/`, `jobs_followup.txt`, `watch_status_followup.txt`. On trinity-2-28: `/scratch/jjyeung/nav_explore_dart_tests_20261201/` (about 450 MB; the 7-day scratch cleaner will take it, and the shards are on GCS). GCS (new prefixes): `nav_explore/code/nav_e2e_code_v6{c,d}_histfix_dart.tar.zst`, `nav_explore/dart_collect/{dart_t0,dart_t1,dart_t2,dart_smoke_v6c}/`.
