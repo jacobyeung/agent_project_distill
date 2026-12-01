@@ -1,0 +1,24 @@
+2026-11-30T14:02:47Z
+177683
+--- new submission (lane spatial_v2_v11/orchard_nav_n1_v4_full2500, trinity-2-18; brief_orchard_nav_n1_v4_full2500_gcs_m544.md) ---
+pre_checks_utc=2026-12-01T03:48Z
+queue_at_check: 177944 advanced PENDING (QOSMaxNodePerUserLimit); 178221 advanced RUNNING; 178017 general RUNNING; 178215/178216 general PENDING JobHeldUser; 174491/174492 preempt PENDING (all expected, untouched)
+wrapper=stage/n1_v4_m544_from_gcs/orchard_submit_gcs_m544_v3b.sh sha256=2de113172297888200c0ac97c44a528f4ce9ab1895c4059744603457da237037 (verified)
+code_tar_sha256_file=cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a (= pin)
+s2_code_v11_sha256_file=f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6
+s2_code_v11_tar_streamed_sha256=f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6 (match)
+gcs_dst=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N1_v4_10pct_s17_k2500/ (empty: matched no objects)
+gcs_live_log_uri=gs://cmu-gpucloud-jjyeung/orchard_live_logs/nav_e2e_N1_v4_10pct_s17_k2500 (empty)
+preflight: rc=0, all listed lines in order (logs/nav_n1_v4_full2500_preflight.txt); BASE_HF pinned copy 10 files; login-node preflight dir left: orchard:/tmp/orch_preflight20261201T034821Zp1159402 (queue removal; login /tmp tmpfs 7G is 90% used)
+dryrun: rc=0, sbatch line carries --mem=512G --account=mt01 --gres=gpu:4 --no-requeue --export=ALL -J a15_nav_n1v4 --time=14:00:00 --hold; payload has M544_TRUST_ROOT_BEGIN and M544_BASE_PINS_BEGIN (logs/nav_n1_v4_full2500_dryrun.txt)
+JOB_ID=178246
+submitted_utc=2026-12-01T03:49:56Z
+submitted_et=2026-11-30 22:49:56 EST
+sbatch_extra=-J a15_nav_n1v4 --time=14:00:00 --hold
+state_after_submit=PENDING Reason=JobHeldUser Priority=0 TimeLimit=14:00:00 Requeue=0 (confirmed 2026-12-01T03:50Z); orchestrator releases after N0_v4 (177944) passes step-250 validation
+run_id=nav_e2e_N1_v4_10pct_s17_k2500
+gcs_dst=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N1_v4_10pct_s17_k2500 (empty before submit)
+gcs_live_log_uri=gs://cmu-gpucloud-jjyeung/orchard_live_logs/nav_e2e_N1_v4_10pct_s17_k2500 (job writes job_178246.out/.err)
+code_tar_sha256=cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a
+raw submit output: logs/nav_n1_v4_full2500_submit_raw.txt
+watchdog: pid=1837793 (setsid nohup, trinity-2-18) script=watch/nav_n1_v4_full2500_watchdog.py status=logs/nav_n1_v4_full2500_watch_status.txt live_copy=logs/nav_n1_v4_full2500_live/ first_line=2026-11-30 22:50:33 ET state=PENDING reason=JobHeldUser

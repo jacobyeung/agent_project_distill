@@ -10,9 +10,9 @@ Episode key: (cell, task_id, trial). task_id is the suite task index (0-9 for LI
 for +Cam, which fixes the camera variant); trial is the init-state index. The task name must agree between runs.
 
 Per cell it prints both success rates, flips in each direction, the exact two-sided McNemar p-value (binomial test on
-the discordant pairs) and, for +Cam, a table per base instruction and per difficulty level. Fails closed (exit 2) when
-key sets differ, a key repeats, or a task name disagrees, unless --allow-partial is given (then only shared keys are
-compared and the missing keys are counted).
+the discordant pairs) and, for +Cam, a table per base instruction and per difficulty level. Always fails closed (exit 2)
+when a key repeats or a task name disagrees. Also fails closed when key sets differ, unless --allow-partial is given
+(then only shared keys are compared and the missing keys are counted).
 
 usage: compare.py A_ROOT B_ROOT [--a-label banked] [--b-label rerun] [--json out.json] [--allow-partial] [--list-flips]
 """
@@ -106,11 +106,16 @@ def main() -> int:
         print(f"  {a.a_label}: {da}  rows={len(ra)} dup_keys={len(dupa)}")
         print(f"  {a.b_label}: {db}  rows={len(rb)} dup_keys={len(dupb)}")
         print(f"  shared keys={len(shared)} only_{a.a_label}={len(only_a)} only_{a.b_label}={len(only_b)} task_name_mismatch={len(name_mismatch)}")
-        problems = []
+        fatal = []  # never compared, with or without --allow-partial
         if dupa or dupb:
-            problems.append("duplicate keys")
+            fatal.append(f"duplicate keys ({a.a_label} {len(dupa)}, {a.b_label} {len(dupb)}; first {(dupa or dupb)[:3]})")
         if name_mismatch:
-            problems.append("task name mismatch")
+            fatal.append(f"task name mismatch on {len(name_mismatch)} keys (first {name_mismatch[:3]})")
+        if fatal:
+            print(f"  FAIL-CLOSED: {', '.join(fatal)} (--allow-partial does not apply)")
+            bad = True
+            continue
+        problems = []
         if only_a or only_b:
             problems.append("key sets differ")
         if len(shared) != expect:

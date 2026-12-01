@@ -1,0 +1,4 @@
+job=178271 submitted=2026-11-30 23:28:17 EST name=a15_lb_smoke arm=b0 partition=general gpus=1 cpus=20 mem=192G time=00:35:00 not_held
+out=gs://cmu-gpucloud-jjyeung/vla_libero/eval_env_parity_20261130/b0_smoke/ live=gs://cmu-gpucloud-jjyeung/orchard_live_logs/libero_env_parity_b0_smoke/job_178271.out
+tar=libero_parity_code_v3r2.tar.zst (sha256 6669e87e...); submit helper=stage/libero_env_parity/orchard_submit_parity_smoke.sh (v3 copy + unset SLURM_JOB_END_TIME in payload); scripts=logs/libero_env_parity/smoke/{dry,submit}_smoke.sh
+watchdog_pid=1864389 status=logs/libero_env_parity_b0_smoke_watch_status.txt log=logs/libero_env_parity/smoke/watch_b0_smoke.log

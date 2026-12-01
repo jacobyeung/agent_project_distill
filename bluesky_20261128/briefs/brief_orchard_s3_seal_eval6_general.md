@@ -27,23 +27,23 @@ The `G3` gate script is not part of this lane and is not run. The checkpoint is 
 
 ### Step 3 — watchdog, then order the queue
 - Start a detached watchdog (`setsid nohup`, same pattern as the baseline evaluation watchdogs) writing `logs/s3_v11_final_eval6_watch_status.txt`: one line a minute for the first 10 minutes of running, then every 5 minutes (state, questions done of 8,865, seconds per question, projected finish), ending with a `WATCH_EXIT` line carrying the `sacct` state. It never cancels anything.
-- The evaluation will pend behind `178017` (the `B1` re-run) until that finishes. When the evaluation is RUNNING, release the two held LIBERO jobs so they queue behind it: `ssh orchard scontrol release 178215`, then `178216`, and confirm neither shows `JobHeldUser`. Do not release them earlier.
+- The evaluation will pend behind `178017` (the `B1` re-run) until that finishes, about 03:20 ET. Two LIBERO parity jobs are held on the same partition and must stay behind the evaluation; the orchestrator releases them once the evaluation is RUNNING. You release nothing.
 
 ### Step 4 — Stage-3 acceptance receipt
 After `178221` shows `COMPLETED 0:0`, do step 3 of `briefs/brief_orchard_stage3_full600.md`: small files only into `logs/s3_v11_final/`, and `reports/receipt_orchard_s3_v11_final.md` with the sealed 64-hex hash, the flags, cold-reload parity, loss at steps 1/150/300/450/600, elapsed, MaxRSS and peak VRAM. If acceptance finds the bundle invalid after the evaluation was submitted, `scancel` the evaluation job you submitted and report with the evidence.
 
 ### Step 5 — first 200 questions, then hand back
-Watch the evaluation from start through its first 200 answered questions: bundle hash accepted, guard flags on, answers non-empty, measured seconds per question. If the measured rate projects past 11 hours for 8,865 questions, say so in the first line of your report (the orchestrator then decides whether to split the benchmarks). Then hand back; the watchdog covers the rest. If the evaluation is still pending behind `178017` 30 minutes after you finish Step 4, hand back with the watchdog running and say that Steps 3 (release) and 5 remain.
+Watch the evaluation from start through its first 200 answered questions: bundle hash accepted, guard flags on, answers non-empty, measured seconds per question. If the measured rate projects past 11 hours for 8,865 questions, say so in the first line of your report (the orchestrator then decides whether to split the benchmarks). Then hand back; the watchdog covers the rest. The evaluation will most likely still be pending behind `178017` when you finish Step 4 (that job runs until about 03:20 ET): in that case hand back with the watchdog running and say that Step 5 remains. The watchdog must therefore record, in its first lines after the job starts, whether the bundle hash was accepted and the guard flags, so the orchestrator can do Step 5 from the status file.
 
 ## Failure branches (zero automatic retries)
 - Stage-3 ends in any state other than `COMPLETED 0:0`, or no bundle appears within 40 minutes of step 600: pull live logs and `sacct`, write `reports/receipt_orchard_s3_v11_final_FAILURE.md` with the root cause, hand back. Submit nothing.
-- The evaluation fails at start: pull logs and `sacct`, leave the LIBERO jobs held, hand back with the diagnosis.
+- The evaluation fails at start: pull logs and `sacct`, hand back with the diagnosis.
 
 ## Hard constraints
 - No Git. No deletions of any kind (queue a `- [ ]` row in `/home/jjyeung/agent_project/agent/PENDING_USER_COMMANDS.md`). No edits under `/scratch/jjyeung/repo_distill_push`. Zero writes on Orchard `/project` or `/home`.
 - Plain `ssh orchard`, at most 3 sessions, one poll a minute. GCS only through `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
-- Never touch `174491`, `174492`, `178017`, `177944` or any job on `advanced`. Never cancel `178221`. The only jobs you may release are `178215` and `178216`, and only after your evaluation is RUNNING.
+- Never touch `174491`, `174492`, `178017`, `177944`, `178246`, the held LIBERO parity jobs (`a15_lb_parity_*`) or any job on `advanced`. Never cancel `178221`. Never release any job.
 - If the orchestrator messages you mid-run, answer and continue.
 
 ## Report (at most 20 lines)
-Sealed hash and where it was read; evaluation job id, submit time, queue position; watchdog pid and file; whether the LIBERO jobs were released; Stage-3 receipt path and verdict (elapsed, MaxRSS, final loss, cold-reload result); measured seconds per question and projected finish if it started; settings that differ from the baseline evaluations; anything that did not match this brief.
+Sealed hash and where it was read; evaluation job id, submit time, queue position; watchdog pid and file; Stage-3 receipt path and verdict (elapsed, MaxRSS, final loss, cold-reload result); measured seconds per question and projected finish if it started; settings that differ from the baseline evaluations; anything that did not match this brief.

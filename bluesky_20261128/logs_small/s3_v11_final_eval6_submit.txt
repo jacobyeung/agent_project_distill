@@ -1,0 +1,17 @@
+lane: spatial_v2_v11/s3_seal_eval6_general (trinity-2-18)
+JOB_ID=178317
+submitted_utc=2026-12-01T05:59:49Z (2026-12-01 00:59:49 EST; ssh rc=0)
+expected_bundle_sha256=9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad
+sha_source=gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final/consolidated_bundle/manifest.json weights_sha256 (= dtype_manifest.json, .sha256 sidecar, cold_reload_receipt.json, run_summary export/manifest; Stage-3 live log "Verified GCS upload (43281614608 bytes, sha256=9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad)" 05:58:52Z)
+gcs_bundle_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final/consolidated_bundle
+RUN_ID=s3_v11_final_eval6 BENCHMARKS=vsi5130,revsi999,vsti450,dsi,egoexo4d_2ab,dev_twins (8,865 q) MAX_NEW_TOKENS=32 NUM_SHARDS=1
+GCS_OUT_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/eval7/s3_v11_final_eval6
+GCS_LIVE_LOG_URI=gs://cmu-gpucloud-jjyeung/orchard_live_logs/s3_v11_final_eval6 (job_178317.out/.err)
+sbatch: -J a15_s3_ev6 -A mt01 -p general -q general_qos --gpus-per-node=1 -c 16 --mem=256G --time=12:00:00 --no-requeue
+state at submit: PENDING (Priority)
+scripts: logs/s3_v11_final_eval6_lane/{env_head.sh,dry.sh,dry.out,seal_check.sh,seal_poll.log,submit.sh,submit.out,watchdog.sh}
+started: 2026-12-01 01:01:44 EST on orchard-community-2 (pended ~2 min on Resources)
+bundle hash accepted by launcher: [2026-12-01T06:03:16Z] Bundle SHA-256 verified: 9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad
+shard 0/1 launched 06:04:16Z; shard args: runtime_guard on (no --no-runtime-guard), --expected-bundle-sha256 <sha>, --max-new-tokens 32, --num-views 16
+progress: 100 @01:08:41, 200 @01:10:50, 300 @01:11:56 EST -> steady 0.63-0.66 s/q; projected finish ~02:45 EST (~1.6 h for 8,865)
+watchdog: logs/s3_v11_final_eval6_lane/watchdog.sh pid 1927010, status logs/s3_v11_final_eval6_watch_status.txt
