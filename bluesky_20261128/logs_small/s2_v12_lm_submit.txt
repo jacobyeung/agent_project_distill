@@ -1,0 +1,32 @@
+JOB_ID=178405
+submitted_utc=2026-12-01T11:39:08Z
+submitted_et=2026-12-01 06:39:08 EST
+state_at_check=PENDING (JobHeldUser), Priority=0, Requeue=0, TimeLimit=08:00:00, advanced/adv_4gpu_qos, account mt01, ReqTRES=cpu=32,mem=512G,node=1,billing=164,gres/gpu=4 (identical to 177941's ReqTRES)
+run_id=s2_v12_lm
+gcs_out_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v12_lm   (empty at submit)
+gcs_live_log_uri=gs://cmu-gpucloud-jjyeung/orchard_live_logs/s2_v12_lm   (empty at submit)
+gcs_e05_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/e05_v3n_r2_s2_nodt.jsonl sha256=42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792 rows=7289 gcs_generation=1796124577131419 md5=RTW4FrDJ2YzT1BiiZHw5Sw==
+code_tar=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst sha256=f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6 (verified by the job payload)
+submit_script=stage/s2_v12_prep/submit_s2_v12_lm.sh (MODE=submit; helper orchard_submit_gcs.sh sha256 fd431f55... carried inline)
+sbatch=sbatch --parsable --job-name=a15_cot_aps2v2 --partition=advanced --qos=adv_4gpu_qos --nodes=1 --ntasks=1 --mem=512G --gpus-per-node=4 --cpus-per-task=32 --time=18:00:00 --output=/tmp/a15_cot_aps2v2_%j.out --error=/tmp/a15_cot_aps2v2_%j.err --export=ALL -J a15_s2_v12 --time=08:00:00 --hold --no-requeue --wrap <3586-byte wrap, byte-identical payload to 177941>
+startup_expectation=[Stage-2 Join Receipt] k1_captures=233 e05_matched_rows=7289 e05_matched_captures=202 qmg_mask_k1_matched_captures=208 qmg_mask_k1_matched_rows=6437 (CPU probe 178404)
+release=orchestrator only (scontrol release 178405); this lane never holds or releases
+submitted_by=spatial_v2_v11/s2_v12_prep (trinity-2-18)
+
+# Exported settings: 177941 (s2_v11_full1000) vs 178405 (s2_v12_lm)
+# Both submitted through orchard_submit_gcs.sh stage2 -> orchard_stage2_launch.sh from code tar f22c174e.
+| setting | 177941 | 178405 | diff |
+|---|---|---|---|
+| RUN_ID | s2_v11_full1000 | s2_v12_lm | CHANGED (run id) |
+| STEPS | 1000 | 1000 | same |
+| SAVE_EVERY | 250 | 250 | same |
+| FREEZE_QWEN_VISION | 1 | 1 | same |
+| USE_GAUGE_TWINS | 0 | 0 | same |
+| GCS_E05_URI | not exported -> launcher default .../e05_v2_all_verified.jsonl (5,476 rows) | .../e05_v3n_r2_s2_nodt.jsonl (7,289 rows) | CHANGED (rows file) |
+| GCS_OUT_URI | gs://.../spatial_v2/s2_v11_final | gs://.../spatial_v2/s2_v12_lm | CHANGED (output) |
+| GCS_LIVE_LOG_URI | gs://.../orchard_live_logs/s2_v11_full1000 | gs://.../orchard_live_logs/s2_v12_lm | CHANGED (output) |
+| SBATCH_EXTRA | -J a15_s2_full1000 --time=10:00:00 | -J a15_s2_v12 --time=08:00:00 --hold --no-requeue | CHANGED (job name, time limit; --hold and --no-requeue ordered by the lane brief) |
+| expected rows / rows hash | none: the Stage-2 launcher and trainer have no expected-count or hash variable for the rows file | none | n/a (start-up check = join receipt e05_matched_rows=7289) |
+| every other launcher variable (LM_LR 2e-6, FRONTEND_LR 1e-5, HEAD_LR 1e-4, WARMUP_STEPS 50, SEQ_LEN 512, NUM_VIEWS 16, BATCH_SIZE 1, GRAD_ACCUM 4, SEED 17, VISION_LORA_RANK 16, WHOLE_VIS_MASK_PROB 0.25, HAB_MIX_PROB 0.20, DYN4D_MIX_PROB 0.15, EXPECTED_V5_SHA256 b79d4eee..., EXPECTED_QMG_SHA256 4cf2282b..., K1/DA3/QMG/Arm-C/mask/Hab/Dyn4D URIs, B0 snapshot c2022362, GCS_CODE_TAR) | launcher default (not exported; Orchard non-interactive login env carries none of them, checked 06:34 ET) | launcher default (explicitly unset before export) | same |
+| sbatch resources | advanced, adv_4gpu_qos, 4 GPU, 32 CPU, 512G, --export=ALL | same | same |
+| job payload (wrap) | base64 from sacct SubmitLine | dry-run payload | byte-identical |
