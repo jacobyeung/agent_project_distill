@@ -1,11 +1,11 @@
 {
-  "written_utc": "2026-12-01T06:15Z",
-  "written_et": "2026-12-01 01:15 EST",
+  "written_utc": "2026-12-01T07:39Z",
+  "written_et": "2026-12-01 02:39 EST",
   "role": "distill_orch (Spatial-V2 v1.1 single-checkpoint distillation + VLA orchestrator; Claude Code session in /scratch/jjyeung/orch_home_distill on trinity-2-18; peer of the CVPR main orchestrator, not its lane)",
   "checkpoint_kind": "Mid-session checkpoint required by the 50-minute idle rule. The session stays alive. The chain actions listed under next_actions are already decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). No lane outside that list is started until the author speaks.",
   "intent": "ONE single-checkpoint, end-to-end Spatial-V2 v1.1 (Qwen3.5-9B backbone, no external perception at inference) that beats plain Qwen3.5-9B (B0/N0) and the naive spatial-QA fine-tune m544 (B1/N1) on six zero-tool spatial QA benchmarks, LIBERO-Spatial + LIBERO-Plus +Cam, and R2R-CE val_unseen closed-loop navigation.",
   "head": {
-    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, Checkpoint #67 = the commit that ships this manifest, on top of Checkpoint #66 4c66c57; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
+    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, Checkpoint #68 = the commit that ships this manifest, on top of Checkpoint #67 f6bc78c; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
     "workspace": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/ (briefs, reports, logs, stage, watch)",
     "findings_ledger": "/data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md",
     "prior_handoff_doc": "/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/HANDOFF_DISTILL_ORCH_20261130_1521EST.md (its GCS asset list and campaign order still hold; its 'zero running workers' state does not)"
@@ -16,17 +16,19 @@
     "2026-11-30 about 16:30 EST (verbatim): 'Wherever it says you have to wait for my permission to launch orchard, please remove that.' Applied: hold wording removed from the launch briefs (33 files), the 15:21 handoff, the findings ledger and this manifest; memory orchard-use-never-waits-for-user saved. ~/.claude/CLAUDE.md had no Orchard-launch wait; its >2 TB heavy-IO clause was kept because it is about data volume."
   ],
   "orchestrator_rulings_today": [
-    "One 4-GPU job at a time is all Orchard gives this account on the non-preemptible partition (advanced / adv_4gpu_qos: gpu=4, node=1 per user). general allows 1 GPU per user. preempt requeues and the navigation trainer cannot resume. Order on the 4-GPU slot: Stage-3 -> N0_v4 -> N1_v4 -> S2 navigation -> LIBERO S2. The two baseline navigation runs do not depend on the checkpoint, so they go first and the QA result arrives before the first run that does. If the next job in this order is not ready when the slot frees, launch whichever is ready; the slot never idles. The author may swap navigation and LIBERO (question logged in SAVED_USER_QUESTIONS.md, default applied).",
+    "One 4-GPU job at a time is all Orchard gives this account on the non-preemptible partition (advanced / adv_4gpu_qos: gpu=4, node=1 per user). general allows 1 GPU per user. preempt requeues and the navigation trainer cannot resume. Order on the 4-GPU slot: N0_v4 -> Spatial-V2 navigation (178327) -> N1_v4 (178246) -> LIBERO S2 (the user's default order; the QA result arrives hours before N0_v4 ends). If the next job in this order is not ready when the slot frees, launch whichever is ready; the slot never idles (178246 is released as a safety net and starts by itself if the swap has not happened). The author may swap navigation and LIBERO (question logged in SAVED_USER_QUESTIONS.md, default applied).",
     "Baseline rule for the QA claim: the rebuilt Orchard environment does not reproduce banked B0 outputs exactly (vsti450 58.29 vs 58.20, 436/450 answers identical; revsi999 44.25 vs 44.59, 881/999 identical). Both baselines are re-run in the rebuilt environment, and the new model must beat the HIGHER of the banked and the rebuilt-environment reading on a benchmark to count as a win there.",
     "Tie margin for the QA comparison is 1.0 point: the B1 re-run with identical weights moved vsti450 by +0.82 and dsi by -0.68. The Stage-3 comparison reports paired flips and an exact McNemar test per benchmark.",
     "N1_v4 takes m544 from GCS through wrapper v3b only; the old N1_v4 brief is marked do-not-launch.",
     "The Stage-3 six-benchmark QA evaluation runs on the 1-GPU general partition, not the 4-GPU slot: both baselines were re-run there, so it is like for like, and the 4-GPU slot stays with training. bluesky_20261128/briefs/brief_orchard_s3_seal_eval6_general.md supersedes the 4-GPU command in brief_orchard_eval_s3_v11_6bench.md.",
     "The G3 gate (spatial_v2/eval_g3_gate.py) is not run as a gate: no script enforces it, it needs R0-dev items and B0 predictions on them that nothing records, and its bar of 80% of dev_twins pairs with both answers correct sits far above anything measured (B0 26.7%, B1 29.5% accuracy on those questions). The checkpoint is sealed on Stage-3's own in-job checks.",
-    "Default pass rule (logged as a non-blocking question to the user in /data2/jjyeung/agent_project_data/SAVED_USER_QUESTIONS.md, 2026-12-01T03:10Z): report the six benchmarks one by one against both baselines; the fine-tunes that depend on the checkpoint (S2 navigation, LIBERO S2) proceed unless the checkpoint scores below plain B0 on four or more of the six by more than 1.0 point.",
+    "LIBERO: the simulator is cleared (diagnosis finished; record bluesky_20261128/reports/debug_libero_env_shift.md). Until the two-pass confirmation (178331) reports, no single LIBERO run of a new model is set beside the banked baselines. If the two passes differ from each other as much as from the banked run, every LIBERO comparison in the campaign uses repeated passes and paired tests; if they agree with each other and sit below the banked run, compare only against baselines re-run in the rebuilt environment. LIBERO S2 training does not depend on the simulator and is not blocked; the LIBERO evaluation is.",
     "LIBERO: the rebuilt environment scores banked B0 8 points low on the camera-shift suite (paired, p = 0.0018). The full parity re-runs stay held; after the QA evaluation the general GPU goes first to confirming a fix. LIBERO S2 training does not depend on the simulator renderer and is not blocked; the LIBERO evaluation is.",
-    "Open design item for the Spatial-V2 LIBERO evaluation: its code uses one SEED (default 17) for training and evaluation and 4 workers; the baselines used seed 7 and 15 workers. Each environment reset draws fixture jitter from NumPy's random state, which depends on the seed and on each worker's episode order, so episodes are not identical across the two set-ups. With EVAL_ONLY=1, SEED=7 changes only the evaluation seed. Decide the seed and worker split before the Spatial-V2 LIBERO evaluation is submitted.",
+    "Order on the 1-GPU general slot: QA evaluation (178317) -> two-pass confirmation (178331) -> full parity re-runs B0 (178265) then B1 (178266).",
     "CPU-only jobs on preempt start within about a minute; use them for setup probes before any GPU job that builds an environment.",
-    "Order on the 1-GPU general slot: Stage-3 QA evaluation -> LIBERO fix confirmation (when ready) -> full LIBERO parity re-runs in the fixed environment."
+    "Order on the 1-GPU general slot: Stage-3 QA evaluation -> LIBERO fix confirmation (when ready) -> full LIBERO parity re-runs in the fixed environment.",
+    "The Spatial-V2 navigation run uses WARMUP_STEPS=125, equal to both baselines (178322, which carried 100, was cancelled before starting; 178327 replaces it).",
+    "Navigation runs take about 6.7-7 h each at the measured rate (about 6.5 steps/min plus 197 s per validation every 250 steps), not 3.7 h."
   ],
   "results_banked_today": [
     {
@@ -83,53 +85,66 @@
       "item": "LIBERO GPU smoke, job 178271 (35-minute limit, B0, camera-shift suite): the rebuilt LIBERO environment does NOT reproduce the banked B0 baseline; cause not yet known",
       "numbers": "Ended TIMEOUT as designed; termination handling uploaded partial results and final logs within the grace period. 286 of 376 episodes finished, 209 successes. Paired with the banked B0 run on the same 286 episodes: banked 232 (81.12%), rebuilt 209 (73.08%), -8.04 points; 37 success->failure flips against 14 the other way; exact McNemar p = 0.0018; flips are clean reversals.",
       "pointer": "bluesky_20261128/reports/receipt_libero_env_parity_smoke_compare.md; logs/libero_env_parity/smoke/compare_smoke.{txt,json}"
+    },
+    {
+      "item": "LIBERO diagnosis: the simulator is NOT the cause of the 8-point drop of banked B0 on the camera-shift suite",
+      "numbers": "CPU-only jobs 178323 and 178329: the original renderer recipe (conda-forge mesalib 24.0.7, found in the preserved kit) and the rebuilt one (25.0.5) give bit-identical first frames on 70 camera-shift and 20 LIBERO-Spatial episodes; the surviving original-environment references reproduce exactly (frame correlations 0.9653 agent / 0.9528 wrist, render statistics, all 10 physics-replay step counts); the policy configuration matches (same model snapshot files, template hash, 134 package pins). Yet 173 of 195 episodes that succeeded in both runs differ in length, so the policy produced different actions for identical inputs. Two explanations remain: an unrecorded policy-side change or GPU numerics (systematic), or run-to-run variation (chance; McNemar p = 0.0018 for the 37:14 split). The banked evaluation ran on 2026-11-28/29.",
+      "pointer": "bluesky_20261128/reports/debug_libero_env_shift.md; two-pass confirmation job 178331 (active_runs item 5)"
     }
   ],
   "active_runs": [
     {
       "name": "Stage-3 six-benchmark QA evaluation (a15_s3_ev6)",
       "job": "Orchard 178317, general, 1 GPU, 256G, 12 h limit, orchard-community-2; RUNNING since 01:01:44 EST. Launcher accepted the bundle hash; zero-tool guard on, 16 views, 32 new tokens, one shard.",
-      "state_at_write": "300/8,865 at 01:11:56 EST at 0.63-0.66 s/question; finish about 02:45 EST.",
+      "state_at_write": "6,500/8,865 at 02:37 EST, 0.83 s/question average; finish about 03:10 EST.",
       "watchdog": "pid 1927010 on trinity-2-18; script bluesky_20261128/logs/s3_v11_final_eval6_lane/watchdog.sh; status file bluesky_20261128/logs/s3_v11_final_eval6_watch_status.txt, ends with WATCH_EXIT.",
       "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/s3_v11_final_eval6_watch_status.txt; ps -p 1927010. Submit record: bluesky_20261128/logs/s3_v11_final_eval6_submit.txt. Output: gs://cmu-gpucloud-jjyeung/spatial_v2/eval7/s3_v11_final_eval6; live logs: gs://cmu-gpucloud-jjyeung/orchard_live_logs/s3_v11_final_eval6/job_178317.{out,err}",
-      "next_action_on_completion": "On COMPLETED 0:0 start a lane (Sonnet, medium effort) that downloads the small result files into bluesky_20261128/logs/s3_v11_final_eval6/, checks 8,865/8,865 coverage, non-empty answers, guard flags and the bundle hash, scores with the official scorer, and compares per benchmark against BOTH baselines in BOTH readings with paired flip counts and an exact McNemar test, writing bluesky_20261128/reports/receipt_orchard_eval_s3_v11_6bench.md. Baseline prediction files: banked B0 bluesky_20261128/logs/b0_eval6_prefill_v1/receipts_tar/ex/out/merged_preds.jsonl; rebuilt B0 under bluesky_20261128/logs/eval_sameenv_b0_rest/results/tar_x/out/ and bluesky_20261128/logs/eval_env_parity_b0_qa/new_receipts/; B1 banked path in reports/receipt_eval_sameenv_b1_6bench.md, rebuilt under bluesky_20261128/logs/eval_sameenv_b1_6bench/results/tar_x/. Known difference that cannot be removed: the bundle builds its own prompts and answers directly in up to 32 tokens; B0 was prefilled with an answer tag at 32 tokens; B1 answered free-form with up to 256 tokens."
+      "next_action_on_completion": "On COMPLETED 0:0 start a lane (Sonnet, medium effort) that downloads the small result files into bluesky_20261128/logs/s3_v11_final_eval6/, checks 8,865/8,865 coverage, non-empty answers, guard flags and the bundle hash, scores with the official scorer, and compares per benchmark against BOTH baselines in BOTH readings with paired flip counts and an exact McNemar test, writing bluesky_20261128/reports/receipt_orchard_eval_s3_v11_6bench.md. Baseline prediction files: banked B0 bluesky_20261128/logs/b0_eval6_prefill_v1/receipts_tar/ex/out/merged_preds.jsonl; rebuilt B0 under bluesky_20261128/logs/eval_sameenv_b0_rest/results/tar_x/out/ and bluesky_20261128/logs/eval_env_parity_b0_qa/new_receipts/; B1 banked path in reports/receipt_eval_sameenv_b1_6bench.md, rebuilt under bluesky_20261128/logs/eval_sameenv_b1_6bench/results/tar_x/. Known difference that cannot be removed: the bundle builds its own prompts and answers directly in up to 32 tokens; B0 was prefilled with an answer tag at 32 tokens; B1 answered free-form with up to 256 tokens. Then apply the pass rule and do the queue swap of item 3 (N1_v4 / Spatial-V2 navigation)."
     },
     {
       "name": "N0_v4, 2,500 steps (plain-Qwen navigation baseline, fixed v4 recipe)",
       "job": "Orchard 177944, advanced, 4 GPUs; RUNNING on orchard-community-2 since about 01:01:45 EST",
-      "state_at_write": "Step 32/2,500 at 01:08:40 EST; the step-30 recipe check matches the brief (72/72 FP32 GDN, 59,111 samples, 56 scenes, 5 excluded, 5,701 soft-stop frames, num-workers 0). No reliable rate yet (needs 100+ steps); earlier estimate about 3.7 h.",
+      "state_at_write": "Step 562/2,500 at 02:37 EST; measured about 6.5 steps/min plus 197 s for each validation (every 250 steps), so about 6.7-7 h in total and an end near 08:05 EST. CHECK250 passed: terminal-stop AUROC 0.882, within-1-m stop AUROC 0.898, remaining-distance error 2.10 m, move accuracy 0.731, all finite, is_best true, snapshot and pointer on GCS (best_snapshots/step_250_8816ce6027b6). Validation at step 500: 0.8875 / 0.9053 / 2.204 / 0.73. MaxRSS 164.3 GiB, peak VRAM 35.5 GiB.",
       "watchdog": "pid 1572985 on trinity-2-18; script bluesky_20261128/watch/nav_n0_v4_full2500_watchdog.py; status file bluesky_20261128/logs/nav_n0_v4_full2500_watch_status.txt (writes CHECK30, CHECK250, WATCH_EXIT).",
       "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n0_v4_full2500_watch_status.txt; ps -p 1572985",
-      "next_action_on_completion": "When CHECK250 shows the first validation finite, is_best true and the GCS snapshot and pointer written, run `ssh orchard scontrol release 178246` (N1_v4). On completion: acceptance per bluesky_20261128/briefs/brief_orchard_nav_n0_v4_full2500.md step 3, then the calibration-trace brief (briefs/brief_orchard_eval_nav_n0_v4_caldev_trace.md) and the 600-episode evaluation brief."
+      "next_action_on_completion": "Acceptance per bluesky_20261128/briefs/brief_orchard_nav_n0_v4_full2500.md step 3, then the calibration-trace brief (briefs/brief_orchard_eval_nav_n0_v4_caldev_trace.md) and the 600-episode evaluation brief."
     },
     {
       "name": "N1_v4, 2,500 steps (m544 navigation baseline, wrapper v3b)",
-      "job": "Orchard 178246, advanced, 4 GPUs, 14 h limit: PENDING, held by us. Once released it starts by itself when N0_v4 ends.",
+      "job": "Orchard 178246, advanced, 4 GPUs, 14 h limit: RELEASED at 01:47 EST as a safety net, now PENDING on the per-user limit; it starts by itself when N0_v4 ends.",
       "watchdog": "pid 1837793 on trinity-2-18; script bluesky_20261128/watch/nav_n1_v4_full2500_watchdog.py; status file bluesky_20261128/logs/nav_n1_v4_full2500_watch_status.txt (records the staging lines, CHECK30, CHECK30_VS_N0, CHECK250).",
       "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n1_v4_full2500_watch_status.txt; ps -p 1837793",
-      "next_action_on_completion": "Release rule: see N0_v4 (release at its CHECK250). Brief: bluesky_20261128/briefs/brief_orchard_nav_n1_v4_full2500_gcs_m544.md."
+      "next_action_on_completion": "Planned swap, so the Spatial-V2 navigation run goes second: when the QA result passes the pass rule, run `ssh orchard scontrol hold 178246` and `ssh orchard scontrol release 178327`; when 178327 is RUNNING, run `ssh orchard scontrol release 178246`. If the QA result fails the pass rule, leave 178246 released and 178327 held. Brief: bluesky_20261128/briefs/brief_orchard_nav_n1_v4_full2500_gcs_m544.md."
     },
     {
-      "name": "LIBERO environment-shift diagnosis",
-      "job": "Session lane (Opus, maximum effort; dies with the session). Brief bluesky_20261128/briefs/brief_debug_libero_env_shift.md; running record bluesky_20261128/reports/debug_libero_env_shift.md. It may submit only CPU-only preempt jobs.",
-      "health_check": "Read the running record; check the lane with lanemsg.",
-      "next_action_on_completion": "Deliverable: the cause, a fix, and a prepared 1-GPU confirmation command (re-run B0 on all 376 camera-shift episodes with the fix) for the orchestrator to schedule on general. Restart recipe: start a new lane from the brief and tell it to continue from the record."
+      "name": "Spatial-V2 navigation run, 2,500 steps (a15_nav2_v4; fine-tunes the sealed Stage-3 checkpoint)",
+      "job": "Orchard 178327, advanced, 4 GPUs, 512G, 14 h limit: PENDING, held by us. It replaces 178322, cancelled before starting because it carried WARMUP_STEPS=100; both baselines and both launchers use 125, and 178327 uses 125. Sealed Stage-3 weights_sha256 9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad. The launcher has no expected-hash setting: it checks the weights against the bundle's own dtype_manifest.json; the watchdog writes a LOADED_CKPT line recording that the manifest, sidecar and GCS object generations (weights generation 1796104728800355) still equal the sealed values when the run loads them. Recipe equals N0_v4 except the backbone, FREEZE_QWEN_VISION=1, and four settings that exist only on the Spatial-V2 side (frontend learning rate 5e-5, action exit layer 24, fast DeltaNet backend solve_triangular, spatial gate 0.1). Destination gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500.",
+      "watchdog": "pid 1945985 on trinity-2-18; script bluesky_20261128/watch/nav_s2_v11_v4_full2500_w125_watchdog.py; status file bluesky_20261128/logs/nav_s2_v11_v4_full2500_w125_watch_status.txt (writes LOADED_CKPT, CHECK30, CHECK30_VS_N0, CHECK250, WATCH_EXIT).",
+      "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_s2_v11_v4_full2500_w125_watch_status.txt; ps -p 1945985. Submit record: bluesky_20261128/logs/nav_s2_v11_v4_full2500_submit.txt. Brief: bluesky_20261128/briefs/brief_orchard_nav_s2_full2500.md",
+      "next_action_on_completion": "Release per the swap in the N1_v4 item (after the QA result passes the pass rule). On completion: acceptance as for N0_v4, then the calibration-trace and 600-episode evaluation briefs."
+    },
+    {
+      "name": "LIBERO two-pass confirmation (a15_lb_confirm)",
+      "job": "Orchard 178331, general, 1 GPU, 2:30 limit: released, PENDING behind the QA evaluation; starts when 178317 ends; expected runtime about 1 h 50 min. It runs all 376 camera-shift episodes of B0 twice in one job with a fresh policy server per pass, in the rebuilt environment, to measure how much two identical runs differ.",
+      "watchdog": "pid 1959407 on trinity-2-18; status file bluesky_20261128/logs/libero_env_parity_confirm_b0_plus_2pass_watch_status.txt. Results: gs://cmu-gpucloud-jjyeung/vla_libero/eval_env_parity_20261130/debug_env_shift/confirm_b0_plus_2pass/eval/step_10000_plus/ (pass 1) and .../step_10000_plus_r2/ (pass 2).",
+      "health_check": "tail -2 of the status file; ps -p 1959407. Submit record: bluesky_20261128/logs/libero_env_parity_confirm_submit.txt",
+      "next_action_on_completion": "Start a lane (Sonnet, medium effort) that runs bluesky_20261128/logs/libero_env_parity/debug_env_shift/readout_confirm_b0_plus_2pass.sh (its decision rule was written before the run) and reports pass 1 vs pass 2, each pass vs the banked run, and each pass vs tonight's partial re-run, with paired flips and exact McNemar."
     },
     {
       "name": "LIBERO parity full re-runs in the rebuilt environment: B0 and B1 baseline manipulation evaluations",
       "job": "Orchard 178265 (B0) and 178266 (B1), general, 1 GPU: PENDING, held by us. Banked: B0 87.20% LIBERO-Spatial / 83.24% camera-shift; B1 85.00% / 53.46%.",
       "watchdog": "pid 1857998 -> bluesky_20261128/logs/libero_env_parity_b0_v3_watch_status.txt; pid 1857997 -> bluesky_20261128/logs/libero_env_parity_b1_v3_watch_status.txt (both on trinity-2-18)",
       "health_check": "tail -2 of each status file; ps -p 1857998,1857997. Results land under gs://cmu-gpucloud-jjyeung/vla_libero/eval_env_parity_20261130/{b0,b1}/eval/. Submit record: bluesky_20261128/logs/libero_env_parity_submit.txt",
-      "next_action_on_completion": "They stay held until the diagnosis lane reports; do not release them behind the QA evaluation. Compare with bluesky_20261128/logs/libero_env_parity/compare.py."
+      "next_action_on_completion": "When 178331 is RUNNING, release 178265 then 178266 so they queue behind it; the rebuilt-environment baseline readings are needed whatever the confirmation shows. Compare with bluesky_20261128/logs/libero_env_parity/compare.py."
     }
   ],
   "next_actions": [
-    "1. Stage-3 QA evaluation (178317): on COMPLETED 0:0 start the Sonnet medium-effort scoring lane (active_runs item 1) and apply the default pass rule: S2 navigation and LIBERO S2 proceed unless the checkpoint scores below plain B0 on four or more of six benchmarks by more than 1.0 point.",
-    "2. N1_v4 (178246): release with `ssh orchard scontrol release 178246` when N0_v4's CHECK250 shows the first validation finite, is_best true and the GCS snapshot and pointer written.",
-    "3. S2 navigation: prepare and submit from bluesky_20261128/briefs/brief_orchard_nav_s2_full2500.md with the sealed Stage-3 hash (9d0dbf45...) so it is queued behind N1_v4.",
-    "4. LIBERO: diagnosis lane -> fix -> 1-GPU confirmation run on general (B0, all 376 camera-shift episodes) -> full parity re-runs 178265/178266 in the fixed environment.",
-    "5. Navigation calibration traces and 600-episode evaluations after each navigation run (N0_v4, N1_v4, S2).",
-    "6. LIBERO S2 10k training (briefs/brief_orchard_vla_libero_s2_full10k.md) and its 876-episode evaluation in the fixed environment, with the seed and worker decision made first.",
+    "1. Stage-3 QA evaluation (178317, finish about 03:10 EST): on COMPLETED 0:0 start the Sonnet medium-effort scoring lane (active_runs item 1; receipt bluesky_20261128/reports/receipt_orchard_eval_s3_v11_6bench.md), apply the default pass rule, then do the queue swap: if it passes, `ssh orchard scontrol hold 178246` and `ssh orchard scontrol release 178327`, and when 178327 is RUNNING `ssh orchard scontrol release 178246`; if it fails, leave 178246 released and 178327 held.",
+    "2. N0_v4 (177944, end near 08:05 EST): acceptance per bluesky_20261128/briefs/brief_orchard_nav_n0_v4_full2500.md step 3. Order on the 4-GPU slot: N0_v4 -> Spatial-V2 navigation (178327) -> N1_v4 (178246) -> LIBERO S2.",
+    "3. LIBERO on general: when 178317 ends 178331 (two-pass confirmation) starts; when it is RUNNING release 178265 then 178266; when 178331 completes start the Sonnet medium-effort readout lane (readout_confirm_b0_plus_2pass.sh).",
+    "4. Navigation calibration traces and 600-episode evaluations after each navigation run.",
+    "5. LIBERO S2 10k training (bluesky_20261128/briefs/brief_orchard_vla_libero_s2_full10k.md) after the navigation runs.",
+    "6. Spatial-V2 LIBERO evaluation only after the LIBERO protocol (passes, seed, worker split) is decided from the confirmation result.",
     "7. Git: commit and push after each completed unit; never commit bluesky_20261128/logs/orchard_restore_20261130/stage1.sh.with_secret_DO_NOT_SHARE."
   ],
   "external_untouched_orchard_jobs": [
@@ -145,8 +160,8 @@
   ],
   "survives_vs_dies_inventory": {
     "survives_session_close": [
-      "Orchard jobs 178317 and 177944 (running), 178246, 178265 and 178266 (held).",
-      "The five detached watchdogs on trinity-2-18 (pids 1927010, 1572985, 1837793, 1857998, 1857997) and their status files. Exited normally: the Stage-2, Stage-3, B0, B1, smoke and first LIBERO pair watchdogs.",
+      "Orchard jobs 178317 and 177944 (running); 178246 and 178331 (released, pending); 178327, 178265 and 178266 (held).",
+      "The seven detached watchdogs on trinity-2-18 (pids 1927010, 1572985, 1837793, 1857998, 1857997, 1945985, 1959407) and their status files. Exited normally: the Stage-2, Stage-3, B0, B1, smoke and first LIBERO pair watchdogs.",
       "Everything on GCS (gs://cmu-gpucloud-jjyeung/), the distill repo on GitHub, the workspace on /scratch/jjyeung/orch_home_distill (7-day cleaner applies to untouched files), the design record on /data2."
     ],
     "dies_with_session_needs_rearm": [
@@ -155,23 +170,18 @@
         "resume_cmd": "bash /home/jjyeung/agent_project/agent/scripts/queue_watcher.sh (run in background)"
       },
       {
-        "item": "Orchestrator background loops on the QA-evaluation and N0_v4 status files",
-        "resume_cmd": "Re-create one background loop per status file: exit when the file contains WATCH_EXIT (CHECK250 for N0_v4), or has not changed for 15 minutes."
-      },
-      {
-        "item": "LIBERO diagnosis lane (Opus, maximum effort)",
-        "resume_cmd": "Start a new lane from bluesky_20261128/briefs/brief_debug_libero_env_shift.md and tell it to continue from bluesky_20261128/reports/debug_libero_env_shift.md."
+        "item": "Orchestrator background loops on the status files of the QA evaluation, N0_v4 and the two-pass confirmation",
+        "resume_cmd": "Re-create one background loop per status file: exit when the file contains WATCH_EXIT, or has not changed for 15 minutes."
       }
-    ]
+    ],
+    "no_session_lane_running": "No session lane is running."
   },
   "lane_rebinding": {
-    "live_lanes_to_adopt": [
-      "LIBERO environment-shift diagnosis lane (see active_runs item 4)"
-    ],
-    "note": "lanemsg lanes registered today (spatial_v2_v11/audit_n1_v4_m544_wrapper, reaudit_n1_v4_m544_wrapper_v2, diffread_n1_v4_m544_wrapper_v3) all finished. `lanemsg lanes --all` times out at its 10 s scan (4,752 entries); set LANEMSG_SCAN_TIMEOUT_S higher if a listing is needed."
+    "live_lanes_to_adopt": [],
+    "note": "lanemsg lanes registered today (spatial_v2_v11/audit_n1_v4_m544_wrapper, reaudit_n1_v4_m544_wrapper_v2, diffread_n1_v4_m544_wrapper_v3) all finished, as did the LIBERO diagnosis lane. `lanemsg lanes --all` times out at its 10 s scan (4,752 entries); set LANEMSG_SCAN_TIMEOUT_S higher if a listing is needed."
   },
   "round_registry": {
-    "latest_github_checkpoint": "#67 (ships this manifest); #66 = 4c66c57; #65 = 1108da6",
+    "latest_github_checkpoint": "#68 (ships this manifest); #67 = f6bc78c; #66 = 4c66c57",
     "gcs_verified_code_tars": {
       "stage2": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst (f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6); do not re-upload while navigation runs are pending: the nav launcher downloads it unpinned",
       "stage3_and_eval": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst (159e269e)",
@@ -179,7 +189,7 @@
       "nav_v4_final": "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst (cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a)",
       "libero_parity_v3r2": "libero_parity_code_v3r2.tar.zst (6669e87e4ebb56809f74cb69191c952001aeeb162ae9e87b6524bb9468ff0d05)"
     },
-    "orchard_jobs_today": "177941 Stage-2 (completed); 177944 N0_v4 (running); 177947 restore verify (failed, LIBERO-plus render), 177956 restore verify (pass); 177964 B0 parity (completed); 178011 B0 rest4 (completed); 178017 B1 six-bench (completed); 178221 Stage-3 (completed); 178317 Stage-3 QA evaluation (running); 178246 N1_v4 (held); 178256 LIBERO CPU probe (completed); 178271 LIBERO GPU smoke (TIMEOUT as designed); 178265/178266 LIBERO parity B0/B1 (held; replaced the cancelled 178215/178216). Dead earlier today: 177653 N0_v4 (SIGBUS at step 1,902), 177683 N1_v4 (env deleted)."
+    "orchard_jobs_today": "177941 Stage-2 (completed); 177944 N0_v4 (running); 177947 restore verify (failed, LIBERO-plus render), 177956 restore verify (pass); 177964 B0 parity (completed); 178011 B0 rest4 (completed); 178017 B1 six-bench (completed); 178221 Stage-3 (completed); 178317 Stage-3 QA evaluation (running); 178246 N1_v4 (released, pending); 178256 LIBERO CPU probe (completed); 178271 LIBERO GPU smoke (TIMEOUT as designed); 178265/178266 LIBERO parity B0/B1 (held; replaced the cancelled 178215/178216). Dead earlier today: 177653 N0_v4 (SIGBUS at step 1,902), 177683 N1_v4 (env deleted). Added since: 178317 QA evaluation running; 178323 and 178329 LIBERO CPU diagnosis jobs (completed); 178322 S2 navigation (cancelled before starting, WARMUP_STEPS=100) replaced by 178327 (held); 178331 LIBERO two-pass confirmation (pending)."
   },
   "open_user_decisions": [
     {
@@ -191,8 +201,8 @@
       "status": "OPEN, default applies and nothing waits; row 2026-12-01T03:10Z in /data2/jjyeung/agent_project_data/SAVED_USER_QUESTIONS.md"
     },
     {
-      "topic": "LIBERO environment shift found (information, nothing waits): diagnosis running",
-      "status": "INFORMATION; the rebuilt environment scores banked B0 8 points low on camera-shift; diagnosis lane active"
+      "topic": "LIBERO: banked B0 did not reproduce on 286 paired episodes (-8.0 points); simulator cleared; two-pass confirmation queued (information, nothing waits)",
+      "status": "INFORMATION; diagnosis record bluesky_20261128/reports/debug_libero_env_shift.md; confirmation job 178331"
     },
     {
       "topic": "Three deletions queued for the author in /home/jjyeung/agent_project/agent/PENDING_USER_COMMANDS.md (two from the restore: leftover gcloud-config copies, Orchard login /tmp/orch_restore_gcloud_4104970 and the with_secret script on trinity-2-18; one preflight directory on the Orchard login node, whose /tmp is a 7 GB tmpfs near 90% full)",
@@ -233,7 +243,9 @@
     "Another user's job took orchard-community-4 one second after Stage-2 ended, and Stage-3 still started at once on orchard-community-2. After Stage-3 ended, the scheduler took about 2 minutes to start the QA evaluation and about 2 minutes for N0_v4, with another user's 4-GPU job ahead in priority.",
     "EXPECTED_S2_BUNDLE_SHA256 is the weights_sha256 field of dtype_manifest.json. Stage-3 bundles carry both manifest.json and dtype_manifest.json.",
     "Launch lanes often hand back before their last monitoring step, so the orchestrator arms its own watcher on every status file.",
-    "The banked LIBERO baselines were scored with older evaluation code (a starVLA QwenOFT kit) that the Spatial-V2 evaluation code cannot load. The smoke comparison shows the rebuilt environment scores banked B0 8 points low on camera-shift; the cause is under diagnosis (bluesky_20261128/reports/debug_libero_env_shift.md).",
-    "Orchard login node /tmp is a 7 GB tmpfs near 90% full; keep preflight directories small."
+    "The banked LIBERO baselines were scored with older evaluation code (a starVLA QwenOFT kit) that the Spatial-V2 evaluation code cannot load. The smoke comparison shows the rebuilt environment scores banked B0 8 points low on camera-shift; the simulator is cleared (bluesky_20261128/reports/debug_libero_env_shift.md) and the two-pass confirmation 178331 measures run-to-run variation.",
+    "Orchard login node /tmp is a 7 GB tmpfs near 90% full; keep preflight directories small.",
+    "A lane's \"dry run\" once submitted a real job because the remote command string ended in `; \\` and the dry-run flag never took effect; require a self-checking dry run (first output line `DRY RUN (not submitted):` and no new job in squeue) before any cancel-and-resubmit.",
+    "Orchard's scontrol/sacct do not show a job's environment, so exported settings are provable only from the submit-time environment print saved by the lane."
   ]
 }

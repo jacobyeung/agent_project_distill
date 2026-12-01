@@ -1,0 +1,1 @@
+timeout 40 srun --jobid 178323 --overlap -n1 -c1 --mem=1G bash -c 'O=/tmp/dbg_178323/out; date -u +%T; tail -3 $O/job.log; for f in $O/probe_*.log $O/replay_*.log; do printf "%s EP=%s done=%s err=%s\n" "$(basename $f)" "$(grep -c -E "^(EP|REPLAY) " $f)" "$(grep -c -E "RENDER_PROBE_DONE|REPLAY_DONE" $f)" "$(grep -c -E "Traceback|Error" $f)"; done; uptime' 2>&1

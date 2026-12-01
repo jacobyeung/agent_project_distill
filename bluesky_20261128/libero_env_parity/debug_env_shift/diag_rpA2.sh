@@ -1,0 +1,1 @@
+timeout 40 srun --jobid 178323 --overlap -n1 -c1 --mem=1G bash -c 'O=/tmp/dbg_178323/out; cat $O/replay_R25_w0.jsonl $O/replay_R25_w1.jsonl; grep -h -E "^(GL|LIBS) " $O/probe_R25_plus_s0.log $O/probe_R24_plus_s0.log $O/probe_C25_plus_s0.log | cut -c1-700' 2>&1

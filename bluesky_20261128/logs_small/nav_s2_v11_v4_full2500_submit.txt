@@ -1,0 +1,31 @@
+--- lane spatial_v2_v11/orchard_nav_s2_full2500, trinity-2-18 ---
+JOB_ID=178322
+submitted_utc=2026-12-01T06:18:07Z
+submitted_et=2026-12-01 01:18:07 EST (scontrol SubmitTime=2026-12-01T01:18:07, Orchard local)
+state_at_submit=PENDING Reason=JobHeldUser (submitted with --hold; orchestrator releases)
+sbatch_flags=--partition=advanced --qos=adv_4gpu_qos --account=mt01 --gres=gpu:4 --cpus-per-task=64 --mem=512G --no-requeue --export=ALL -J a15_nav2_v4 --time=14:00:00 --hold (TimeLimit=14:00:00)
+launcher=nav_s2 (work_nav_e2e_vla/orchard_nav_s2_launch.sh from the code tar) via /scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh
+run_id=nav_s2_v11_v4_10pct_s17_k2500
+gcs_dst=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500 (empty before submit)
+gcs_live_log_uri=gs://cmu-gpucloud-jjyeung/orchard_live_logs/nav_s2_v11_v4_10pct_s17_k2500 (empty before submit)
+code_tar=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst sha256=cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a (sidecar == local sha256sum)
+extra_code_tar=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst sha256=f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6 (sidecar == local sha256sum; only spatial_v2/ members, no overlap with work_nav_e2e_vla/)
+s2_bundle=gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final/consolidated_bundle
+sealed_weights_sha256=9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad
+bundle_check_at_submit: .sha256 sidecar, dtype_manifest.json weights_sha256 and manifest.json weights_sha256 all == sealed hash
+bundle_generations_at_submit: model_consolidated.safetensors#1796104728800355 dtype_manifest.json#1796104693535644 manifest.json#1796104693511648 model_config.json#1796104693480838 model_consolidated.safetensors.sha256#1796104693504003
+env_exported=NAV_RECIPE=v4 RUN_ID STEPS=2500 SEED=17 WARMUP_STEPS=100 GCS_S2_BUNDLE_URI GCS_DST GCS_LIVE_LOG_URI GCS_CODE_TAR (all training overrides unset first; N1_v4 list + FREEZE_QWEN_VISION FRONTEND_LR ACTION_EXIT_LAYER FAST_DELTANET_BACKEND INIT_SPATIAL_GATE LOCAL_S2_BUNDLE_DIR TORCHRUN_BIN ...)
+DEVIATION: the first "dry run" submitted for real (command string ended in '; \', so 'export ORCH_SUBMIT_DRY_RUN=1' never ran). 178322 carries the intended env and flags and is kept as the single submission; the guarded true dry run afterwards printed the identical sbatch line and submitted nothing. See logs/nav_s2_v11_v4_full2500_dryrun.txt.
+
+--- lane spatial_v2_v11/orchard_nav_s2_full2500_resubmit125, trinity-2-18: REPLACEMENT JOB ---
+JOB_ID=178327 (replaces 178322)
+submitted_utc=2026-12-01T06:24:20Z
+submitted_et=2026-12-01 01:24:20 EST (scontrol SubmitTime=2026-12-01T01:24:20)
+state_at_submit=PENDING Reason=JobHeldUser (--hold; orchestrator releases), TimeLimit=14:00:00, ReqTRES=cpu=64,mem=512G,gres/gpu=4, Partition=advanced, QOS=adv_4gpu_qos, Account=mt01
+env_exported=same as 178322 except WARMUP_STEPS=125 (remote env print at submit: WARMUP_STEPS=125; SBATCH_EXTRA=-J a15_nav2_v4 --time=14:00:00 --hold); same cleared override list (83 vars)
+why: 178322 was submitted with WARMUP_STEPS=100; both baselines N0_v4 (177944) and N1_v4 (178246) run with 125 (launcher default; N0_v4 lr_head 1.6e-6 at step 1 = 2e-4/125). Orchestrator ruling: the Spatial-V2 run uses 125. 178322 never ran.
+checks: guarded dry run (logs/nav_s2_v11_v4_full2500_resubmit125_dry.sh; ORCH_SUBMIT_DRY_RUN=1 + sbatch shell-function guard) printed 'DRY RUN (not submitted):' first, sbatch line byte-identical to 178322's, payload byte-identical to 178322's base64 wrap; squeue showed no new job. scontrol SubmitLine of 178327 byte-identical to 178322's. Before cancel: GCS_DST and live-log prefixes empty; bundle .sha256 sidecar = sealed hash 9d0dbf45...; bundle generations unchanged from 178322's record.
+real submit script: logs/nav_s2_v11_v4_full2500_resubmit125_real.sh (dry script minus the 3 DRYRUN_ONLY lines); outputs logs/nav_s2_v11_v4_full2500_resubmit125_{dryrun,real}_out.{stdout,stderr}
+178322_final=CANCELLED by 2705094 | ExitCode 0:0 | Elapsed 00:00:00 | Start None | End 2026-12-01T01:23:53 ET (scancel 2026-12-01T06:23:50Z)
+watchdog_new=pid 1945985, script watch/nav_s2_v11_v4_full2500_w125_watchdog.py (copy of the 178322 watchdog with JOB=178327, status path, and S2_WARMUP=125 for the CHECK30 lr check), status logs/nav_s2_v11_v4_full2500_w125_watch_status.txt, nohup watch/nav_s2_v11_v4_full2500_w125_watchdog.nohup.log
+watchdog_old=pid 1943040 (178322) left to exit on its own via WATCH_EXIT
