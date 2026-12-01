@@ -44,7 +44,7 @@ This is a **brand-new hardware smoke test** (never previously launched; Stage-2 
    - Report back in `<= 15` lines.
 
 ## Hard Constraints
-- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2** (`177075` rerun is held awaiting user approval).
+- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2**.
 - **ZERO automatic retries** if the smoke fails (stop and report exact root cause).
 - **ZERO writes to Orchard `/project/community` or Orchard `/home`.**
 - **ZERO edits to any code files, ZERO file deletions (`rm`, `rmdir`, `unlink`, etc.), ZERO Git commands.**

@@ -34,7 +34,7 @@ This is a **brand-new baseline evaluation** (non-rerun; Stage-2 `177075` rerun s
    - Clean up ALL background shells before returning and report back in `<= 15` lines.
 
 ## Hard Constraints
-- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2** (`177075` rerun is held awaiting user approval).
+- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2**.
 - **ZERO automatic retries** on failure.
 - **ZERO writes to Orchard `/project` or `/home`, ZERO code edits, ZERO deletions, ZERO Git.**
 - **NEVER use `/home/jjyeung/google-cloud-sdk/bin/gcloud`** (ONLY `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`).

@@ -30,7 +30,7 @@ ONLY edit:
      (b) 2-rank CPU FSDP2 staggered load + `forkserver` / epoch-rollover cleanup path succeeds with zero deadlocks;
      (c) `orchard_stage2_launch.sh` has `#SBATCH --mem=512G`, `MALLOC_ARENA_MAX=2`, `PYTHONUNBUFFERED=1`, and passes `bash -n`.
    - Sync ONLY the 3 modified files to `trinity-2-28.ib` via `.ib` tar pipe and run `/scratch/jjyeung/envs/p1cpu/bin/python -m pytest -q /scratch/jjyeung/orch_home_distill/spatial_v2/tests/test_spatial_v2_v1.py` (and full `spatial_v2/tests/` once verified) until **100% PASS**.
-   - **DO NOT upload to GCS or submit any Orchard job yet** — Stage-2 relaunch waits for explicit user OK!
+   - **DO NOT upload to GCS.**
    - Report back in <= 12 lines with exact changed files, pytest count, and `bash -n` result.
 
 ## Hard Constraints

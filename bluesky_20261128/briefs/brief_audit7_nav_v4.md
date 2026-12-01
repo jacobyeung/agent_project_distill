@@ -5,17 +5,8 @@ Perform an independent, adversarial, **read-only** code audit of the Nav VLA v4 
 Print your complete audit report directly to stdout (do NOT attempt to write files — you are running in `--read-only` mode, and the runner captures your stdout to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/audit7_nav_v4_recipe.md`).
 Do NOT edit any code, do NOT run Git write commands, do NOT delete anything, and do NOT submit Slurm jobs.
 
-## Files to Inspect
-1. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_dataset.py`
-2. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_policy.py`
-3. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/spatial_v2_nav_bridge.py`
-4. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/train_nav_vla.py`
-5. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/eval_nav_closed_loop.py`
-6. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_policy_worker.py`
-7. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_train_nav_vla.sh`
-8. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_nav_s2_launch.sh`
-9. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_eval_nav_launch.sh`
-10. `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/test_nav_v4_stop_fix.py`
+## Files to Inspect (Start With Diffs to Stay Fast & Focused!)
+Start by reading the exact unified diffs against v3 under `/scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/nav_code_v4/diffs/` (plus `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_build_nav_v4_recipe.md`), then read ONLY the surrounding context lines needed in `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/{nav_dataset.py,nav_policy.py,spatial_v2_nav_bridge.py,train_nav_vla.py,eval_nav_closed_loop.py,nav_policy_worker.py,orchard_train_nav_vla.sh,orchard_nav_s2_launch.sh,orchard_eval_nav_launch.sh}` (skip reading the full 1000-line test file unless verifying a specific claim).
 
 ## Specific Adversarial Checks (Report Verified Bugs Only)
 1. **FSDP2 GPU safety (`torch 2.6.0+cu124`, 4× H100, `gradient_checkpointing=True`):**

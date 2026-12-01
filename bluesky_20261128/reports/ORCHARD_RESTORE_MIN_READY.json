@@ -1,0 +1,45 @@
+{
+  "status": "MIN_READY",
+  "utc": "2026-11-30T21:41:00Z",
+  "et": "2026-11-30 16:41 EST",
+  "lane": "orchard_restore (distill_orch, trinity-2-18)",
+  "restored": {
+    "gcloud_config": {
+      "path": "/project/community/jjyeung/gcloud",
+      "source": "trinity-2-18:/scratch/jjyeung/gcloud_cfg_orchard (logs/ excluded), one 23 KB tar stream over ssh",
+      "account": "jjyeung@andrew.cmu.edu",
+      "verified": "gcloud storage ls gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/ from Orchard login node with a copy of this config: OK; kit gcloud_check: OK"
+    },
+    "uv": {"path": "/project/community/jjyeung/45e92888780e/bin/uv", "version": "0.13.3"},
+    "python": {"path": "/project/community/jjyeung/45e92888780e/py/cpython-3.10.22-linux-x86_64-gnu/bin/python3.10", "version": "3.10.22"},
+    "e_sv": {
+      "path": "/project/community/jjyeung/45e92888780e/envs/e_sv",
+      "freeze": "/project/community/jjyeung/45e92888780e/envs/e_sv.freeze.txt (73 lines)",
+      "versions": {"torch": "2.6.0+cu124", "torch.version.cuda": "12.4", "transformers": "5.3.0", "safetensors": "0.8.0", "timm": "1.0.30", "peft": "0.21.2", "av": "12.3.0", "numpy": "1.26.4", "einops": "0.8.2", "omegaconf": "2.4.0", "accelerate": "1.5.2", "scipy": "1.15.3", "pillow": "12.3.0", "imageio": "2.38.0", "cv2": "4.11.0", "torchvision": "0.21.0+cu124", "triton": "3.2.0", "pyarrow": "14.0.1", "huggingface_hub": "1.33.0", "tokenizers": "0.22.2", "setuptools": "80.9.0"},
+      "verified": "kit e_sv import check with VERIFY_CPU_ONLY=1 on the login node: VERIFY e_sv OK. CUDA smoke on a GPU node NOT yet run (Phase 2).",
+      "deviation": "added setuptools==80.9.0: triton 3.2.0 failed to import without it (uv venvs are not seeded); requirement line added to the kit"
+    },
+    "qwen35_9b": {
+      "path": "/project/community/jjyeung/cache/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "verified": "4/4 shards present (19.31 GB), 775/775 index tensors in safetensors headers, config.json (model_type qwen3_5), tokenizer.json, AutoTokenizer loads (vocab 248077); path equals stage2 launcher default B0_HF_DIR"
+    }
+  },
+  "stage2_dry_run": {
+    "command": "ORCH_SUBMIT_DRY_RUN=1 (+ brief env, sbatch shadowed by a refusing stub) bash orchard_submit_gcs.sh stage2",
+    "result": "rc=0, nothing submitted; GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst (342211 B, exists); --mem=512G; partition advanced / qos adv_4gpu_qos",
+    "output": "/project/community/jjyeung/restore_kit_20261130/logs/dryrun_stage2.out"
+  },
+  "kit_on_orchard": "/project/community/jjyeung/restore_kit_20261130/kit (home is over quota, see below)",
+  "not_done": [
+    "second gcloud copy under Orchard /home: FAILED, /home/jjyeung is over its quota (mkdir -> EDQUOT); Orchard has no /scratch; only copies are /project/community/jjyeung/gcloud and restore_kit_20261130/gcloud_cfg (same filesystem)",
+    "GPU CUDA smoke of e_sv (Phase 2 verify)",
+    "e_lb, LIBERO, osmesa, kit pins, GCS pack (Phase 2, running)"
+  ],
+  "cleanup_cadence_evidence": {
+    "utils_readable": false,
+    "detail": "/project/community/utils has no x bit for us: names listed (clean_cronjob.sh, cleanup.py, deleted_logs, filelists, flame_exceptions, mail, mail_cronjob.sh, root_cronjob.sh, community_cleanup, com, .venv) but deleted_logs/ and filelists/ cannot be opened; utils dir mtime 2026-09-08 09:37 EDT",
+    "top_level_mtimes": "180 user dirs; before 11-30 the same-minute clusters (e.g. 10 dirs 10-01 22:33, 8 dirs 10-27 13:32) are empty never-used dirs, i.e. provisioning batches, not sweeps; no earlier sweep signature found",
+    "inference": "Our dir held files from 2026-08-20 to 2026-11-30 while the cleanup tooling existed since at least 2026-09-08, so the sweep is not a short fixed cycle (not daily or weekly); it most likely fired because /project/community hit 100% at 09:00 EST today. Now at 25% (7.6 TB free). Inferred, not verified."
+  }
+}

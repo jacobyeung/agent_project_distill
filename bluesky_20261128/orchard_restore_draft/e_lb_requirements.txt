@@ -27,3 +27,5 @@ termcolor                           # robosuite 1.4.0 hard dependency
 # Verified ABSENT from the original e_lb (do not add): transformers, timm, av, safetensors, peft, accelerate, addict, gymnasium, egl_probe.
 # hydra-core: not in the probe list and conflicts with omegaconf 2.4.0 (hydra-core 1.2.0 needs omegaconf<2.3), so it is not pinned.
 # LIBERO / LIBERO-plus themselves are NOT pip-installed: they are source trees on PYTHONPATH (kit/vl_env.sh sim_env).
+future==1.0.0                       # ADDED 2026-11-30 restore: bddl 1.0.1 imports future.utils but does not declare it
+scikit-image==0.21.0                # ADDED 2026-11-30 restore: LIBERO-plus env_wrapper imports skimage.filters; version INFERRED (numpy 1.24.4 compatible)

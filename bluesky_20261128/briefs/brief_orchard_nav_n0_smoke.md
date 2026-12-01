@@ -1,7 +1,7 @@
 # Lane: `spatial_v2_v11/orchard_nav_n0_smoke` — Run 20-Step `N0` (`B0` FSDP2) Stage-4b `R2R-CE` Smoke on Orchard `4x H100` (`advanced`)
 
 ## Context
-- Stage-2 full rerun is currently held awaiting explicit user OK, leaving our Orchard `advanced` (`4x H100`, `adv_4gpu_qos`) slot idle right now!
+- Our Orchard `advanced` (`4x H100`, `adv_4gpu_qos`) slot is idle right now!
 - `N0` (`base Qwen3.5-9B`, `B0`) has NEVER run before — validating the 20-step FSDP2 smoke on `advanced` takes ~10 minutes, measures exact VRAM/rank, host `MaxRSS`, `sec/step`, and 2,500-step ETA, and keeps `advanced` free for Stage-2 the instant the user replies!
 - Both code tarballs (`gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v3_fsdp2.tar.zst` `90,680 B` and `gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst` `408,127 B`) and `/project/community/jjyeung/nav_v3_launch/orchard_train_nav_vla.sh` are ALREADY staged on GCS/Orchard.
 - Orchard SSH command (ALWAYS use local NVMe wrapper, NEVER `/home/jjyeung/google-cloud-sdk/bin/gcloud`):

@@ -1,0 +1,156 @@
+28a29,32
+> #   M544_GCS_PREFIX     (m544 GCS variant) gs://.../469ddece_mstop.tar; for ARM=N1 the job streams its 4 parts to
+> #                       /tmp/orch_<job>/m544/mstop.tar, verifies part MD5s, member list and the sha256 chain
+> #                       artifact.json -> full_weights.json -> shards, then exports M544_TAR/M544_PRE/M544_ART/M544_ART_SHA
+> #                       for the unchanged launcher. Unset: identical behaviour to orchard_submit_gcs.sh.
+112a117,266
+> # --- m544 GCS staging (n1_v4_m544_from_gcs). Defines m544_stage_from_gcs; runs nothing on its own. ---
+> # Called inside the Orchard job, before the launcher, as: m544_stage_from_gcs "$@"   ("$@" = launcher args).
+> # Active only when M544_GCS_PREFIX is set and the arm is N1 (positional $1, else ARM, else N0, as the launcher reads it).
+> # Streams the N parts of the step-544 export tar straight into one job-local file (each part written at its own
+> # offset, in parallel), checks every part's GCS size + MD5 against pinned values, re-reads each part's bytes from
+> # disk and checks their MD5, checks the exact member list, then hashes every member the launcher will extract and
+> # checks the sha256 chain artifact.json -> full_weights.json -> shards/index. On success it exports
+> #   M544_TAR=<job-local tar>  M544_PRE=m544  M544_ART=m544/artifact.json  M544_ART_SHA=<pinned artifact sha>
+> # for the unchanged signed-off launcher. Any mismatch exits 5 before the launcher starts.
+> m544_stage_from_gcs() {
+>   [ -n "${M544_GCS_PREFIX:-}" ] || return 0
+>   local arm="${1:-${ARM:-N0}}"
+>   if [ "${arm}" != "N1" ]; then
+>     echo "[m544_stage] M544_GCS_PREFIX set but arm=${arm}; nothing to stage"
+>     return 0
+>   fi
+>   local np="${M544_GCS_NPARTS:-4}"
+>   local ps="${M544_PART_BYTES:-5395758080}"
+>   # GCS base64 MD5 of part00..part(np-1), space separated (gcloud storage ls -L, 2026-11-30).
+>   local md5s="${M544_PART_MD5S:-Xi20/vGu9vdj15wMHN+O6g== SC1jCb+r3+hOIxmdQf/RJw== pee0rwP+yLJnYro5Y5c1OA== 2zzgIpB5yO/jWVnCfIHnDw==}"
+>   local art_sha="${M544_EXPECT_ART_SHA:-1d6eeb28f51688c414cfe069d3d9da2f9308a4d8cc7b80261b14a5973c5f15ef}"
+>   local fw_sha="${M544_EXPECT_FW_SHA:-211ae87b0bb03bb0c3d43c1c1412e0f346591ab4ddc75b4d754de2740da0a302}"
+>   # Exact member list (tar -tf order) and the sha256 of every member the launcher extracts.
+>   local members="${M544_EXPECT_MEMBERS:-m544/
+> m544/artifact.json
+> m544/full_weights/
+> m544/full_weights/model-00004-of-00005.safetensors
+> m544/full_weights/full_weights.json
+> m544/full_weights/model-00001-of-00005.safetensors
+> m544/full_weights/model-00002-of-00005.safetensors
+> m544/full_weights/model.safetensors.index.json
+> m544/full_weights/model-00003-of-00005.safetensors
+> m544/full_weights/model-00005-of-00005.safetensors
+> m544/heads.pt}"
+>   local member_shas="${M544_EXPECT_MEMBER_SHAS:-1d6eeb28f51688c414cfe069d3d9da2f9308a4d8cc7b80261b14a5973c5f15ef  m544/artifact.json
+> dcb1b4d7bf4bdaabbe21b0a806ec77a30a1424f6a77321083aaf1fcd0aace60d  m544/full_weights/model-00004-of-00005.safetensors
+> 211ae87b0bb03bb0c3d43c1c1412e0f346591ab4ddc75b4d754de2740da0a302  m544/full_weights/full_weights.json
+> 370aeee56b0c963d7e45d94949c9b7da141127605f8a79b6fba2ef4d475e387e  m544/full_weights/model-00001-of-00005.safetensors
+> 1874bffecaa0b43461cf2a1065a55b452eeba14a5bfce8739f8c4a45333669ed  m544/full_weights/model-00002-of-00005.safetensors
+> 0b9c264667c8a50283feffb73508c82b6e10b82e852ea4c98bf8adae78903b70  m544/full_weights/model.safetensors.index.json
+> 2e7dd63b1ff6f8e2b67269878500298234934d3cebf36c48e9374d7cfbbc1a98  m544/full_weights/model-00003-of-00005.safetensors
+> e873690fd91e4c059a10b4453cc0d44322ecec1ea9ff2c6bcf0e248c4734fb36  m544/full_weights/model-00005-of-00005.safetensors}"
+>   local min_free_after_gib="${M544_MIN_FREE_AFTER_GIB:-250}"
+>   local dir="${M544_STAGE_DIR:-${W:-/tmp/orch_${SLURM_JOB_ID:-local}}/m544}"  # W = the submit payload's /tmp/orch_<job>
+>   local out="${dir}/mstop.tar"
+>   local total=$(( np * ps ))
+>   local t0; t0=$(date +%s)
+>   local fail=0 i obj meta got_len got_md5 pid rc
+>   m544_die() { echo "M544_STAGE_REFUSED: $*" >&2; exit 5; }
+>   b64_to_hex() { printf '%s' "$1" | base64 -d | od -An -v -tx1 | tr -d ' \n'; }
+> 
+>   echo "[m544_stage] $(date -u +%FT%TZ) prefix=${M544_GCS_PREFIX} parts=${np}x${ps} dest=${out}"
+>   for t in gcloud dd md5sum sha256sum base64 od tar stat df awk grep; do
+>     command -v "${t}" >/dev/null 2>&1 || m544_die "missing tool ${t}"
+>   done
+>   set -- ${md5s}
+>   [ "$#" -eq "${np}" ] || m544_die "M544_PART_MD5S has $# entries, expected ${np}"
+>   mkdir -p "${dir}"
+>   [ ! -e "${out}" ] || m544_die "${out} already exists; refusing to reuse it"
+>   local free_gib; free_gib=$(df -BG --output=avail "${dir}" | tail -n 1 | tr -dc '0-9')
+>   local need_gib=$(( (total + (1<<30) - 1) / (1<<30) + min_free_after_gib ))
+>   [ "${free_gib:-0}" -ge "${need_gib}" ] || m544_die "${dir} has ${free_gib} GiB free; need ${need_gib} GiB (tar + ${min_free_after_gib} GiB the launcher requires)"
+> 
+>   # 1. GCS metadata of every part must equal the pinned size and MD5.
+>   for (( i = 0; i < np; i++ )); do
+>     obj=$(printf '%s.part%02d-of-%02d' "${M544_GCS_PREFIX}" "${i}" "${np}")
+>     meta=$(gcloud storage ls -L "${obj}") || m544_die "cannot stat ${obj}"
+>     got_len=$(printf '%s\n' "${meta}" | awk -F': *' '/Content-Length:/ {print $2; exit}' | tr -dc '0-9')
+>     got_md5=$(printf '%s\n' "${meta}" | awk -F': *' '/Hash \(MD5\):/ {print $2; exit}' | tr -d ' \r')
+>     eval "local want_md5=\${$(( i + 1 ))}"
+>     [ "${got_len}" = "${ps}" ] || m544_die "${obj} Content-Length ${got_len} != ${ps}"
+>     [ "${got_md5}" = "${want_md5}" ] || m544_die "${obj} GCS MD5 ${got_md5} != pinned ${want_md5}"
+>   done
+>   echo "[m544_stage] GCS metadata OK for ${np} parts"
+> 
+>   # 2. Stream each part into its own byte range of one file, all parts in parallel.
+>   : > "${out}"
+>   local pids=()
+>   for (( i = 0; i < np; i++ )); do
+>     obj=$(printf '%s.part%02d-of-%02d' "${M544_GCS_PREFIX}" "${i}" "${np}")
+>     ( set -o pipefail
+>       gcloud storage cat "${obj}" | dd of="${out}" bs=8M iflag=fullblock oflag=seek_bytes seek=$(( i * ps )) conv=notrunc status=none
+>     ) &
+>     pids+=("$!")
+>   done
+>   for pid in "${pids[@]}"; do
+>     rc=0; wait "${pid}" || rc=$?
+>     [ "${rc}" -eq 0 ] || fail=1
+>   done
+>   [ "${fail}" -eq 0 ] || m544_die "download of at least one part failed"
+>   [ "$(stat -c %s "${out}")" = "${total}" ] || m544_die "$(stat -c %s "${out}") bytes on disk != ${total}"
+>   echo "[m544_stage] downloaded ${total} B in $(( $(date +%s) - t0 )) s"
+> 
+>   # 3. Re-read every part's byte range from disk and check its MD5 against the pinned value.
+>   pids=()
+>   for (( i = 0; i < np; i++ )); do
+>     ( set -o pipefail
+>       dd if="${out}" bs=8M iflag=skip_bytes,count_bytes skip=$(( i * ps )) count="${ps}" status=none | md5sum | awk '{print $1}' > "${dir}/part${i}.md5hex"
+>     ) &
+>     pids+=("$!")
+>   done
+>   for pid in "${pids[@]}"; do
+>     rc=0; wait "${pid}" || rc=$?
+>     [ "${rc}" -eq 0 ] || fail=1
+>   done
+>   [ "${fail}" -eq 0 ] || m544_die "MD5 read-back failed"
+>   for (( i = 0; i < np; i++ )); do
+>     eval "local want_md5=\${$(( i + 1 ))}"
+>     [ "$(cat "${dir}/part${i}.md5hex")" = "$(b64_to_hex "${want_md5}")" ] || m544_die "part${i} bytes on disk MD5 $(cat "${dir}/part${i}.md5hex") != pinned $(b64_to_hex "${want_md5}")"
+>   done
+>   echo "[m544_stage] on-disk MD5 OK for ${np} parts ($(( $(date +%s) - t0 )) s)"
+> 
+>   # 4. Exact member list (catches a heads.pt anywhere, extra or missing members).
+>   tar -tf "${out}" > "${dir}/members.txt" || m544_die "tar -tf failed"
+>   [ "$(cat "${dir}/members.txt")" = "${members}" ] || { diff <(printf '%s\n' "${members}") "${dir}/members.txt" >&2 || true; m544_die "member list differs from the pinned list"; }
+> 
+>   # 5. sha256 of every member the launcher extracts (artifact + full_weights/*), one sequential pass.
+>   : > "${dir}/member_sha256.txt"
+>   M544_SHA_OUT="${dir}/member_sha256.txt" tar -xf "${out}" \
+>     --to-command='printf "%s  %s\n" "$(sha256sum | cut -d" " -f1)" "${TAR_FILENAME}" >> "${M544_SHA_OUT}"' \
+>     m544/artifact.json m544/full_weights || m544_die "member hashing failed"
+>   [ "$(sort -k2 "${dir}/member_sha256.txt")" = "$(printf '%s\n' "${member_shas}" | sort -k2)" ] \
+>     || { diff <(printf '%s\n' "${member_shas}" | sort -k2) <(sort -k2 "${dir}/member_sha256.txt") >&2 || true; m544_die "member sha256 differs from the pinned list"; }
+>   grep -q "^${art_sha}  m544/artifact.json\$" "${dir}/member_sha256.txt" || m544_die "artifact.json sha256 != ${art_sha}"
+>   grep -q "^${fw_sha}  m544/full_weights/full_weights.json\$" "${dir}/member_sha256.txt" || m544_die "full_weights.json sha256 != ${fw_sha}"
+> 
+>   # 6. Chain: artifact.json names full_weights.json's sha; full_weights.json names every shard's and the index's sha.
+>   mkdir -p "${dir}/meta"
+>   tar -xf "${out}" --occurrence=1 -C "${dir}/meta" m544/artifact.json m544/full_weights/full_weights.json || m544_die "meta extract failed"
+>   grep -Eq "\"sha256\": *\"${fw_sha}\"" "${dir}/meta/m544/artifact.json" || m544_die "artifact.json does not name full_weights sha ${fw_sha}"
+>   local sha name n_chain=0
+>   while read -r sha name; do
+>     case "${name}" in
+>       */model-*.safetensors|*/model.safetensors.index.json)
+>         grep -Eq "\"sha256\": *\"${sha}\"" "${dir}/meta/m544/full_weights/full_weights.json" || m544_die "full_weights.json does not name ${name} sha ${sha}"
+>         n_chain=$(( n_chain + 1 )) ;;
+>     esac
+>   done < "${dir}/member_sha256.txt"
+>   echo "[m544_stage] member list + sha256 chain OK (${n_chain} weight/index files tied to artifact ${art_sha:0:8})"
+> 
+>   export M544_TAR="${out}" M544_PRE="m544" M544_ART="m544/artifact.json" M544_ART_SHA="${art_sha}"
+>   {
+>     echo "M544_STAGE_OK $(date -u +%FT%TZ) elapsed_s=$(( $(date +%s) - t0 ))"
+>     echo "source=${M544_GCS_PREFIX}.partNN-of-$(printf '%02d' "${np}") parts=${np}x${ps}"
+>     echo "M544_TAR=${M544_TAR} M544_PRE=${M544_PRE} M544_ART=${M544_ART} M544_ART_SHA=${M544_ART_SHA}"
+>     cat "${dir}/member_sha256.txt"
+>   } | tee "${dir}/M544_STAGE_RECEIPT.txt"
+> }
+> # --- end m544 GCS staging ---
+> m544_stage_from_gcs "$@"

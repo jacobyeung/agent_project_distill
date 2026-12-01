@@ -1,8 +1,8 @@
 # Lane: `spatial_v2_v11/inv_orchard_recovery` — Read-Only Orchard Recovery & Self-Contained GCS Inventory (ZERO Orchard Touches)
 
 ## Context
-Orchard `/project/community/jjyeung/` suffered an active deletion sweep on `2026-11-30 09:00–09:08 EST` (`gcloud/`, `45e92888780e/envs/{e_sv,e_lb}`, `cache/hf/hub/models--Qwen--Qwen3.5-9B`, `vla_libero`, etc. vanished). All Orchard SSH/submissions are PAUSED awaiting user guidance (`SAVED_USER_QUESTIONS.md#L341`).
-Prepare a complete, exact, byte-accounted **Read-Only Inventory & Recovery Blueprint** using ONLY local Trinity `/scratch` + GCS metadata (`gcloud_orchard.sh`) so that the instant the user approves, we can restore Orchard cleanly and minimize/eliminate future `/project/community` fragility!
+Orchard `/project/community/jjyeung/` suffered an active deletion sweep on `2026-11-30 09:00–09:08 EST` (`gcloud/`, `45e92888780e/envs/{e_sv,e_lb}`, `cache/hf/hub/models--Qwen--Qwen3.5-9B`, `vla_libero`, etc. vanished).
+Prepare a complete, exact, byte-accounted **Read-Only Inventory & Recovery Blueprint** using ONLY local Trinity `/scratch` + GCS metadata (`gcloud_orchard.sh`) so that we can restore Orchard cleanly and minimize/eliminate future `/project/community` fragility!
 
 ## Exact Read-Only Checks
 1. **Audit every `/project/community` reference across our entire repo** (`/scratch/jjyeung/repo_distill_push/`):

@@ -1,0 +1,36 @@
+--- /tmp/claude-25409/-scratch-jjyeung-orch-home-distill/47aee94e-413e-4d1a-b57c-6a87c737d646/scratchpad/brief_before/brief_orchard_nav_n1_v4_full2500.md	2026-11-30 16:45:49.767239172 -0500
++++ /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_orchard_nav_n1_v4_full2500.md	2026-11-30 16:46:07.881192980 -0500
+@@ -23,9 +23,9 @@
+        bash -s train_nav' < /scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh
+      ```
+    - Save returned `JOB_ID` to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n1_v4_full2500_submit.txt`.
+-2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation + Mid-Run GCS `best_bundle/` Sync, Then 5-Minute Cadence:**
++2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation + Mid-Run GCS Snapshot Sync, Then 5-Minute Cadence:**
+    - Verify at step 30: `NAV_RECIPE=v4`, `NUM_WORKERS=0`, `72/72` FP32 GDN, `59,111` samples / `56` scenes (`5/5` `EXCLUDE_SCENES`), `5,701` soft-STOP positives, `1,9,3,3` quota, finite losses, VRAM `< 50 GiB`, RSS `< 250/512 GiB`.
+-   - Verify at step 250: `train_cal_dev` validation logs finite metrics, writes `BEST_BUNDLE_READY.json`, AND `best_bundle_gcs_sync` lands `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N1_v4_10pct_s17_k2500/best_bundle/BEST_BUNDLE_READY.json` on GCS live!
++   - Verify at step 250: the `[val step=250]` line logs finite metrics with `"is_best": true`, AND the `best_bundle_gcs_sync` event for step 250 reports `"snapshot_ok": true` and `"pointer_ok": true`, AND GCS holds `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N1_v4_10pct_s17_k2500/best_snapshots/step_250_<uid>/BEST_BUNDLE_READY.json` (`<uid>` = the event's `attempt_uid`) and `.../nav_e2e_N1_v4_10pct_s17_k2500/best_bundle_pointer.json` with `"step": 250`. `.../best_bundle/` is published only at completion (after `TRAIN_COMPLETE`), so its absence mid-run is expected and is not a failure.
+    - Cleanly roll over the 5-min poller before the 2h shell limit.
+    - **STOP IMMEDIATELY ON FAILURE (ZERO automatic retries!).**
+ 3. **Verify All Acceptance Checks on `COMPLETED 0:0`:**
+--- /tmp/claude-25409/-scratch-jjyeung-orch-home-distill/47aee94e-413e-4d1a-b57c-6a87c737d646/scratchpad/brief_before/brief_orchard_nav_n0_v4_full2500.md	2026-11-30 16:45:49.768239170 -0500
++++ /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_orchard_nav_n0_v4_full2500.md	2026-11-30 16:46:07.882192977 -0500
+@@ -27,7 +27,7 @@
+ 2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation Closely, Then 5-Minute Cadence:**
+    - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
+    - Verify at step 30: `NAV_RECIPE=v4`, `72/72` FP32 GDN, `59,111` samples / `56` scenes (`5/5` `EXCLUDE_SCENES`), `5,701` soft-STOP positives, `1,9,3,3` quota, finite `loss`/`rem_dist_loss`, peak VRAM `< 50 GiB`, RSS `< 250/512 GiB`.
+-   - Verify at step 250 (`~22 min` in): first FSDP2 in-loop `train_cal_dev` validation completes with NO deadlock, logs finite `val_terminal_stop_auroc`, `val_near1m_stop_auroc`, `val_rem_dist_mae_m`, `val_move3_acc`, and exports `best_bundle/` cleanly!
++   - Verify at step 250 (`~22 min` in): first FSDP2 in-loop `train_cal_dev` validation completes with NO deadlock, logs finite `val_terminal_stop_auroc`, `val_near1m_stop_auroc`, `val_rem_dist_mae_m`, `val_move3_acc` with `"is_best": true`, and exports `best_bundle/` locally; on GCS the `best_bundle_gcs_sync` event for step 250 reports `"snapshot_ok": true` and `"pointer_ok": true`, and `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500/best_snapshots/step_250_<uid>/BEST_BUNDLE_READY.json` (`<uid>` = the event's `attempt_uid`) plus `.../best_bundle_pointer.json` with `"step": 250` exist. `.../best_bundle/` on GCS appears only after `TRAIN_COMPLETE`; its absence mid-run is not a failure.
+    - Remember background shell 2h limit: cleanly restart the 5-min poller before 2h (or exit cleanly reporting current step so orchestrator hands off!).
+    - **STOP IMMEDIATELY ON FAILURE (ZERO automatic retries!):** Pull full GCS live logs + `sacct`, diagnose exact root cause, write failure receipt, and stop.
+ 3. **Verify All Acceptance Checks on `COMPLETED 0:0`:**
+--- /tmp/claude-25409/-scratch-jjyeung-orch-home-distill/47aee94e-413e-4d1a-b57c-6a87c737d646/scratchpad/brief_before/brief_orchard_nav_s2_full2500.md	2026-11-30 16:45:49.769239167 -0500
++++ /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_orchard_nav_s2_full2500.md	2026-11-30 16:46:07.882192977 -0500
+@@ -25,7 +25,7 @@
+      ```
+    - Save returned `JOB_ID` to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_s2_v11_v4_full2500_submit.txt`.
+ 2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation + Mid-Run Snapshot Sync, Then 5-Minute Cadence:**
+-   - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.
++   - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`. At step 250: the `best_bundle_gcs_sync` event reports `"snapshot_ok": true` and `"pointer_ok": true`, and `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500/best_snapshots/step_250_<uid>/BEST_BUNDLE_READY.json` (`<uid>` = the event's `attempt_uid`) plus `.../best_bundle_pointer.json` with `"step": 250` exist; `.../best_bundle/` appears on GCS only after `TRAIN_COMPLETE`, so its absence mid-run is not a failure.
+    - Restart background poller cleanly before any 2h shell limit.
+    - **STOP IMMEDIATELY ON FAILURE (ZERO automatic retries!).**
+ 3. **Verify All Acceptance Checks on `COMPLETED 0:0`:**

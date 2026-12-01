@@ -17,5 +17,5 @@ Review Checkpoint #42 in `/scratch/jjyeung/repo_distill_push` skeptically and ad
 
 3. **Area 3 — Stage-4b Nav Metadata Polish:**
    - `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_nav_s2_launch.sh` (`FREEZE_QWEN_VISION` default)
-   - `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/spatial_v2_nav_bridge.py` (`stamp_export_metadata`, `da3_metric_exported`, `weight_storage_dtype`)
+   - `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/spatial_v2_nav_bridge.py` (`stamp_export_metadata`, `da3_metric_exported`, `weight_storage_dtype`, and verify `_apply_freeze_qwen_vision_preserve_lora` + `top_taps` LoRA attribute casing `lora_a`/`lora_b` vs `stage2_model.py`'s `lora_A`/`lora_B`)
    - `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/train_nav_vla.py` (cold-reload receipt fields).

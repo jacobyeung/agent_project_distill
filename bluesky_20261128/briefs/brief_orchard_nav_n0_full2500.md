@@ -3,7 +3,7 @@
 ## Context
 Stage-4b of the Spatial-V2 v1.1 `/goal` proof compares `N0` (`B0` `Qwen3.5-9B@c2022362`), `N1` (`B1` `m544`), and `Spatial-V2 v1.1` identically trained on R2R-CE (`2,500` steps, `SEED=17`, global batch `64`, `EXCLUDE_SCENES`, `--proprio-mode none`, `1/3/2/2` quota, `r2rce_wall_recovery_v3` `0.18`, `72/72` FP32 GDN, `--verify-cold-reload`).
 `N0` passed its 20-step FSDP2 smoke on Orchard (`JOB 177192`, `COMPLETED 0:0`, `MaxRSS ~180/512 GiB`, `Peak VRAM 35.5 GiB`, `0.0` cold-reload parity, `5.8 s/step` median / `12.2 s/step` mean -> `2,500`-step ETA `~4.0–8.5 hr`).
-Because `N0` initializes directly from `B0` (`Qwen3.5-9B@c2022362`) and does NOT depend on Stage-2 (`177075`, which remains strictly held awaiting user approval), running full `N0` now advances Stage-4b directly with zero idle GPU time.
+Because `N0` initializes directly from `B0` (`Qwen3.5-9B@c2022362`) and does NOT depend on Stage-2 (`177075`), running full `N0` now advances Stage-4b directly with zero idle GPU time.
 
 ## Exact Procedure
 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
@@ -36,7 +36,7 @@ Because `N0` initializes directly from `B0` (`Qwen3.5-9B@c2022362`) and does NOT
    - Clean up ALL background shells before returning and report back in `<= 15` lines.
 
 ## Hard Constraints
-- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2** (`177075` rerun is held awaiting user approval).
+- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2**.
 - **ZERO automatic retries** on failure.
 - **ZERO writes to Orchard `/project` or `/home`, ZERO code edits, ZERO deletions, ZERO Git.**
 - **NEVER use `/home/jjyeung/google-cloud-sdk/bin/gcloud`** (ONLY `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`).

@@ -1,0 +1,393 @@
+--- /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/n1_v4_m544_from_gcs/orchard_submit_gcs_m544_v2.sh	2026-11-30 16:43:03.611659022 -0500
++++ /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/n1_v4_m544_from_gcs/orchard_submit_gcs_m544_v3.sh	2026-11-30 17:15:56.833434386 -0500
+@@ -30,6 +30,9 @@
+ #                       streams its 4 parts to /tmp/orch_<job>/m544/mstop.tar and checks them against constants
+ #                       in this file before the launcher starts (block 'train_nav arm-N1 m544 mode'); ORCH_CODE_SHA256
+ #                       must name the signed-off code tar. Every other job: the original payload and sbatch command.
++#   ORCH_SUBMIT_PREFLIGHT=1  train_nav arm N1 only: run every check the job makes before the m544 download here,
++#                       on the submit host (code fetch, probes, launcher imports, pinned BASE_HF_DIR copy, GCS
++#                       metadata), in a private /tmp/orch_preflight<UTC>p<pid>; never downloads weights or submits.
+ # All other exported variables reach the launcher through --export=ALL.
+ # ==============================================================================
+ set -euo pipefail
+@@ -118,10 +121,13 @@
+ exec bash "${W}/code/${ORCH_REL}" "$@"
+ PAYLOAD_EOF
+ 
+-# --- train_nav arm-N1 m544 mode (orchard_submit_gcs_m544_v2.sh) ---------------------------------------------------
++# --- train_nav arm-N1 m544 mode (orchard_submit_gcs_m544_v3.sh) ---------------------------------------------------
+ # Decided here, on the submit host, before anything is staged or printed: only `train_nav` with the launcher's arm
+ # (positional $1, else ARM, else N0) exactly `N1` takes the N1 payload. Every other job keeps the original payload
+-# above, byte for byte, and the same sbatch command.
++# above, byte for byte, and the same sbatch command. ORCH_SUBMIT_PREFLIGHT=1 serves train_nav N1 only.
++if [ "${ORCH_SUBMIT_PREFLIGHT:-0}" != "0" ] && { [ "${LAUNCHER_KEY}" != "train_nav" ] || [ "${1:-${ARM:-N0}}" != "N1" ]; }; then
++  echo "M544_SUBMIT_REFUSED: ORCH_SUBMIT_PREFLIGHT is set but this is not train_nav arm N1 (nothing submitted)" >&2; exit 2
++fi
+ if [ "${LAUNCHER_KEY}" = "train_nav" ] && [ "${1:-${ARM:-N0}}" = "N1" ]; then
+   M544_N1_CODE_SHA256=cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a
+   m544_submit_refuse() { echo "M544_SUBMIT_REFUSED: $* (nothing submitted)" >&2; exit 2; }
+@@ -132,6 +138,8 @@
+   esac
+   [ "${ORCH_CODE_SHA256:-}" = "${M544_N1_CODE_SHA256}" ] \
+     || m544_submit_refuse "ORCH_CODE_SHA256='${ORCH_CODE_SHA256:-}' must be the signed-off nav code sha256 ${M544_N1_CODE_SHA256}"
++  [ "${GCS_CODE_TAR}" = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst" ] \
++    || m544_submit_refuse "GCS_CODE_TAR='${GCS_CODE_TAR}' is not the signed v4 code tar; set GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst"
+   for m544_v in GCS_EXTRA_CODE_TAR CODE_DIR S2_CODE_ROOT WORK_ROOT M544_STAGE_DIR M544_GCS_NPARTS M544_PART_BYTES \
+       M544_PART_MD5S M544_EXPECT_ART_SHA M544_EXPECT_FW_SHA M544_EXPECT_MEMBERS M544_EXPECT_MEMBER_SHAS \
+       M544_MIN_FREE_AFTER_GIB M544_TAR M544_PRE M544_ART M544_ART_SHA; do
+@@ -146,13 +154,14 @@
+   esac
+   read -r -d '' PAYLOAD <<'PAYLOAD_M544_EOF' || true
+ set -euo pipefail
+-# train_nav arm-N1 payload (orchard_submit_gcs_m544_v2.sh). The submit host selects it only for `train_nav` with arm
++# train_nav arm-N1 payload (orchard_submit_gcs_m544_v3.sh). The submit host selects it only for `train_nav` with arm
+ # exactly N1; every other job runs the original helper's payload byte for byte.
+ W="/tmp/orch_${SLURM_JOB_ID}"
++echo "M544_PAYLOAD_START $(date -u +%FT%TZ) job=${SLURM_JOB_ID}: one deadline, counted from this line, covers everything before the launcher"
++M544_PF=0; case "${SLURM_JOB_ID}" in preflight*) M544_PF=1 ;; esac  # submit-host preflight only; Slurm job ids are numeric
+ mkdir -p "${W}/stage" "${W}/code"
+ export CLOUDSDK_CONFIG="${W}/gcloud_cfg"
+ mkdir -p "${CLOUDSDK_CONFIG}"
+-cp -r /project/community/jjyeung/gcloud/. "${CLOUDSDK_CONFIG}/"
+ export ORCH_LOG_OUT="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.out"
+ export ORCH_LOG_ERR="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.err"
+ # Slurm job_container: the job's private /tmp hides the host-side --output file, so read this shell's own
+@@ -166,16 +175,18 @@
+ }
+ flush() {
+   if snap 1 "${ORCH_LOG_OUT}" "${W}/_mirror.out"; then
+-    gcloud storage cp "${W}/_mirror.out" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.out" >/dev/null 2>&1 || true
++    timeout -k 10 60 gcloud storage cp "${W}/_mirror.out" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.out" >/dev/null 2>&1 || true
+   fi
+   if snap 2 "${ORCH_LOG_ERR}" "${W}/_mirror.err"; then
+-    gcloud storage cp "${W}/_mirror.err" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.err" >/dev/null 2>&1 || true
++    timeout -k 10 60 gcloud storage cp "${W}/_mirror.err" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.err" >/dev/null 2>&1 || true
+   fi
+ }
+-( while true; do sleep 60; flush; done ) >/dev/null 2>&1 &
+-export ORCH_MIRROR_PID=$!
+-# Early failures (before the launcher takes over the mirror) still reach GCS.
+-trap 'rc=$?; if [ "${rc}" -ne 0 ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; flush; fi' EXIT
++if [ "${M544_PF}" = 0 ]; then
++  ( while true; do sleep 60; flush; done ) >/dev/null 2>&1 &
++  export ORCH_MIRROR_PID=$!
++fi
++# Early failures (before the launcher takes over the mirror) still reach GCS; the final flush is bounded (2 x 70 s).
++trap 'rc=$?; if [ "${rc}" -ne 0 ]; then kill "${ORCH_MIRROR_PID:-}" 2>/dev/null || true; flush; fi' EXIT
+ 
+ # >>> M544_TRUST_ROOT_BEGIN: production constants. No environment variable is read for any of them; the self-test
+ # harness substitutes this block only in its own test copy.
+@@ -208,6 +219,21 @@
+ m544/full_weights/model-00005-of-00005.safetensors=e873690fd91e4c059a10b4453cc0d44322ecec1ea9ff2c6bcf0e248c4734fb36
+ m544/full_weights/model.safetensors.index.json=0b9c264667c8a50283feffb73508c82b6e10b82e852ea4c98bf8adae78903b70"
+ # <<< M544_TRUST_ROOT_END
++# >>> M544_BASE_PINS_BEGIN: sha256 of every non-weight file of Qwen/Qwen3.5-9B at revision
++# c202236235762e1c871ad0ccb60c8ee5ba337b9a that the launcher copies from BASE_HF_DIR (huggingface.co file tree at that
++# revision; each download checked against its git blob sha1 or LFS sha256). Required: read by the config/tokenizer load.
++# Optional: never read by the N1 trainer; copied when present so INIT_CKPT matches a full snapshot.
++M544_C_BASE_REQUIRED="chat_template.jinja=a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715
++config.json=d0883072e01861ed0b2d47be3c16c36a8e81c224c7ffaa310c6558fb3f932b05
++merges.txt=a9d356d7bdf1ef4949e3e748e95b8e10ad9d4e2e838eddc38a0a7b6b94d1db8d
++tokenizer.json=5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42
++tokenizer_config.json=316230d6a809701f4db5ea8f8fc862bc3a6f3229c937c174e674ff3ca0a64ac8
++vocab.json=ce99b4cb2983d118806ce0a8b777a35b093e2000a503ebde25853284c9dfa003"
++M544_C_BASE_OPTIONAL="LICENSE=bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a
++README.md=c5f5a8c2dddab69cfbf05279235aa5fddb137939a06539c4c7637aa900fef6d0
++preprocessor_config.json=27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516
++video_preprocessor_config.json=7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
++# <<< M544_BASE_PINS_END
+ # >>> M544_POLICY_BEGIN: production limits (the self-test copy shortens the timeouts and moves the paths).
+ M544_C_LAUNCHER_TMP=/tmp
+ M544_C_LAUNCHER_FREE_BYTES=268435456000
+@@ -215,12 +241,16 @@
+ M544_C_PROBE_TIMEOUT_S=180
+ M544_C_DL_TIMEOUT_S=1800
+ M544_C_VERIFY_TIMEOUT_S=1200
+-M544_C_STAGE_DEADLINE_S=3600
++M544_C_IMPORT_TIMEOUT_S=600
++M544_C_PRELAUNCH_DEADLINE_S=3600
++M544_C_KILL_GRACE_S=30
++M544_C_S2_CODE_TAR=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst
+ # <<< M544_POLICY_END
+ readonly M544_C_NPARTS M544_C_PART_BYTES M544_C_PART_MD5_B64 M544_C_HEAD512_SHA256 M544_C_ART_SHA256 M544_C_FW_SHA256 \
+   M544_C_CODE_SHA256 M544_C_EXTRACT_BYTES M544_C_MEMBERS M544_C_MEMBER_SHA256 M544_C_LAUNCHER_TMP \
+   M544_C_LAUNCHER_FREE_BYTES M544_C_META_TIMEOUT_S M544_C_PROBE_TIMEOUT_S M544_C_DL_TIMEOUT_S M544_C_VERIFY_TIMEOUT_S \
+-  M544_C_STAGE_DEADLINE_S
++  M544_C_IMPORT_TIMEOUT_S M544_C_PRELAUNCH_DEADLINE_S M544_C_KILL_GRACE_S M544_C_S2_CODE_TAR M544_C_BASE_REQUIRED \
++  M544_C_BASE_OPTIONAL
+ 
+ m544_refuse() { echo "M544_STAGE_REFUSED: $*" >&2; exit 5; }
+ 
+@@ -251,16 +281,6 @@
+   [ "${want}" = "${got}" ] || { echo "FATAL: sha256 mismatch for ${uri}: want ${want} got ${got}" >&2; exit 1; }
+   zstd -dc "${W}/stage/${base}" | tar -x -C "${W}/code"
+ }
+-fetch_extract "${GCS_CODE_TAR}"
+-[ -f "${W}/code/${ORCH_REL}" ] || { echo "FATAL: ${ORCH_REL} not in ${GCS_CODE_TAR}" >&2; exit 1; }
+-# Hand the SHA-256-verified extracted tree to the launcher so it never re-downloads unverified code.
+-if [ -d "${W}/code/spatial_v2" ]; then
+-  export CODE_ROOT="${W}/code"
+-else
+-  S2_PKG="$(find "${W}/code" -mindepth 2 -maxdepth 3 -type d -name spatial_v2 | head -n 1 || true)"
+-  if [ -n "${S2_PKG}" ]; then export CODE_ROOT="$(dirname "${S2_PKG}")"; fi
+-fi
+-echo "[orch_submit] verified code at ${W}/code (sha256 ${M544_C_CODE_SHA256} = pin); CODE_ROOT=${CODE_ROOT:-<unset>}"
+ 
+ # 1. m544 staging. Runs in a subshell under errexit + ERR trap: every failure prints M544_STAGE_REFUSED and exits 5
+ #    before the launcher starts.
+@@ -273,19 +293,20 @@
+ M544_PY="${PYTHON_BIN:-${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}/python}"
+ M544_WORK_ROOT="${WORK_ROOT:-/tmp/a15_nav_${SLURM_JOB_ID}}"   # the launcher's WORK_ROOT (JOB_TAG = SLURM_JOB_ID in a job)
+ M544_BASE_HF_DIR="${BASE_HF_DIR:-/project/community/jjyeung/cache/hf/hub/models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a}"
++M544_BASE_COPY="${W}/base_hf"   # job-private pinned copy, exported to the launcher as BASE_HF_DIR
+ 
+ m544_stage() {
+   set -Eeuo pipefail
+   trap 'm544_rc=$?; [ "${m544_rc}" -eq 5 ] || echo "M544_STAGE_REFUSED: unexpected failure rc=${m544_rc} at payload line ${LINENO}: ${BASH_COMMAND}" >&2; exit 5' ERR
+   local np="${M544_C_NPARTS}" ps="${M544_C_PART_BYTES}" total=$(( M544_C_NPARTS * M544_C_PART_BYTES ))
+-  local deadline=$(( SECONDS + M544_C_STAGE_DEADLINE_S ))
++  local deadline="${M544_C_PRELAUNCH_DEADLINE_S}"  # absolute: SECONDS counts from M544_PAYLOAD_START
+   local i obj meta got_len got_md5 rc tb fail
+   local -a md5s pids h
+   read -r -a md5s <<< "${M544_C_PART_MD5_B64}"
+   [ "${#md5s[@]}" -eq "${np}" ] || m544_refuse "trust root holds ${#md5s[@]} part MD5s, expected ${np}"
+   m544_budget() {  # m544_budget <var> <cap_s>: the smaller of the cap and the time left before the staging deadline
+     local left=$(( deadline - SECONDS ))
+-    [ "${left}" -gt 0 ] || m544_refuse "staging deadline of ${M544_C_STAGE_DEADLINE_S} s reached"
++    [ "${left}" -gt 0 ] || m544_refuse "pre-launch deadline of ${M544_C_PRELAUNCH_DEADLINE_S} s after M544_PAYLOAD_START reached"
+     printf -v "$1" '%d' "$(( left < $2 ? left : $2 ))"
+   }
+   m544_part() { printf '%s.part%02d-of-%02d' "${M544_GCS_PREFIX}" "$1" "${np}"; }
+@@ -293,13 +314,13 @@
+ 
+   # 1a. Tools and a fresh, job-private staging directory.
+   [ -x "${M544_PY}" ] || m544_refuse "launcher python ${M544_PY} is not executable (the launcher's PYTHON_BIN check would stop the job)"
+-  for t in gcloud timeout sha256sum tar cut chmod; do command -v "${t}" >/dev/null 2>&1 || m544_refuse "missing tool ${t}"; done
++  for t in gcloud timeout sha256sum tar cut chmod zstd df awk; do command -v "${t}" >/dev/null 2>&1 || m544_refuse "missing tool ${t}"; done
+   [ ! -e "${M544_DIR}" ] || m544_refuse "${M544_DIR} already exists (requeued or reused job directory); staging never resumes"
+   mkdir "${M544_DIR}"
+   chmod 0700 "${M544_DIR}"
+   mkdir -p "${W}/m544_tools"
+   cat > "${M544_TOOL}" <<'M544_PY_EOF'
+-"""m544 staging helper for orchard_submit_gcs_m544_v2.sh (train_nav, arm N1 only).
++"""m544 staging helper for orchard_submit_gcs_m544_v3.sh (train_nav, arm N1 only).
+ 
+ Runs inside the Orchard job under the launcher's own pinned interpreter, in isolated mode (`python -I -B`), and uses
+ only the standard library (Python >= 3.6). Every pin arrives as a command-line argument from the payload's constant
+@@ -564,28 +585,54 @@
+ 
+ # ---- environment checks --------------------------------------------------------------------------------------------
+ def cmd_basecheck(base):
++    """The source snapshot: the launcher's skip (`model*.safetensors*`) applies first, so dangling shard links in a
++    Hugging Face cache snapshot pass; any other weight-like or adapter entry refuses. Only the pinned files are read."""
+     if not os.path.isdir(base):
+         die("BASE_HF_DIR %s is not a directory (the launcher copies config/tokenizer from it)" % base)
+     names = sorted(n for n in os.listdir(base) if not n.startswith("."))  # bash `*` skips dot files, like the launcher
+-    if not names:
+-        die("BASE_HF_DIR %s is empty" % base)
+-    if "config.json" not in names:
+-        die("BASE_HF_DIR %s has no config.json" % base)
+-    bad = []
+-    for n in names:
+-        p = os.path.join(base, n)
+-        if not os.path.exists(p):
+-            bad.append("%s (broken symlink; launcher cp -L would fail)" % n)
+-        elif os.path.isdir(p):
+-            bad.append("%s/ (directory; launcher cp -L would fail)" % n)
+-        elif fnmatch.fnmatchcase(n, LAUNCHER_SKIP):
+-            continue
+-        elif any(fnmatch.fnmatchcase(n, pat) for pat in SHADOW_PATTERNS) or n == "adapter_config.json":
+-            bad.append("%s (copied into INIT_CKPT beside the staged shards)" % n)
++    bad = [n for n in names if not fnmatch.fnmatchcase(n, LAUNCHER_SKIP)
++           and (any(fnmatch.fnmatchcase(n, pat) for pat in SHADOW_PATTERNS) or n == "adapter_config.json")]
+     if bad:
+         die("BASE_HF_DIR %s holds entries that could shadow the staged weights or break the copy: %s" % (base, bad))
+-    copied = [n for n in names if not fnmatch.fnmatchcase(n, LAUNCHER_SKIP)]
+-    print("[m544_stage] BASE_HF_DIR clean: launcher will copy %d entries %s" % (len(copied), copied))
++    print("[m544_stage] BASE_HF_DIR clean: %d entries; launcher-skipped (never opened): %s"
++          % (len(names), [n for n in names if fnmatch.fnmatchcase(n, LAUNCHER_SKIP)]))
++
++
++def cmd_basecopy(base, dst, required_spec, optional_spec):
++    """Copy the pinned non-weight files of the base snapshot into the new job-private `dst` and check each copy's
++    sha256 against its pin. Required files must exist; optional files are copied when present. Nothing else is
++    copied, so `dst` (exported to the launcher as BASE_HF_DIR) holds exactly pinned bytes."""
++    req, opt = parse_shas(required_spec), parse_shas(optional_spec)
++    if set(req) & set(opt) or any("/" in n or n.startswith(".") for n in list(req) + list(opt)):
++        die("base pin lists overlap or name a path")
++    os.mkdir(dst, 0o700)  # never exists: a reused job directory refuses here
++    copied, absent, bad = [], [], []
++    for n in sorted(req) + sorted(opt):
++        src = os.path.join(base, n)
++        if not os.path.exists(src):  # follows the snapshot symlink: missing or dangling
++            if n in req:
++                bad.append("%s (missing or dangling)" % n)
++            else:
++                absent.append(n)
++            continue
++        if not os.path.isfile(src):
++            bad.append("%s (not a regular file)" % n)
++            continue
++        h = hashlib.sha256()
++        with open(src, "rb") as fi, open(os.path.join(dst, n), "xb") as fo:
++            for b in iter(lambda: fi.read(CHUNK), b""):
++                h.update(b)
++                fo.write(b)
++        os.chmod(os.path.join(dst, n), 0o444)
++        want = req.get(n) or opt.get(n)
++        if h.hexdigest() != want:
++            bad.append("%s sha256 %s != pin %s" % (n, h.hexdigest(), want))
++        copied.append(n)
++    if bad:
++        die("BASE_HF_DIR %s does not hold the pinned base files: %s" % (base, bad))
++    os.chmod(dst, 0o555)
++    print("[m544_stage] BASE_HF_DIR pinned copy OK: %d files sha256-equal to pins -> %s %s; optional absent: %s"
++          % (len(copied), dst, copied, absent))
+ 
+ 
+ def cmd_cleancheck(work_root, arm):
+@@ -697,7 +744,7 @@
+         die("usage: m544_stage.py <command> ...")
+     cmd, args = sys.argv[1], sys.argv[2:]
+     fns = {"create": cmd_create, "write": cmd_write, "md5parts": cmd_md5parts, "verify": cmd_verify,
+-           "chaincheck": cmd_chaincheck, "basecheck": cmd_basecheck, "cleancheck": cmd_cleancheck,
++           "chaincheck": cmd_chaincheck, "basecheck": cmd_basecheck, "basecopy": cmd_basecopy, "cleancheck": cmd_cleancheck,
+            "space": cmd_space, "ident": cmd_ident, "probe": cmd_probe}
+     if cmd not in fns:
+         die("unknown command %s" % cmd)
+@@ -729,11 +776,41 @@
+     || m544_refuse "probe: 'gcloud storage cat --range=0-511 $(m544_part 0)' failed"
+   [ "${head512}" = "${M544_C_HEAD512_SHA256}" ] || m544_refuse "probe: first 512 B of part00 sha256 ${head512} != pinned ${M544_C_HEAD512_SHA256}"
+   echo "[m544_stage] probes OK (python write/short/long stream, md5 regions, tarfile, statvfs, read-only; tar xf; sha256sum; timeout; gcloud range read)"
++  # The launcher's import preflight (same imports, PYTHONPATH and offline env) before any weight download; spatial_v2
++  # comes from the default tar the launcher itself fetches.
++  local s2="${pd}/s2" ncode="${W}/code/work_nav_e2e_vla"
++  mkdir "${s2}" "${s2}/x"
++  m544_budget tb "${M544_C_PROBE_TIMEOUT_S}"
++  timeout -k 10 "${tb}" gcloud storage cp "${M544_C_S2_CODE_TAR}" "${s2}/s2.tar.zst" >/dev/null 2>&1 || m544_refuse "probe: cannot fetch ${M544_C_S2_CODE_TAR}"
++  zstd -dc "${s2}/s2.tar.zst" | tar -xf - -C "${s2}/x" || m544_refuse "probe: cannot extract ${M544_C_S2_CODE_TAR}"
++  echo "[m544_stage] probe: launcher spatial_v2 code tar sha256 $(sha256sum "${s2}/s2.tar.zst" | cut -d' ' -f1) (recorded, not pinned)"
++  m544_budget tb "${M544_C_IMPORT_TIMEOUT_S}"
++  timeout -k 10 "${tb}" env PATH="${ENV_BIN:-/project/community/jjyeung/45e92888780e/envs/e_sv/bin}:${PATH}" \
++    PYTHONPATH="${ncode}:${s2}/x:${W}/code:${PYTHONPATH:-}" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 \
++    TMPDIR="${pd}" XDG_CACHE_HOME="${pd}/xdg" HF_HOME="${pd}/hf" TORCH_HOME="${pd}/torch" TRITON_CACHE_DIR="${pd}/triton" \
++    XDG_CONFIG_HOME="${pd}/xdg_config" MPLCONFIGDIR="${pd}/mpl" "${M544_PY}" -B -c '
++import torch, transformers, train_nav_vla
++from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
++from spatial_v2.stage2_model import apply_fsdp2_mixed_precision, _register_fsdp2_pytree_dataclasses
++_register_fsdp2_pytree_dataclasses()
++print(f"[m544_stage] probe: launcher imports OK torch={torch.__version__} transformers={transformers.__version__} fsdp2_pytree=OK", flush=True)
++' || m544_refuse "probe: the launcher's import preflight failed under ${M544_PY}"
+ 
+   # 1c. What the launcher will copy and where it will extract.
+   "${h[@]}" basecheck "${M544_BASE_HF_DIR}"
++  "${h[@]}" basecopy "${M544_BASE_HF_DIR}" "${M544_BASE_COPY}" "${M544_C_BASE_REQUIRED}" "${M544_C_BASE_OPTIONAL}"
+   "${h[@]}" cleancheck "${M544_WORK_ROOT}" N1
+-  "${h[@]}" space "${M544_DIR}" "${total}" "${M544_C_LAUNCHER_TMP}" "${M544_C_LAUNCHER_FREE_BYTES}" "${M544_WORK_ROOT}" "${M544_C_EXTRACT_BYTES}"
++  if [ "${M544_PF}" = 1 ]; then
++    echo "[m544_stage] preflight: space check skipped (the compute node's /tmp needs ${total} B + ${M544_C_LAUNCHER_FREE_BYTES} B)"
++  else
++    "${h[@]}" space "${M544_DIR}" "${total}" "${M544_C_LAUNCHER_TMP}" "${M544_C_LAUNCHER_FREE_BYTES}" "${M544_WORK_ROOT}" "${M544_C_EXTRACT_BYTES}"
++  fi
++  local free_gib  # the launcher's own free-space read, exactly as it parses it
++  free_gib=$(df -BG "${M544_C_LAUNCHER_TMP}" | awk 'NR==2 {gsub("G","",$4); print $4}')
++  case "${free_gib}" in ''|*[!0-9]*) m544_refuse "probe: the launcher's 'df -BG ${M544_C_LAUNCHER_TMP}' check would read '${free_gib}', not an integer" ;; esac
++  [ "${M544_PF}" = 1 ] || [ "${free_gib}" -gt $(( (M544_C_LAUNCHER_FREE_BYTES + total) >> 30 )) ] \
++    || m544_refuse "probe: the launcher's 'df -BG' reads ${free_gib} GiB; after the ${total} B tar lands it must still read >= $(( M544_C_LAUNCHER_FREE_BYTES >> 30 )) GiB"
++  echo "[m544_stage] launcher 'df -BG ${M544_C_LAUNCHER_TMP}' reads ${free_gib} GiB"
+ 
+   # 1d. GCS metadata of every part must equal the pinned size and MD5.
+   for (( i = 0; i < np; i++ )); do
+@@ -746,6 +823,7 @@
+     [ "${got_md5}" = "${md5s[$i]}" ] || m544_refuse "${obj} GCS MD5 ${got_md5} != pinned ${md5s[$i]}"
+   done
+   echo "[m544_stage] GCS metadata OK for ${np} parts"
++  [ "${M544_PF}" = 0 ] || exit 0  # preflight stops here: nothing below runs on the submit host
+ 
+   # 1e. Stream every part into its own byte range of one new file, in parallel; each stream is counted and bounded.
+   "${h[@]}" create "${M544_OUT}"
+@@ -773,7 +851,7 @@
+   for (( i = 0; i < np; i++ )); do
+     [ "$(cat "${M544_DIR}/part${i}.bytes")" = "${ps}" ] || m544_refuse "part${i}: stream delivered $(cat "${M544_DIR}/part${i}.bytes") B, expected ${ps} B"
+   done
+-  echo "[m544_stage] downloaded ${np} x ${ps} B (each stream counted) in $(( SECONDS - deadline + M544_C_STAGE_DEADLINE_S )) s"
++  echo "[m544_stage] downloaded ${np} x ${ps} B (each stream counted) by ${SECONDS} s after M544_PAYLOAD_START"
+ 
+   # 1f. Read-only before verification, so the verified bytes are the bytes handed off.
+   chmod 0444 "${M544_OUT}"
+@@ -792,7 +870,7 @@
+   [ "${ident1}" = "${ident0}" ] || m544_refuse "${M544_OUT} changed during verification (${ident0} -> ${ident1})"
+   case "${ident1##*:}" in 444) ;; *) m544_refuse "${M544_OUT} mode ${ident1##*:} is not 0444" ;; esac
+   {
+-    echo "M544_STAGE_OK $(date -u +%FT%TZ) elapsed_s=$(( SECONDS - deadline + M544_C_STAGE_DEADLINE_S ))"
++    echo "M544_STAGE_OK $(date -u +%FT%TZ) elapsed_s=${SECONDS} (since M544_PAYLOAD_START)"
+     echo "source=$(m544_part 0 | sed 's/part00-of/partNN-of/') parts=${np}x${ps} tar_ident=${ident1}"
+     echo "M544_TAR=${M544_OUT} M544_PRE=m544 M544_ART=m544/artifact.json M544_ART_SHA=${M544_C_ART_SHA256}"
+     cat "${M544_DIR}/member_sha256.txt"
+@@ -800,15 +878,60 @@
+   chmod 0555 "${M544_DIR}"
+ }
+ 
+-set +e
+-( m544_stage "$@" )
+-m544_rc=$?
+-set -e
+-[ "${m544_rc}" -eq 0 ] || { echo "M544_STAGE_REFUSED: staging exited rc=${m544_rc}; the launcher was not started" >&2; exit 5; }
+-export M544_TAR="${M544_OUT}" M544_PRE="m544" M544_ART="m544/artifact.json" M544_ART_SHA="${M544_C_ART_SHA256}"
++# 2. Everything before the launcher that can stall (gcloud config copy from /project, code fetch, BASE_HF_DIR read,
++#    probes, m544 staging) runs in its own process group. The parent kills that group once SECONDS (counted from
++#    M544_PAYLOAD_START) passes the deadline plus a grace, then exits 5 after the bounded flush in the EXIT trap.
++m544_prelaunch() {
++  set -euo pipefail
++  cp -r /project/community/jjyeung/gcloud/. "${CLOUDSDK_CONFIG}/"
++  fetch_extract "${GCS_CODE_TAR}"
++  [ -f "${W}/code/${ORCH_REL}" ] || { echo "FATAL: ${ORCH_REL} not in ${GCS_CODE_TAR}" >&2; exit 1; }
++  echo "[orch_submit] verified code at ${W}/code (sha256 ${M544_C_CODE_SHA256} = pin)"
++  set +e
++  ( m544_stage "$@" )
++  m544_rc=$?
++  set -e
++  [ "${m544_rc}" -eq 0 ] || { echo "M544_STAGE_REFUSED: staging exited rc=${m544_rc}; the launcher was not started" >&2; exit 5; }
++}
++set -m  # job control: the background pre-launch phase gets its own process group
++( m544_prelaunch "$@" ) &
++m544_pid=$!
++set +m
++while kill -0 "${m544_pid}" 2>/dev/null && [ "${SECONDS}" -lt $(( M544_C_PRELAUNCH_DEADLINE_S + M544_C_KILL_GRACE_S )) ]; do sleep 1; done
++if kill -0 "${m544_pid}" 2>/dev/null; then
++  echo "M544_STAGE_REFUSED: pre-launch deadline: ${SECONDS} s after M544_PAYLOAD_START > ${M544_C_PRELAUNCH_DEADLINE_S} s + ${M544_C_KILL_GRACE_S} s grace; killing the pre-launch process group" >&2
++  kill -TERM -- "-${m544_pid}" 2>/dev/null || true
++  m544_t=$(( SECONDS + 10 )); while kill -0 "${m544_pid}" 2>/dev/null && [ "${SECONDS}" -lt "${m544_t}" ]; do sleep 1; done
++  kill -KILL -- "-${m544_pid}" 2>/dev/null || true
++fi
++m544_rc=0; wait "${m544_pid}" || m544_rc=$?
++[ "${m544_rc}" -eq 0 ] || { echo "M544_STAGE_REFUSED: pre-launch phase exited rc=${m544_rc} at ${SECONDS} s; the launcher was not started" >&2; exit 5; }
++if [ "${M544_PF}" = 1 ]; then
++  echo "M544_PREFLIGHT_OK $(date -u +%FT%TZ) elapsed_s=${SECONDS}: every check before the m544 download passed; nothing downloaded, nothing submitted"
++  exit 0
++fi
++# Hand the SHA-256-verified extracted tree to the launcher so it never re-downloads unverified code.
++if [ -d "${W}/code/spatial_v2" ]; then
++  export CODE_ROOT="${W}/code"
++else
++  S2_PKG="$(find "${W}/code" -mindepth 2 -maxdepth 3 -type d -name spatial_v2 | head -n 1 || true)"
++  if [ -n "${S2_PKG}" ]; then export CODE_ROOT="$(dirname "${S2_PKG}")"; fi
++fi
++export M544_TAR="${M544_OUT}" M544_PRE="m544" M544_ART="m544/artifact.json" M544_ART_SHA="${M544_C_ART_SHA256}" BASE_HF_DIR="${M544_BASE_COPY}"
++echo "[orch_submit] launcher start at ${SECONDS} s after M544_PAYLOAD_START: BASE_HF_DIR=${BASE_HF_DIR} M544_TAR=${M544_TAR} CODE_ROOT=${CODE_ROOT:-<unset>}"
+ trap - EXIT
+ exec bash "${W}/code/${ORCH_REL}" "$@"
+ PAYLOAD_M544_EOF
++  if [ "${ORCH_SUBMIT_PREFLIGHT:-0}" != "0" ]; then
++    # Preflight: run this payload here, on the submit host, as job id preflight<UTC>p<pid>. It stops before the m544
++    # download, never execs the launcher, and never reaches sbatch. Its private dir /tmp/orch_<id> (0700) is left behind.
++    m544_pf_id="preflight$(date -u +%Y%m%dT%H%M%SZ)p$$"
++    mkdir -m 0700 "/tmp/orch_${m544_pf_id}" || m544_submit_refuse "cannot create the private preflight dir /tmp/orch_${m544_pf_id}"
++    printf '%s\n' "${PAYLOAD}" > "/tmp/orch_${m544_pf_id}/preflight_payload.sh"
++    m544_pf_rc=0; SLURM_JOB_ID="${m544_pf_id}" bash "/tmp/orch_${m544_pf_id}/preflight_payload.sh" "$@" || m544_pf_rc=$?
++    echo "M544_PREFLIGHT_DONE rc=${m544_pf_rc} dir=/tmp/orch_${m544_pf_id} (nothing downloaded beyond small files; nothing submitted)"
++    exit "${m544_pf_rc}"
++  fi
+ fi
+ # --- end train_nav arm-N1 m544 mode ---
+ 

@@ -34,6 +34,6 @@ Runs one fast (~15 min) closed-loop Habitat Mesa rollout across all `84` held-ou
    - Clean up ALL background shells before returning.
 
 ## Hard Constraints
-- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2** (`177075` rerun is held awaiting user approval).
+- **DO NOT touch `174491` or `174492`** on Orchard, and **DO NOT launch Stage-2**.
 - **ZERO automatic retries, ZERO writes to `/project` or `/home`, ZERO code edits, ZERO deletions, ZERO Git.**
 - **ONLY `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`.**

@@ -1,6 +1,5 @@
 # Lane: `spatial_v2_v11/orchard_stage2_full1000` — Full `1,000`-Step `Spatial-V2 v1.1` Stage-2 Training on Orchard `4x H100`
 
-> **HOLD NOTICE:** This brief is pre-built ahead of need. **DO NOT LAUNCH** until the orchestrator explicitly confirms that the user has approved the Stage-2 rerun row in `/data2/jjyeung/agent_project_data/SAVED_USER_QUESTIONS.md`.
 
 ## Context
 All 5 Spatial-V2 v1.1 pipeline stages have passed Orchard `4x H100` smokes, and the Stage-2 host-RAM cgroup OOM from `JOB 177075` (`235.53/256 GiB` at step `143/1000`) is fixed in `spatial_v2_code_v11.tar.zst` (`sha256 f22c174e...`):

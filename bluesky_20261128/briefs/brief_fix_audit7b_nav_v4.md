@@ -3,7 +3,7 @@
 ## Context
 Read `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/audit7b_recheck_nav_v4.md`.
 Astra-6.2 Re-Audit #7b confirmed all core math/training fixes (`P0-2`, `P0-4`, `P1-1`, `P1-3` at 3m, `P1-5`) are CLOSED, and identified 7 clean hardening items across `eval_nav_closed_loop.py`, `train_nav_vla.py`, `orchard_train_nav_vla.sh`, and `orchard_nav_s2_launch.sh`.
-Fix ALL 7 items cleanly in `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/`, verify all 5 nav test files in BOTH `p1cpu` (5.12.1) and `tf530` (5.3.0) on `trinity-2-28` (CPU only), and back up `.prev_audit7b` + upload + re-download-verify `nav_e2e_code_v4_fsdp2.tar.zst` on GCS. **DO NOT touch Orchard at all** (Orchard `/project/community` is paused).
+Fix ALL 7 items cleanly in `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/`, verify all 5 nav test files in BOTH `p1cpu` (5.12.1) and `tf530` (5.3.0) on `trinity-2-28` (CPU only), and back up `.prev_audit7b` + upload + re-download-verify `nav_e2e_code_v4_fsdp2.tar.zst` on GCS. **DO NOT touch Orchard at all**.
 
 ## Exact Fixes Required (All 7 Remaining Re-Audit #7b Items)
 
@@ -42,7 +42,7 @@ Fix ALL 7 items cleanly in `/scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/
 6. Write `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_fix_audit7b_nav_v4.md` and return a concise `<= 15`-line summary.
 
 ## Hard Constraints
-- **DO NOT SSH to Orchard or submit ANY Orchard Slurm job!** (Orchard is paused.)
+- **DO NOT SSH to Orchard or submit ANY Orchard Slurm job!**
 - **DO NOT touch `nav_e2e_code_v3_fsdp2.tar.zst` or `manifests/r2rce_g4_split_manifest.json`!**
 - **ZERO deletions (`rm`, `rmdir`, `unlink`, `shutil.rmtree`, `Path.unlink`, `os.remove`, `git clean`)** anywhere, and avoid deletion tokens in shell grep patterns.
 - **ZERO Git commands, ZERO GPU usage (`CUDA_VISIBLE_DEVICES=""` always).**

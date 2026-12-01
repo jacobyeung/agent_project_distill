@@ -46,7 +46,7 @@ GCS_RUNTIME="${GCS_RUNTIME:-${GCS_BUCKET}/orchard_runtime}"
 GCLOUD_BIN="${GCLOUD_BIN:-gcloud}"
 PACK_DIR="${PACK_DIR:-/tmp/orch_restore_pack_${SLURM_JOB_ID:-$$}}"
 LIBERO_GL_MODE_REQ="${LIBERO_GL_MODE:-}"
-OSMESA_CONDA_PKGS="${OSMESA_CONDA_PKGS:-mesalib zlib expat}"
+OSMESA_CONDA_PKGS="${OSMESA_CONDA_PKGS:-mesalib=25.0 zlib expat}"   # Mesa >=25.1 dropped OSMesa (conda-forge mesalib 26.x has no libOSMesa)
 INSTALL_DEEPSPEED="${INSTALL_DEEPSPEED:-0}"
 PY_PIN="${PY_PIN:-3.10.22}"
 VERIFY_CPU_ONLY="${VERIFY_CPU_ONLY:-0}"
@@ -99,10 +99,11 @@ import numpy as np
 from libero.libero import benchmark, get_libero_path
 from libero.libero.envs import OffScreenRenderEnv
 tag = sys.argv[1]
+tid = int(sys.argv[2]) if len(sys.argv) > 2 else 0   # plus: first camera-viewpoint task (the only LIBERO-plus category the eval uses)
 b = benchmark.get_benchmark_dict()["libero_spatial"]()
-assert b.get_num_tasks() > 0
-task = b.get_task(0)
-init = b.get_task_init_states(0)   # torch.load under TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
+assert b.get_num_tasks() > tid
+task = b.get_task(tid)
+init = b.get_task_init_states(tid)   # torch.load under TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 assert len(init) > 0, "no init states"
 bddl = os.path.join(get_libero_path("bddl_files"), task.problem_folder, task.bddl_file)
 env = OffScreenRenderEnv(bddl_file_name=bddl, camera_heights=256, camera_widths=256)
@@ -114,7 +115,7 @@ try:
     img = np.asarray(obs["agentview_image"])
     assert img.shape == (256, 256, 3), img.shape
     assert float(img.mean()) > 1.0 and int(img.max()) > int(img.min()), f"blank frame mean={img.mean()}"
-    print(f"OK render {tag}: task0 '{task.language}', init_states={len(init)}, frame mean={img.mean():.2f}")
+    print(f"OK render {tag}: task{tid} '{task.language}', init_states={len(init)}, frame mean={img.mean():.2f}")
 finally:
     env.close()
 PY
@@ -126,7 +127,10 @@ run_render_check() {  # tree(libero|plus) mode(osmesa|egl)
   ( export LIBERO_CONFIG_PATH="${V}/cfg/${t}" LIBERO_HOME="${H}" PYTHONPATH="${V}/kit/shims:${H}" MUJOCO_GL="${mode}" PYOPENGL_PLATFORM="${mode}" \
            TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 VLA_LOG_DIR="${V}/logs"
     if [ "${mode}" = osmesa ]; then export LD_LIBRARY_PATH="${V}/osmesa/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; fi
-    "${PY_LB}" -B "${V}/kit/render_check.py" "${t}/${mode}" )
+    tid=0
+    # LIBERO-plus non-camera tasks need the separate Sylvest/LIBERO-plus assets.zip (not restored; plus shares the master assets): render a camera task.
+    if [ "$t" = plus ]; then tid=$("${PY_LB}" -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["ids"]["libero_spatial"][0])' "${V}/kit/plus_camera_ids.json"); fi
+    "${PY_LB}" -B "${V}/kit/render_check.py" "${t}/${mode}" "${tid}" )
 }
 gcloud_setup_tmp() {  # job-private copy of the persistent gcloud config; never mutate ${PROJECT_ROOT}/gcloud
   GC_TMP="/tmp/orch_restore_gcloud_$$"
@@ -277,7 +281,7 @@ p_osmesa() {  # headless software GL for LIBERO (originals ran MUJOCO_GL=osmesa)
       ln -sfn "${V}/dl/mm/bin/micromamba" "${mm}"
     fi
     MAMBA_ROOT_PREFIX="${V}/cache/mamba" "${mm}" create -y -p "${V}/osmesa/env" --override-channels -c conda-forge ${OSMESA_CONDA_PKGS} || die "micromamba could not install ${OSMESA_CONDA_PKGS}"
-    for f in "${V}"/osmesa/env/lib/lib{OSMesa,glapi,LLVM,llvm,expat,z,zstd,drm,xcb,Xau,Xdmcp,X11,Xext,xml2,lzma,stdc++,gcc_s}*.so*; do
+    for f in "${V}"/osmesa/env/lib/lib{OSMesa,glapi,LLVM,llvm,expat,z,zstd,drm,xcb,Xau,Xdmcp,X11,Xext,xml2,lzma,stdc++,gcc_s,SPIRV-Tools,iconv,icu}*.so*; do
       [ -e "${f}" ] && ln -sfn "${f}" "${V}/osmesa/lib/$(basename "${f}")"
     done
     ls "${V}"/osmesa/lib/libOSMesa.so* >/dev/null 2>&1 || die "no libOSMesa.so in ${V}/osmesa/env/lib after installing ${OSMESA_CONDA_PKGS}; set OSMESA_CONDA_PKGS or stage libOSMesa by hand"
@@ -292,6 +296,7 @@ p_kit_pins() {
   [ "$(sha256sum "${V}/kit/subsets/d5_s0.json" | cut -d' ' -f1)" = "${REC_D5_SHA}" ] || die "d5_s0.json sha mismatch"
   # sitecustomize shim (robosuite log redirect); the LIBERO-S2 launcher puts $ORCH_ROOT/kit/shims on PYTHONPATH.
   install -m 0644 "${DRAFT_DIR}/kit_shims/sitecustomize.py" "${V}/kit/shims/sitecustomize.py"
+  mkdir -p "${V}/kit/shims/wand"; for f in __init__.py api.py image.py; do install -m 0644 "${DRAFT_DIR}/kit_shims/wand/${f}" "${V}/kit/shims/wand/${f}"; done   # LIBERO-plus imports wand (ImageMagick absent)
   "${PY_SV}" -B - "${V}/kit/subsets/d5_s0.json" "${V}/data/lerobot/libero_spatial_no_noops_1.0.0_lerobot" "${SPATIAL_REV}" <<'PY'
 import json, sys, os
 sj, root, rev = sys.argv[1:4]
@@ -469,8 +474,8 @@ p_pack() {  # Option B: self-contained tars (venv paths are absolute: extract to
       && ( cd "${PACK_DIR}" && sha256sum "${name}.tar.zst" > "${name}.tar.zst.sha256.tmp" && mv -f "${name}.tar.zst.sha256.tmp" "${name}.tar.zst.sha256" ); }
   pk "${V}" e_sv envs/e_sv envs/e_sv.freeze.txt py
   pk "${V}" e_lb envs/e_lb envs/e_lb.freeze.txt py
-  pk "${PROJECT_ROOT}" qwen35_9b cache/hf/hub/models--Qwen--Qwen3.5-9B      # extracts to ${PROJECT_ROOT}/cache/hf/hub/...
-  pk "${V}" libero_kit_data src/LIBERO-master src/LIBERO-plus-main cfg kit st/gl osmesa/lib data/lerobot data/hdf5
+  pk "${PROJECT_ROOT}" qwen35_9b cache/hf/hub/models--Qwen--Qwen3.5-9B cache/hf/hub/blobs   # hf_hub>=1.x keeps large blobs in the shared hub/blobs/<xx>/ store (models--*/blobs holds symlinks); extracts under ${PROJECT_ROOT}
+  pk "${V}" libero_kit_data src/LIBERO-master src/LIBERO-plus-main cfg kit st/gl osmesa data/lerobot data/hdf5   # whole osmesa/: lib/ holds symlinks into osmesa/env*/lib
   ls -l "${PACK_DIR}"
   if [ "${PACK_TO_GCS:-0}" = 1 ]; then
     command -v "${GCLOUD_BIN}" >/dev/null || die "pack upload needs gcloud"

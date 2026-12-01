@@ -1,0 +1,10 @@
+189c189
+< trap 'rc=$?; if [ "${rc}" -ne 0 ]; then kill "${ORCH_MIRROR_PID:-}" 2>/dev/null || true; flush; fi' EXIT
+---
+> trap 'rc=$?; if [ "${rc}" -ne 0 ] && [ "${M544_PF}" = 0 ]; then kill "${ORCH_MIRROR_PID:-}" 2>/dev/null || true; flush; fi' EXIT
+242c242
+< M544_C_DL_TIMEOUT_S=1800
+---
+> M544_C_DL_TIMEOUT_S=2700
+774a775
+>   m544_budget tb "${M544_C_PROBE_TIMEOUT_S}"

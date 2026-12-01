@@ -1,7 +1,7 @@
 # Lane: `spatial_v2_v11/prep_orchard_restore_kit` — Draft Self-Contained Orchard Env & Asset Rebuild Recipe (Trinity-Only, ZERO Orchard Touches)
 
 ## Context
-Orchard `/project/community/jjyeung/` is currently paused pending user guidance (`SAVED_USER_QUESTIONS.md#L341`). Our read-only inventory (`/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/orchard_recovery_inventory.md`) confirmed that all code tars, Stage-2/R2R-CE datasets, DA3 weights, Habitat/Mesa eval tars, and completed `N0`/`N1`/`B0`/`B1` VLA checkpoints survived on GCS, while Orchard's `e_sv` / `e_lb` venvs, `Qwen3.5-9B` HF cache, and Stage-4a LIBERO `kit/` + datasets need rebuilding once the user gives the green light.
+Orchard `/project/community/jjyeung/` was partly wiped by a deletion sweep. Our read-only inventory (`/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/orchard_recovery_inventory.md`) confirmed that all code tars, Stage-2/R2R-CE datasets, DA3 weights, Habitat/Mesa eval tars, and completed `N0`/`N1`/`B0`/`B1` VLA checkpoints survived on GCS, while Orchard's `e_sv` / `e_lb` venvs, `Qwen3.5-9B` HF cache, and Stage-4a LIBERO `kit/` + datasets need rebuilding.
 
 ## Your Job (Read-Only Analysis + Draft Rebuild Scripts ONLY — ZERO Orchard SSH, ZERO Uploads/Downloads)
 1. Read `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/vla_eval_env_probe/probe_out.txt` (lines 1–450), `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_vla_eval_env_and_nav_meta.md`, `/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_orchard_eval_vla_libero_s2_smoke.md`, `/scratch/jjyeung/repo_distill_push/work_vla_libero_s2/eval_spatial_v2_libero.py`, and `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`.

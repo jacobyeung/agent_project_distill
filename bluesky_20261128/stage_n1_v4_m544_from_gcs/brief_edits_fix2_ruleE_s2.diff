@@ -1,0 +1,19 @@
+--- /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/n1_v4_m544_from_gcs/brief_s2_before_fix2.md	2026-11-30 17:15:24.468525200 -0500
++++ /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_orchard_nav_s2_full2500.md	2026-11-30 17:18:04.552076016 -0500
+@@ -9,6 +9,7 @@
+ 1. **Preflight & Submit ONCE (zero writes on Orchard `/project` or `/home`):**
+    - Check `squeue -u jjyeung` via `ssh orchard` (confirm 0 active `advanced`/`general` jobs; NEVER touch `174491`/`174492`).
+    - Confirm `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst.sha256` matches `cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a`.
++   - Confirm the destination `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500/` is empty before submit (`gcloud_orchard.sh storage ls` matches no objects); an old `best_bundle_pointer.json` there would make the step-250 pointer update refuse.
+    - Run `ORCH_SUBMIT_DRY_RUN=1` first, then submit ONCE via piped `/scratch/jjyeung/repo_distill_push/spatial_v2/orchard_submit_gcs.sh`:
+      ```bash
+      ssh orchard 'export GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst \
+@@ -25,7 +26,7 @@
+      ```
+    - Save returned `JOB_ID` to `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_s2_v11_v4_full2500_submit.txt`.
+ 2. **Monitor on 1-Minute Cadence Through Step 30 AND Watch Step-250 First Held-Out `train_cal_dev` Validation + Mid-Run Snapshot Sync, Then 5-Minute Cadence:**
+-   - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`. At step 250: the `best_bundle_gcs_sync` event reports `"snapshot_ok": true` and `"pointer_ok": true`, and `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500/best_snapshots/step_250_<uid>/BEST_BUNDLE_READY.json` (`<uid>` = the event's `attempt_uid`) plus `.../best_bundle_pointer.json` with `"step": 250` exist; `.../best_bundle/` appears on GCS only after `TRAIN_COMPLETE`, so its absence mid-run is not a failure.
++   - Watch `sacct` + GCS live logs via `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`. At step 250: judge the step-250 `best_bundle_gcs_sync` event (`"snapshot_ok": true`, and `"pointer_ok": true` when the destination was empty at submit) and the immutable `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_s2_v11_v4_10pct_s17_k2500/best_snapshots/step_250_<uid>/BEST_BUNDLE_READY.json` (`<uid>` = the event's `attempt_uid`). Do not judge `.../best_bundle_pointer.json` by its step: it moves only when a later validation is better, so it legitimately stays at an earlier step when a later validation is not better, and it may already name a later step when read late. `"pointer_regression_refused": true` means the destination was not empty at submit; the snapshot stays valid and training continues; report it. `.../best_bundle/` appears on GCS only after `TRAIN_COMPLETE`, so its absence mid-run is not a failure.
+    - Restart background poller cleanly before any 2h shell limit.
+    - **STOP IMMEDIATELY ON FAILURE (ZERO automatic retries!).**
+ 3. **Verify All Acceptance Checks on `COMPLETED 0:0`:**
