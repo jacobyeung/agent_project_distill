@@ -1,0 +1,19 @@
+JOB_ID=178335
+JOB_NAME=a15_n0v4_diag
+SUBMIT_TIME_ET=2026-12-01 03:18:13 EST
+SUBMIT_TIME_UTC=2026-12-01T08:18:13Z
+STATE_AT_SUBMIT=PENDING (QOSMaxJobsPerUserLimit), general / general_qos, not held; starts when 178331 ends
+SBATCH=-A mt01 -p general -q general_qos --gpus-per-node=1 -c 16 --mem=128G --time=01:30:00 --no-requeue (scontrol: ReqTRES=cpu=16,mem=128G,node=1,billing=49,gres/gpu=1 Requeue=0)
+SNAPSHOT_STEP=750
+SNAPSHOT_URI=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500/best_snapshots/step_750_68b1fcb91afb
+WEIGHTS_SHA256=a3998c2dda3e7fa373b1d9df53d64de7998cd195897f7aada3aa867ff0143fd8 (policy_weights.safetensors, 18839973728 B)
+READY_SHA256=8967757f1191ce7c5220781bc4208924d343f4d06d4970f16b07a9e140e613ce (equals best_bundle_pointer.json ready_sha256 at submit)
+VAL_AT_750=terminal_stop_auroc 0.8853, near1m_stop_auroc 0.9006, rem_dist_mae 2.045 m, move3_acc 0.7477, composite 0.7928 (val_num_samples 4840)
+CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst sha256 cc1aefc005f3dfcdc1d916629d2d119968f936561e0463a3685aa5af8a8df78a generation 1796055510481573
+RUN_ID=diag_N0_v4_midrun_step750_caldev_trace
+GCS_DST=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/eval/diag_N0_v4_midrun_step750_caldev_trace
+GCS_LIVE_LOG_URI=gs://cmu-gpucloud-jjyeung/orchard_live_logs/diag_N0_v4_midrun_step750_caldev_trace
+SCRIPTS=logs/diag_nav_n0_v4_midrun_caldev/{make_scripts.sh,env_diag.sh,dry.sh,dry.out,submit.sh,submit.out} (embedded orchard_submit_gcs.sh sha256 fd431f55...)
+WATCHDOG_PID=2065658 (trinity-2-18) STATUS=logs/diag_nav_n0_v4_midrun_caldev_watch_status.txt
+READOUT=logs/diag_nav_n0_v4_midrun_caldev/readout.sh
+OFF_THE_FLOOR=>= 5/84 successes at the bundle's own rule (prob, p_stop >= 0.5); 4/84 borderline; <= 3/84 on the floor

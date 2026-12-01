@@ -1,0 +1,53 @@
+set -euo pipefail
+W="/tmp/orch_${SLURM_JOB_ID}"
+mkdir -p "${W}/stage" "${W}/code"
+export CLOUDSDK_CONFIG="${W}/gcloud_cfg"
+mkdir -p "${CLOUDSDK_CONFIG}"
+cp -r /project/community/jjyeung/gcloud/. "${CLOUDSDK_CONFIG}/"
+export ORCH_LOG_OUT="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.out"
+export ORCH_LOG_ERR="/tmp/${ORCH_LOG_NAME}_${SLURM_JOB_ID}.err"
+# Slurm job_container: the job's private /tmp hides the host-side --output file, so read this shell's own
+# stdout/stderr through /proc/$$/fd/{1,2}. `exec` below keeps the PID, so the launcher reuses ORCH_MAIN_PID.
+export ORCH_MAIN_PID=$$
+snap() {
+  local src="/proc/${ORCH_MAIN_PID}/fd/$1"
+  { [ -f "${src}" ] && [ -r "${src}" ]; } || src="$2"
+  { [ -f "${src}" ] && [ -r "${src}" ] && [ -s "${src}" ]; } || return 1
+  cat "${src}" >"$3" 2>/dev/null
+}
+flush() {
+  if snap 1 "${ORCH_LOG_OUT}" "${W}/_mirror.out"; then
+    gcloud storage cp "${W}/_mirror.out" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.out" >/dev/null 2>&1 || true
+  fi
+  if snap 2 "${ORCH_LOG_ERR}" "${W}/_mirror.err"; then
+    gcloud storage cp "${W}/_mirror.err" "${GCS_LIVE_LOG_URI%/}/job_${SLURM_JOB_ID}.err" >/dev/null 2>&1 || true
+  fi
+}
+( while true; do sleep 60; flush; done ) >/dev/null 2>&1 &
+export ORCH_MIRROR_PID=$!
+# Early failures (before the launcher takes over the mirror) still reach GCS.
+trap 'rc=$?; if [ "${rc}" -ne 0 ]; then kill "${ORCH_MIRROR_PID}" 2>/dev/null || true; flush; fi' EXIT
+fetch_extract() {
+  local uri="$1" base
+  base="$(basename "${uri}")"
+  gcloud storage cp "${uri}" "${W}/stage/${base}"
+  gcloud storage cp "${uri}.sha256" "${W}/stage/${base}.sha256"
+  local want got
+  want="$(awk '{print $1}' "${W}/stage/${base}.sha256")"
+  got="$(sha256sum "${W}/stage/${base}" | awk '{print $1}')"
+  [ "${want}" = "${got}" ] || { echo "FATAL: sha256 mismatch for ${uri}: want ${want} got ${got}" >&2; exit 1; }
+  zstd -dc "${W}/stage/${base}" | tar -x -C "${W}/code"
+}
+fetch_extract "${GCS_CODE_TAR}"
+if [ -n "${GCS_EXTRA_CODE_TAR:-}" ]; then fetch_extract "${GCS_EXTRA_CODE_TAR}"; fi
+[ -f "${W}/code/${ORCH_REL}" ] || { echo "FATAL: ${ORCH_REL} not in ${GCS_CODE_TAR}" >&2; exit 1; }
+# Hand the SHA-256-verified extracted tree to the launcher so it never re-downloads unverified code.
+if [ -d "${W}/code/spatial_v2" ]; then
+  export CODE_ROOT="${W}/code"
+else
+  S2_PKG="$(find "${W}/code" -mindepth 2 -maxdepth 3 -type d -name spatial_v2 | head -n 1 || true)"
+  if [ -n "${S2_PKG}" ]; then export CODE_ROOT="$(dirname "${S2_PKG}")"; fi
+fi
+echo "[orch_submit] verified code at ${W}/code; CODE_ROOT=${CODE_ROOT:-<unset>}"
+trap - EXIT
+exec bash "${W}/code/${ORCH_REL}" "$@"

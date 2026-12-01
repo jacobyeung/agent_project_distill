@@ -1,0 +1,49 @@
+--- a/spatial_v2/eval_7bench_qa.py
++++ b/spatial_v2/eval_7bench_qa.py
+@@ -60,6 +60,8 @@
+     "hd_epic": {"expected_count": None, "require_lineage": False, "macro_over_categories": True},
+     # K1 dev twins (media: `canonical_scene` -> k1_stage2_bundle.tar `manifest_train_clean.json` + `frames/`).
+     "dev_twins": {"expected_count": 1081, "require_lineage": False, "macro_over_categories": True},
++    # R0-dev held-out development set (98 ScanNet++ rooms; media: explicit 32 frame_paths in r0_dev_frames.tar).
++    "r0_dev": {"expected_count": 2169, "require_lineage": False, "macro_over_categories": True},
+ }
+ ALL_BENCHMARKS: Tuple[str, ...] = tuple(BENCHMARKS.keys())
+ 
+--- a/spatial_v2/orchard_eval_qa_launch.sh
++++ b/spatial_v2/orchard_eval_qa_launch.sh
+@@ -86,6 +86,7 @@
+ GCS_MEDIA_URI="${GCS_MEDIA_URI:-${GCS_ROOT}/stage3_eval_v1/media}"
+ GCS_DSI_VIDEOS_TAR="${GCS_DSI_VIDEOS_TAR:-${GCS_MEDIA_URI}/dsi_bench_videos.tar}"
+ GCS_K1_TAR="${GCS_K1_TAR:-${GCS_DATA_BASE}/k1_stage2_bundle.tar}"
++GCS_R0DEV_URI="${GCS_R0DEV_URI:-${GCS_ROOT}/stage3_eval_r0dev_v1}"  # manifests/r0_dev.jsonl + media/r0_dev_frames.tar
+ GCS_BUNDLE_URI="${GCS_BUNDLE_URI:-}"
+ EXPECTED_BUNDLE_SHA256="${EXPECTED_BUNDLE_SHA256:-}"
+ HF_BASELINE_DIR="${HF_BASELINE_DIR:-}"
+@@ -217,7 +218,7 @@
+ [ "${BENCHMARKS}" != "all" ] || fatal "BENCHMARKS=all needs resti_clean/hd_epic/egoexo4d_2ab JSONLs + keys; list benchmarks explicitly"
+ for b in ${BENCHMARKS//,/ }; do
+   case "${b}" in
+-    vsi5130|revsi999|vsti450|dsi|dev_twins) ;;
++    vsi5130|revsi999|vsti450|dsi|dev_twins|r0_dev) ;;
+     resti_clean) [ -n "${GCS_LINEAGE_EXCLUSIONS_URI}" ] || fatal "resti_clean needs GCS_LINEAGE_EXCLUSIONS_URI (fail-closed lineage)" ;;
+     hd_epic|egoexo4d_2ab) log "WARNING: ${b} needs ${b}.jsonl with gold under ${GCS_MANIFESTS_URI} and media under ${GCS_MEDIA_URI}" ;;
+     *) fatal "Unknown benchmark ${b}" ;;
+@@ -413,6 +414,7 @@
+ ARC_DIR="${STAGE_ROOT}/media_arc"
+ mkdir -p "${BENCH_DIR}" "${MEDIA_DIR}" "${ARC_DIR}"
+ for b in ${BENCHMARKS//,/ }; do
++  if [ "${b}" = "r0_dev" ]; then stage_verified "${GCS_R0DEV_URI%/}/manifests/r0_dev.jsonl" "${BENCH_DIR}"; continue; fi
+   stage_verified "${GCS_MANIFESTS_URI%/}/${b}.jsonl" "${BENCH_DIR}"
+ done
+ MEDIA_TARS=()
+@@ -430,6 +432,10 @@
+   stage_verified "${GCS_MEDIA_URI%/}/${t}" "${ARC_DIR}"
+   extract_archive "${ARC_DIR}/${t}" "${MEDIA_DIR}"
+ done
++if has_bench r0_dev; then
++  stage_verified "${GCS_R0DEV_URI%/}/media/r0_dev_frames.tar" "${ARC_DIR}"
++  extract_archive "${ARC_DIR}/r0_dev_frames.tar" "${MEDIA_DIR}"
++fi
+ if has_bench dsi; then
+   stage_verified "${GCS_DSI_VIDEOS_TAR}" "${ARC_DIR}"
+   extract_archive "${ARC_DIR}/$(basename "${GCS_DSI_VIDEOS_TAR}")" "${MEDIA_DIR}"

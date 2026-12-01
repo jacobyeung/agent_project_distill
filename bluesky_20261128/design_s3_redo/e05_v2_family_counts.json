@@ -1,0 +1,66 @@
+{
+ "source": "stage/debug_s3_qa_gap/e05/e05_v2_all_verified.jsonl (sha256 30e4063147336a18b53e3fa1fff5457f5fb4f06e7dd4d2996c4d5ad1d547ce96 = GCS sidecar)",
+ "dev_twins_scenes_file": "/scratch/jjyeung/repo_distill_push/spatial_v2/manifests/dev_twins_30_scenes.txt",
+ "n_rows_all": 5476,
+ "n_rows_on_dev_twins_scenes": 835,
+ "n_rows_stage3_kept": 4641,
+ "family_counts_all": {
+  "metric_distance": 1189,
+  "chiral_direction_toward": 561,
+  "relative_size_neighbor_guard": 611,
+  "camera_motion_forward": 421,
+  "camera_motion_reversed": 414,
+  "ego_polar_out_of_view_cam_k": 502,
+  "small_object_size_lt30cm": 180,
+  "multi_instance_disambig": 541,
+  "chiral_direction_away": 546,
+  "large_set_count_ge5": 511
+ },
+ "family_counts_on_dev_twins_scenes": {
+  "small_object_size_lt30cm": 32,
+  "chiral_direction_toward": 101,
+  "chiral_direction_away": 99,
+  "metric_distance": 171,
+  "relative_size_neighbor_guard": 86,
+  "ego_polar_out_of_view_cam_k": 77,
+  "large_set_count_ge5": 94,
+  "camera_motion_forward": 67,
+  "camera_motion_reversed": 60,
+  "multi_instance_disambig": 48
+ },
+ "family_counts_stage3_kept": {
+  "metric_distance": 1018,
+  "chiral_direction_toward": 460,
+  "relative_size_neighbor_guard": 525,
+  "camera_motion_forward": 354,
+  "camera_motion_reversed": 354,
+  "ego_polar_out_of_view_cam_k": 425,
+  "small_object_size_lt30cm": 148,
+  "multi_instance_disambig": 493,
+  "chiral_direction_away": 447,
+  "large_set_count_ge5": 417
+ },
+ "tail_filtered_families": [
+  "large_set_count_ge5",
+  "small_object_size_lt30cm"
+ ],
+ "tail_rows_stage3_kept": 565,
+ "retained_rows_stage3_after_replacing_tail_families": 4076,
+ "mean_family_size_stage3_kept": 464.1,
+ "datasets_all": {
+  "scannetpp": 2926,
+  "scannet": 1305,
+  "arkitscenes": 1245
+ },
+ "captures_all": 213,
+ "gt_ops_all": {
+  "surface_gap": 1189,
+  "ego_polar_quadrant": 1107,
+  "relative_size": 611,
+  "camera_motion": 835,
+  "ego_polar_cam_k": 502,
+  "obb_size": 180,
+  "surface_gap_disambig": 541,
+  "count_3d_instances": 511
+ }
+}
