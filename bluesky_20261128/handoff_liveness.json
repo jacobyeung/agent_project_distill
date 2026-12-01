@@ -1,11 +1,11 @@
 {
-  "written_utc": "2026-12-01T17:48Z",
-  "written_et": "2026-12-01 12:48 EST",
+  "written_utc": "2026-12-01T20:46Z",
+  "written_et": "2026-12-01 15:46 EST",
   "role": "distill_orch (Spatial-V2 v1.1 single-checkpoint distillation + VLA orchestrator; Claude Code session in /scratch/jjyeung/orch_home_distill on trinity-2-18; peer of the CVPR main orchestrator, not its lane)",
-  "checkpoint_kind": "Mid-session checkpoint (Checkpoint #72). The session stays alive. The chain actions listed under next_actions are decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). The user decisions under open_user_decisions have defaults that apply unless the author says otherwise.",
+  "checkpoint_kind": "Mid-session checkpoint (Checkpoint #73). The session stays alive. The chain actions listed under next_actions are decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). The user decisions under open_user_decisions have defaults that apply unless the author says otherwise.",
   "intent": "ONE single-checkpoint, end-to-end Spatial-V2 (Qwen3.5-9B backbone, no external perception at inference) that beats plain Qwen3.5-9B (B0/N0) and the naive spatial-QA fine-tune m544 (B1/N1) on six zero-tool spatial QA benchmarks, LIBERO-Spatial + LIBERO-Plus +Cam, and R2R-CE val_unseen closed-loop navigation. The first sealed checkpoint v1.1 missed the QA goal (results_banked_today); a redone Stage-2 and Stage-3 replaces it, and every fine-tune waits for the redone, sealed checkpoint.",
   "head": {
-    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #71 40d1a55; Checkpoint #72 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
+    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #72 bb4eaaa; Checkpoint #73 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
     "workspace": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/ (briefs, reports, logs, stage, watch)",
     "findings_ledger": "/data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md",
     "prior_handoff_doc": "/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/HANDOFF_DISTILL_ORCH_20261130_1521EST.md (its GCS asset list and campaign order still hold; its 'zero running workers' state does not)"
@@ -18,7 +18,7 @@
     "2026-12-01 about 06:50 PT (verbatim, answer to the question whether to continue navigation under a changed recipe or drop it from the claim set): 'Please keep exploring navigation.'"
   ],
   "orchestrator_rulings_today": [
-    "One 4-GPU job at a time is all Orchard gives this account on the non-preemptible partition (advanced / adv_4gpu_qos: gpu=4, node=1 per user). general allows one running and five submitted jobs per user, 1 GPU. preempt requeues and the navigation trainer cannot resume; CPU-only jobs and short 1-GPU jobs on preempt start within minutes. Order on the 4-GPU slot: the Stage-2 redo (job 178405, released) runs next, when N0_v4 ends; N1_v4 is held (ruling on navigation below).",
+    "One 4-GPU job at a time is all Orchard gives this account on the non-preemptible partition (advanced / adv_4gpu_qos: gpu=4, node=1 per user). general allows one running and five submitted jobs per user, 1 GPU. preempt requeues and the navigation trainer cannot resume; CPU-only jobs and short 1-GPU jobs on preempt start within minutes. The 4-GPU slot runs as a chain (next ruling).",
     "Baseline rule for the QA claim: the rebuilt Orchard environment does not reproduce banked B0 outputs exactly (vsti450 58.29 vs 58.20, 436/450 answers identical; revsi999 44.25 vs 44.59, 881/999 identical). Both baselines are re-run in the rebuilt environment, and the new model must beat the HIGHER of the banked and the rebuilt-environment reading on a benchmark to count as a win there.",
     "Tie margin for the QA comparison is 1.0 point: the B1 re-run with identical weights moved vsti450 by +0.82 and dsi by -0.68. The Stage-3 comparison reports paired flips and an exact McNemar test per benchmark.",
     "N1_v4 takes m544 from GCS through wrapper v3b only; the old N1_v4 brief is marked do-not-launch.",
@@ -29,14 +29,19 @@
     "The fine-tunes that depend on the checkpoint (Spatial-V2 navigation, LIBERO S2) wait for a redone, sealed checkpoint. One checkpoint for every claim. Job 178327 (navigation on the old v1.1) must NOT be released.",
     "Redo path Y: retrain Stage-2 on the rebuilt rows without the dev_twins scenes (s2_v12_lm, about 6 h), then Stage-3 on the new parent with the full r2 file (s3_v12b_cov, 1,000 steps, about 4.1 h). Reason: the campaign goal names six benchmarks including dev_twins, and only this path keeps it reportable (as held-out for QA only: geometry training still sees those rooms); the habits sit in Stage-2. The faster Stage-3-only path X is prepared as a script but not chosen.",
     "dev_twins is not reported for v1.1 or anything built on the Stage-2 parent 5529a5a3...: 835 of its 1,081 items are Stage-2 training rows.",
-    "A matched control (plain B0 fine-tuned on the same rebuilt rows) is part of the claim set; its trainer is not built yet.",
+    "The matched control B1' (the plain backbone fine-tuned on the same 7,289 rows, samples, frames, prompts, answers and schedule) is part of the claim set; it is built, smoke-passed and queued held (active_runs item 3; rule DD/B1PRIME_MATCHED_CONTROL_20261201.md, time-stamped 13:09 and 13:25 EST before any result).",
     "LIBERO comparisons use three passes per arm with three client seeds shared across arms, in the rebuilt environment, paired by episode and seed; banked single passes are history. A single pass per arm can only show gaps of about 6 points or more. The protocol is designed and reviewed before the LIBERO evaluation. LIBERO S2 training does not depend on the simulator and waits only for the sealed checkpoint.",
     "Gate v2.1 is the gate in force for the redone checkpoint (it replaces the sealing gate of section 5 of DESIGN_S3_REDO_V2_20261201.md). For a new bundle: `bash bluesky_20261128/stage/gate_v2/run_gate_jobs_v2_1.sh v12b_<sha8> <URI> <SHA> <partition>` (geometry and slot jobs), an R0-dev evaluation of the candidate as the feeder arms were run, then `bash bluesky_20261128/stage/gate_v2/gate_verdict_v2_1.sh v12b_<sha8> <SHA> <R0-dev eval GCS dir>`. Seal only on outcome 1. R0-dev is read once per candidate and nothing is tuned on it. No automatic abort on training loss.",
     "Navigation: no claim with the runs in hand; no further training under the v4 recipe; every closed-loop success number is reported beside the no-model walk-then-stop rule and uses the corrected-frame evaluator; nothing is tuned on unseen-environment data. The user ruled 2026-12-01 to keep exploring navigation.",
     "Order on the single `general` slot: navigation collection, then the exploration lane's probes, then the gate jobs for the candidate when it exists, then the LIBERO re-runs.",
     "The `preempt` partition has been full since about 10:30 EST; short GPU jobs go to `general`. CPU-only `preempt` jobs still start within a minute.",
     "The Gemini API returned 503 'high demand' all morning; cross-checks fall back to Codex `gpt-6.2-astra`.",
-    "A finished subagent with a large transcript is not resumed (the transcript rewrite lands on NFS); a fresh successor lane is started from its receipt."
+    "A finished subagent with a large transcript is not resumed (the transcript rewrite lands on NFS); a fresh successor lane is started from its receipt.",
+    "The 4-GPU slot runs as a chain: the next job is queued held and released when the job before it starts. Order tonight: Stage-3 redo, navigation on-policy fine-tune, then the matched control; the fourth turn goes to the LIBERO fine-tune on the sealed checkpoint if the gate passes, otherwise to the next navigation variant (X3, then X2).",
+    "Parity and blank-frame rules for navigation evaluation (made before any fine-tuned-policy result): the parity move-agreement bar is 0.92 with a 4-episode sample; in trace mode a blank frame ends that episode's trace (more than 5 such episodes, or a blank first frame, still abort).",
+    "A permission-system refusal of a lane's command is not routed around: one lane's move of a probe to general was refused ('Unsanctioned Communication'); the orchestrator did not run it and gave the user the two commands.",
+    "If the gate fails only on a direction-family floor while the habit checks and the +1.0 gain pass, the case goes to the user as a decision; the orchestrator does not seal over a failed floor.",
+    "Before any launch, check the time limit against steps times the measured seconds per step plus the export time (today's Stage-3 limit was copied from a 600-step run)."
   ],
   "results_banked_today": [
     {
@@ -178,60 +183,79 @@
       "item": "trinity-1-3 storage cleanup",
       "numbers": "33 paths removed through safe_remove_node_local.sh only; /scratch free 236 to 325 GB; /dev/shm used 179 to 54 GB. Four items are held for the user or the main CVPR orchestrator (see open_user_decisions).",
       "pointer": "bluesky_20261128/reports/receipt_space_trinity_1_3_20261201.md; records in /data3/jjyeung/orch_n13_20261026/orch_home_44_1123/SPACE_1124/"
+    },
+    {
+      "item": "Stage-2 redo ACCEPTED, Orchard job 178405 (s2_v12_lm): COMPLETED 0:0, 1,000 of 1,000 steps, 05:41:52; NOT evaluated and must not be (the gate reads the development set once, on the Stage-3 output)",
+      "numbers": "Bundle gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v12_lm/consolidated_bundle, weights_sha256 4311adb481b5d8b7a870ac8a79cd708b638565901e537c7fe4ff79234cf5c17e, 43,278,447,980 bytes, 72 of 72 FP32 GDN tensors, cold reload passed.",
+      "pointer": "bluesky_20261128/reports/receipt_orchard_s2_v12_lm.md"
+    },
+    {
+      "item": "Navigation on-policy collection complete (successor lane)",
+      "numbers": "150 of 150 episodes on 45 of the 56 training scenes, 22,387 states (71% more than 1 m off the demonstration path, 31% blocked-forward, 2% with a stop target); COLLECT_COMPLETE markers under gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_v5/onpolicy_collect/nav5_collect_s{0,1,2}/. Two harness failures on the way: a blank rendered frame aborted a job (collection code v5c now ends only that episode) and the frame-parity check's move-agreement bar of 0.97 sat on the healthy value (pooled 474 of 486 = 0.975; the defect it guards against measured 0.829).",
+      "pointer": "bluesky_20261128/reports/receipt_nav_v5_onpolicy_test.md, section 'Collection on general (successor lane)'"
+    },
+    {
+      "item": "Matched control B1' built, smoke passed, full run queued held",
+      "numbers": "The plain backbone fine-tuned on the same 7,289 rows with the same samples, frames, prompts, answers and schedule. Not matched: geometry modules and geometry training and the vision LoRA (favour Spatial-V2), the 25% image masking (favours the control). Smoke job 178599 passed on one GPU; the 4-rank path, the full trainable count and the 36 GB mid-run save are unproven until the full run starts. Measured full-run cost about 4.7 h on 4 GPUs (range 2.4 to 5.4). Comparison rule time-stamped 13:09 and 13:25 EST, before any result.",
+      "pointer": "bluesky_20261128/reports/receipt_b1prime_build.md, receipt_b1prime_smoke.md, receipt_b1prime_full_queue.md; rule /data2/jjyeung/agent_project_data/distill_design/B1PRIME_MATCHED_CONTROL_20261201.md"
+    },
+    {
+      "item": "Navigation exploration plan and reference for the step-1250 checkpoint with corrected frames",
+      "numbers": "56 of 84 held-out episodes: model 14 of 56, no-model walk rule 12 of 56, oracle 26 of 56. Ranked candidates: recovery data without a policy in the loop, a calibrated forward prior, a bounded history window for the stop head. Three 300-step fine-tunes built ahead (X1 no new data, X2 plus on-policy shards, X3 plus recovery shards). Recovery data collected on a Trinity CPU node (150 episodes, 22,500 states, 29% with a stop target; shards under gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/dart_collect/dart_t{0,1,2}/). One smoke bar (executed action equals the follower label on 60% of an episode's states) was missed by one of two episodes (0.573) because the design makes the agent wander inside the goal radius; the orchestrator restated the bar on pre-goal states at 15:45 EST, after seeing the result, and X3 may use the shards.",
+      "pointer": "/data2/jjyeung/agent_project_data/distill_design/NAV_EXPLORATION_PLAN_20261201.md (same as bluesky_20261128/reports/nav_exploration_plan.md); bluesky_20261128/reports/receipt_nav_explore_followup.md"
+    },
+    {
+      "item": "Trace jobs for tonight prepared (nav v5 trace evaluator)",
+      "numbers": "Evaluator tar nav_e2e_code_v5t2_trace.tar.zst sha256 e2ceca36ddbc8f2c3ad9bc3994987e2fae260e1aaa97384796856268c7e0994c with two changes ruled before any fine-tuned-policy result existed: parity move-agreement bar 0.92 with a 4-episode sample; in trace mode a blank frame ends that episode's trace (more than 5 such episodes, or a blank first frame, still abort). Read-out with the paired comparison against step 1250.",
+      "pointer": "bluesky_20261128/reports/receipt_nav_v5_trace_prep.md; runbook bluesky_20261128/stage/nav_v5_trace/RUNBOOK.md; read-out bluesky_20261128/stage/nav_v5_trace/readout_v5t.py"
     }
   ],
   "active_runs": [
     {
-      "name": "Stage-2 redo s2_v12_lm (a15_s2_v12; Stage-2 on e05_v3n_r2_s2_nodt.jsonl)",
-      "job": "Orchard 178405, advanced, 4 GPUs, 512G, 8 h limit, no requeue: RUNNING since 08:14 EST; step 777 of 1,000 at 12:44 EST (about 3.0 steps a minute); the start-up join line showed 7,289 QA rows as expected. Export expected about 14:20 EST. Its memory-accounting figure reads about 200 GiB with file cache included while process memory stays at 5.4 GiB (harmless, as last night). Output gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v12_lm; live logs gs://cmu-gpucloud-jjyeung/orchard_live_logs/s2_v12_lm.",
-      "watchdog": "pid 2254199 (bluesky_20261128/watch/s2_v12_lm_watch.sh); status file bluesky_20261128/logs/s2_v12_lm_watch_status.txt. Known quirk: the watchdog's ssh uses a 20-second connect timeout and the tunnel to Orchard takes about 20 seconds to open, so polls with ssh_rc=255 and an 'ssh orchard failed twice' alarm are NOT job failures; step, loss and memory come from the GCS live log.",
-      "health_check": "grep -a -v ALARM /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/s2_v12_lm_watch_status.txt | tail -1; ps -p 2254199",
-      "next_action_on_completion": "On export: verify the bundle as bluesky_20261128/reports/receipt_orchard_s2_v11_full1000.md shows; fill the two placeholders of bluesky_20261128/stage/s2_v12_prep/submit_s3_v12b_cov.sh (new bundle URI and the weights_sha256 from its dtype_manifest.json); self-checking dry run; submit Stage-3 run s3_v12b_cov (1,000 steps, about 4.1 h); watchdog. On failure: diagnose from live logs and sacct; no automatic resubmission."
-    },
-    {
-      "name": "Navigation on-policy collection (nav v5), three 1-GPU shard jobs",
-      "job": "Session lane nav_v5_collect_general (Opus high; dies with the session) runs the collection on general. Shard 0: first job 178510 FAILED at 12:31 EST after 37 minutes at episode 47 of its shard (exit 7:0, 'eval worker w0 exited rc=1'); the lane resubmitted shard 0 as 178549 (pending on general). Shard 1: 178511, RUNNING since 12:34 EST on orchard-community-3 (8 episodes done at 12:47). Shard 2: 178529, pending on general (its preempt twin 178484 is gone from the queue). The cause of the shard-0 failure is in the lane's hands and not yet reported to the orchestrator: read the lane's append to bluesky_20261128/reports/receipt_nav_v5_onpolicy_test.md (heading 'Collection on general (successor lane)') and the failed job's log before trusting a partial shard. Expected completion of all three shards: about 15:00 EST if no further failure. Done when three COLLECT_COMPLETE markers exist on GCS (the receipt gives the prefixes); the held fine-tune 178487 requires all three.",
-      "watchdog": "watch file bluesky_20261128/logs/nav_v5/collect_general_watch_status.txt (wrote WATCH_EXIT failure at 12:31 for the first shard-0 job; the lane is still running and re-arming)",
-      "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5/collect_general_watch_status.txt; squeue for 178549, 178511, 178529 on Orchard",
-      "next_action_on_completion": "Read the shard-0 failure cause (receipt append and failed job log) before releasing the fine-tune; verify the three markers, then release 178487 (item 3) when the 4-GPU slot is free. Restart recipe: the lane's rules are 'cancel a pending preempt shard and prove with sacct that it never ran before submitting its general twin; at most five jobs submitted on general'."
+      "name": "Stage-3 redo s3_v12b_cov (job name a15_s3_final)",
+      "job": "Orchard 178629, advanced, 4 GPUs: RUNNING since 13:59:50 EST; step 280 of 1,000 at 15:41 EST; start-up verified (parent hash 4311adb4... checked by the job, 7,289 QA rows, 0 rejected, replay fraction 0.25, base vision frozen); the design's early-loss check passed. TIME-LIMIT RISK: the limit is 6 hours (Slurm ends the job at 19:59:50 EST; a request to raise it was refused); at 18.2 s a step training ends about 19:15 EST and the export takes about 8 minutes, so the margin is about 36 minutes; break-even is 21.0 s a step. If killed, NOTHING survives (no saves during training, no resume, no export-only mode): bluesky_20261128/reports/receipt_s3_v12b_timelimit_guard.md.",
+      "watchdog": "Watchdog pid 2761248, status file bluesky_20261128/logs/s3_v12b_cov_watch_status.txt. Projection monitor pid 2855990, file bluesky_20261128/logs/s3_v12b_cov_projection.txt (lines start MARGIN_OK, MARGIN_TIGHT or MARGIN_GONE).",
+      "health_check": "tail -2 bluesky_20261128/logs/s3_v12b_cov_projection.txt; grep -a -v ALARM bluesky_20261128/logs/s3_v12b_cov_watch_status.txt | tail -1; ps -p 2761248,2855990",
+      "next_action_on_completion": "Fallback: if two readings in a row show the last step after about 19:52 EST: scontrol hold 178487; when 178629 leaves the queue run bash bluesky_20261128/stage/s3_v12b_timelimit/salvage_check_gcs.sh s3_v12b_cov 178629 and then bash bluesky_20261128/stage/s3_v12b_timelimit/submit_once_r2.sh (a rerun with an 8-hour limit, run id s3_v12b_cov_r2; a different checkpoint, read once by the gate as a new candidate). Normal export: the commands in bluesky_20261128/stage/s3_v12b_launch/AFTER_EXPORT.md (verify the bundle, the development-set evaluation, the gate's geometry and slot jobs with general as the partition, the verdict script). Before submitting gate jobs check that fewer than 3 of our jobs are on general, because a rejected submission uses one of the two attempts a check is allowed."
     },
     {
       "name": "Navigation 300-step fine-tune (a15_nav5_t300)",
-      "job": "Orchard 178487, advanced, 4 GPUs: HELD. Release it only when all three COLLECT_COMPLETE markers exist AND the 4-GPU slot is free (after the Stage-3 redo, about 18:30 EST or later); released earlier it stops at staging.",
-      "watchdog": "none yet; arm one at release",
+      "job": "Orchard 178487, advanced, 4 GPUs: RELEASED at 15:09 EST; pending behind 178629 on the one-job-per-user limit; starts when Stage-3 ends; about 3.1 h.",
+      "watchdog": "none yet; arm one when it starts",
       "health_check": "squeue / sacct for 178487 on Orchard; TRAIN_COMPLETE marker on its GCS output",
-      "next_action_on_completion": "After it writes TRAIN_COMPLETE: submit bluesky_20261128/logs/nav_v5/nav5_trace_t300_p{0,1,2}/submit.sh (timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < <script>), then bluesky_20261128/stage/nav_v5/readout/nav_v5_readout.py --trace <the three episodes.jsonl files>, and judge against bluesky_20261128/logs/nav_v5/pass_criteria.txt and against the paired step-1250 baseline on the same 84 episodes."
+      "next_action_on_completion": "When it writes TRAIN_COMPLETE: bash bluesky_20261128/stage/nav_v5_trace/gate.sh, then bash bluesky_20261128/stage/nav_v5_trace/go.sh nav5t_t300_p{0,1,2}_gen submit (the general variants; _pre for preempt), then the read-out per bluesky_20261128/stage/nav_v5_trace/RUNBOOK.md, judged against bluesky_20261128/logs/nav_v5/pass_criteria.txt and the paired step-1250 reference."
     },
     {
-      "name": "Navigation exploration lane nav_explore_1201 (session lane, Opus max; dies with the session)",
-      "job": "Brief bluesky_20261128/briefs/brief_nav_explore_1201.md; plan and results bluesky_20261128/reports/nav_exploration_plan.md (first version 11:20 EST; Codex cross-check bluesky_20261128/reports/review_nav_exploration_astra.md); files under bluesky_20261128/stage/nav_explore/ and bluesky_20261128/logs/nav_explore/; its two GPU probes 178480 and 178500 are still pending on preempt. It ranks the other candidate fixes (why the instruction is ignored, removing the distance-walked shortcut, recovery data without a policy in the loop, data scale) and produces the 84-episode step-1250 reference with corrected frames.",
+      "name": "Matched control B1' full run",
+      "job": "Orchard 178638, advanced, 4 GPUs, 10 h limit: HELD. Release with scontrol release 178638 when 178487 has STARTED, so it follows on the slot (unless the gate verdict or the navigation result changes the order).",
+      "watchdog": "pid 2788387, status file bluesky_20261128/logs/b1prime/full_watch_status.txt; its first 30 minutes must show the trainable count 8,953,803,264 and the 4-rank check.",
+      "health_check": "ps -p 2788387; tail -2 bluesky_20261128/logs/b1prime/full_watch_status.txt; squeue / sacct for 178638",
+      "next_action_on_completion": "After its export: the evaluation commands in bluesky_20261128/reports/receipt_b1prime_full_queue.md (development-set evaluation first, then benchmarks, per the comparison rule)."
+    },
+    {
+      "name": "Navigation follow-up lane nav_explore_followup (session lane, Opus high; dies with the session)",
+      "job": "Finishes the 84-episode reference (job 178633, preempt, pending), reads the head probe (job 178634, preempt, pending), keeps X1 to X3 submittable; an Orchard smoke of the recovery-data collector (178662, general) is pending and drops itself if it cannot end by 18:10 EST.",
       "watchdog": "none; the lane dies with the session",
-      "health_check": "read bluesky_20261128/reports/nav_exploration_plan.md; squeue for 178480, 178500",
-      "next_action_on_completion": "Act on its ranking per next_actions item 4. Restart recipe: start a new lane from the brief and tell it to continue from the plan file."
+      "health_check": "read bluesky_20261128/reports/receipt_nav_explore_followup.md; squeue for 178633, 178634, 178662",
+      "next_action_on_completion": "Act on its results per next_actions item 5. Restart recipe: brief the successor from that receipt's open items."
     },
     {
-      "name": "LIBERO full baseline re-runs, B0 and B1",
-      "job": "Orchard 178265 (B0) and 178266 (B1), general, 1 GPU: the feeder released them at 10:12 EST and the orchestrator HELD them again at 11:14 EST so the single general slot goes to the navigation collection first. Banked: B0 87.20% LIBERO-Spatial / 83.24% camera-shift; B1 85.00% / 53.46%. Still held by the orchestrator; they count toward the five-submitted limit on general, which is why the exploration lane can submit only one probe there at a time.",
-      "watchdog": "pid 1857998 -> bluesky_20261128/logs/libero_env_parity_b0_v3_watch_status.txt; pid 1857997 -> bluesky_20261128/logs/libero_env_parity_b1_v3_watch_status.txt (both on trinity-2-18)",
-      "health_check": "tail -2 of each status file; ps -p 1857998,1857997. Submit record: bluesky_20261128/logs/libero_env_parity_submit.txt",
-      "next_action_on_completion": "Release after the navigation collection and the exploration lane's probes, unless the gate needs the slot. Results land under gs://cmu-gpucloud-jjyeung/vla_libero/eval_env_parity_20261130/{b0,b1}/eval/; compare with bluesky_20261128/logs/libero_env_parity/compare.py; these single passes are history under the three-pass protocol."
-    },
-    {
-      "name": "N1_v4 and the old Spatial-V2 navigation run, both HELD",
-      "job": "Orchard 178246 (N1_v4, advanced, 4 GPUs, 14 h limit) and 178327 (a15_nav2_v4 on the OLD checkpoint v1.1): HELD. Never release: no further training under the v4 recipe.",
+      "name": "N1_v4 178246 and the old Spatial-V2 navigation job 178327, both HELD",
+      "job": "Orchard 178246 (N1_v4, advanced, 4 GPUs, 14 h limit) and 178327 (a15_nav2_v4 on the OLD checkpoint v1.1): HELD. Never release: no training under the v4 recipe.",
       "watchdog": "pid 1837793 (178246; script bluesky_20261128/watch/nav_n1_v4_full2500_watchdog.py; status file bluesky_20261128/logs/nav_n1_v4_full2500_watch_status.txt) and pid 1945985 (178327; status file bluesky_20261128/logs/nav_s2_v11_v4_full2500_w125_watch_status.txt), both on trinity-2-18",
       "health_check": "ps -p 1837793,1945985; tail -2 of each status file",
       "next_action_on_completion": "Cancel both once a new navigation recipe is decided. Briefs: bluesky_20261128/briefs/brief_orchard_nav_n1_v4_full2500_gcs_m544.md and brief_orchard_nav_s2_full2500.md."
     }
   ],
   "next_actions": [
-    "1. Stage-2 redo export (about 14:20 EST): the steps in active_runs item 1.",
-    "2. Navigation collection complete: read the shard-0 failure cause before releasing the fine-tune; verify the three markers; wait for the 4-GPU slot.",
-    "3. Stage-3 redo export (about 18:40 EST): release 178487 if the collection is complete; run gate v2.1 on the candidate (R0-dev evaluation, geometry, slot; general if preempt is still full); seal only on outcome 1; then the six-benchmark evaluation once, scored as bluesky_20261128/reports/receipt_orchard_eval_s3_v11_6bench.md was, with dev_twins labelled held-out for QA only.",
-    "4. Navigation fine-tune done: trace, read-out, verdict against the pass criteria; on a pass, plan the retraining of all three navigation arms under the new recipe (about 21 GPU-hours); on a fail, the exploration lane's next experiment.",
-    "5. After the seal: the LIBERO fine-tune on the sealed checkpoint; LIBERO evaluation under a three-pass protocol still to be designed and reviewed; the matched-control trainer.",
-    "6. trinity-1-3: act on the user's or the main orchestrator's answers to the four held items; two notes to the main orchestrator are unanswered (/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/INBOX_TO_CVPR_ORCH_20261201T1425Z_trinity_1_3_space.md and ..._20261201T1535Z_trinity_1_3_space_followup.md).",
-    "7. Git: commit and push after each completed unit; never commit bluesky_20261128/logs/orchard_restore_20261130/stage1.sh.with_secret_DO_NOT_SHARE; apply bluesky_20261128/stage/r0dev_eval/r0dev_vs_159e269e.diff and bluesky_20261128/stage/nav_v5/nav_v5b_vs_repo.diff to the repository as their own commits."
+    "1. Watch the Stage-3 margin; on export run AFTER_EXPORT.md (active_runs item 1); seal only on gate outcome 1; then the six-benchmark evaluation once.",
+    "2. When 178487 starts: release 178638. When 178487 ends: traces and read-out (active_runs item 2).",
+    "3. When the gate verdict is in: decide the fourth turn on the 4-GPU slot (LIBERO fine-tune on the sealed checkpoint if the gate passes, otherwise X3, then X2).",
+    "4. B1' export (overnight): its development-set evaluation first, then benchmarks, per the comparison rule.",
+    "5. Navigation follow-up lane's results; X3 and X2 as the slot allows.",
+    "6. Design and review the three-pass LIBERO protocol; resubmit the LIBERO baselines under it.",
+    "7. trinity-1-3 held items; two notes to the main orchestrator are still unanswered (/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/INBOX_TO_CVPR_ORCH_20261201T1425Z_trinity_1_3_space.md and ..._20261201T1535Z_trinity_1_3_space_followup.md).",
+    "8. Git: commit and push after each completed unit; never commit bluesky_20261128/logs/orchard_restore_20261130/stage1.sh.with_secret_DO_NOT_SHARE; apply bluesky_20261128/stage/r0dev_eval/r0dev_vs_159e269e.diff and bluesky_20261128/stage/nav_v5/nav_v5b_vs_repo.diff to the repository as their own commits."
   ],
   "external_untouched_orchard_jobs": [
     {
@@ -246,8 +270,8 @@
   ],
   "survives_vs_dies_inventory": {
     "survives_session_close": [
-      "Orchard jobs: 178405 (Stage-2 redo, running), 178549, 178511, 178529 (navigation collection shards), 178487, 178246, 178327, 178265, 178266 (held), 178480, 178500 (exploration jobs, pending).",
-      "The watchdogs on trinity-2-18 (pids 1837793, 1857998, 1857997, 1945985, 2254199, 2474529, and the collection watchdog named in the lane receipt of bluesky_20261128/logs/nav_v5/collect_general_watch_status.txt) and their status files.",
+      "Orchard jobs: 178629 (Stage-3 redo, running), 178487 (pending), 178638, 178246, 178327 (held), 178633, 178634 (preempt, pending), 178662 (general, pending).",
+      "The watchdogs and monitors on trinity-2-18 (pids 2761248, 2855990, 2788387, 1837793, 1945985, 2474529, and the follow-up lane's own) and their status files.",
       "Everything on GCS (gs://cmu-gpucloud-jjyeung/), the distill repo on GitHub, the workspace on /scratch/jjyeung/orch_home_distill (7-day cleaner applies to untouched files), the design records on /data2."
     ],
     "dies_with_session_needs_rearm": [
@@ -256,12 +280,12 @@
         "resume_cmd": "bash /home/jjyeung/agent_project/agent/scripts/queue_watcher.sh (run in background)"
       },
       {
-        "item": "Orchestrator background loop on the Stage-2 redo status file (the feeder-file loop is gone with the feeder)",
-        "resume_cmd": "Re-create one background loop on the status file: exit when the file contains WATCH_EXIT, or has not changed for 15 minutes."
+        "item": "The orchestrator's background loops: the Stage-3 step-940 and exit watcher, and the margin watcher on the projection file",
+        "resume_cmd": "Re-create one background loop per file: exit when the status file contains WATCH_EXIT, or has not changed for 15 minutes; for the projection file act on MARGIN_GONE per active_runs item 1."
       },
       {
-        "item": "The two session lanes nav_v5_collect_general and nav_explore_1201 (active_runs items 2 and 4)",
-        "resume_cmd": "Restart recipes in those items."
+        "item": "The session lane nav_explore_followup (active_runs item 4)",
+        "resume_cmd": "Restart recipe in that item."
       }
     ]
   },
@@ -270,7 +294,7 @@
     "note": "lanemsg lanes registered today (spatial_v2_v11/audit_n1_v4_m544_wrapper, reaudit_n1_v4_m544_wrapper_v2, diffread_n1_v4_m544_wrapper_v3) all finished, as did the LIBERO diagnosis lane. `lanemsg lanes --all` times out at its 10 s scan (4,752 entries); set LANEMSG_SCAN_TIMEOUT_S higher if a listing is needed."
   },
   "round_registry": {
-    "latest_github_checkpoint": "#72 (ships this manifest); #71 = 40d1a55; #70 = 4b915e3; #69 = 1bcc7f3; #68b = d69e97b; #67 = f6bc78c",
+    "latest_github_checkpoint": "#73 (ships this manifest); #72 = bb4eaaa; #71 = 40d1a55; #70 = 4b915e3; #69 = 1bcc7f3; #68b = d69e97b; #67 = f6bc78c",
     "gcs_verified_code_tars": {
       "stage2": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst (f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6); do not re-upload while navigation runs are pending: the nav launcher downloads it unpinned",
       "stage3_and_eval": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst (159e269e)",
@@ -289,10 +313,10 @@
     },
     {
       "topic": "Gate amendment v2.1",
-      "status": "In force unless the user objects before the first candidate reading (about 18:40 EST)"
+      "status": "In force unless the user objects before the first candidate reading (about 19:25 EST)"
     },
     {
-      "topic": "Claim against B1: beating B1 on vsi5130 is probably out of reach with clean data (its lead comes from VSI-template data at about six times the dose); the matched control (plain B0 fine-tuned on the same rebuilt rows) is not built; default build later today R0-dev readings (2026-12-01): B1 50.5 macro against v1.1 44.7 and B0 44.4.",
+      "topic": "Claim against B1: beating B1 on vsi5130 is probably out of reach with clean data (its lead comes from VSI-template data at about six times the dose); the matched control B1' is built and queued (active_runs item 3); R0-dev readings (2026-12-01): B1 50.5 macro against v1.1 44.7 and B0 44.4.",
       "status": "OPEN, default applies"
     },
     {
@@ -306,6 +330,14 @@
     {
       "topic": "Deletion rows await the user in /home/jjyeung/agent_project/agent/PENDING_USER_COMMANDS.md",
       "status": "OPEN, author runs them"
+    },
+    {
+      "topic": "Matched control: a second arm with a matched vision LoRA would isolate the architecture; no default taken; the one matched control and the higher-learning-rate variant run otherwise.",
+      "status": "OPEN, no default taken"
+    },
+    {
+      "topic": "The refused general submission of probe 178633: the user has the two commands; it otherwise runs on preempt this evening.",
+      "status": "OPEN, default applies"
     }
   ],
   "do_not_redo": [
@@ -315,7 +347,8 @@
     "The vsti450 / revsi999 parity run (177964).",
     "Stage-2 run 177941, Stage-3 run 178221, the B0 same-environment re-run 178011 and the B1 same-environment re-run 178017 (all completed and banked above).",
     "The G3 gate script (not run; see orchestrator_rulings_today).",
-    "N0_v4 full 2,500-step run 177944 (completed and banked above)."
+    "N0_v4 full 2,500-step run 177944 (completed and banked above).",
+    "Stage-2 redo 178405 (completed, accepted, not to be evaluated), the navigation on-policy collection (complete), the B1' build and smoke (178599, passed)."
   ],
   "session_notes": [
     "Step rate from one-minute samples is noise (the live log reaches GCS once a minute): compute rates over at least 100 steps. Stage-2 really runs at about 19-20 s/step, not the brief's 14.7.",
@@ -342,5 +375,6 @@
     "Use `ssh -o BatchMode=yes -o ConnectTimeout=45` under `timeout 90` for Orchard; 20 seconds is too short.",
     "The Orchard general partition counts held jobs toward the five-submitted limit.",
     "The project memory directory records the user's navigation ruling (navigation-keep-exploring-20261201.md)."
-  ]
+  ],
+  "active_runs_removed_since_last_manifest": "Stage-2 redo 178405 (done), the navigation collection lane (done), the two LIBERO re-run jobs 178265 and 178266 (CANCELLED by the orchestrator at 13:58 EST while held, never started, to free submission slots on general; resubmit under the three-pass LIBERO protocol with /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/libero_env_parity/orchard_submit_parity_v3.sh (the v3r2 parity code; watchdog template watch_parity_v3.sh beside it))."
 }

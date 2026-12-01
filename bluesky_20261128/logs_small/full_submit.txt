@@ -1,0 +1,22 @@
+SUBMITTED 178638 job=full run=b1prime_v1_full_lr2e-6 out=gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/full_lr2e-6 live=gs://cmu-gpucloud-jjyeung/orchard_live_logs/b1prime_v1/full_lr2e-6 at 2026-12-01T19:13:13Z
+submit time: 2026-12-01 14:13:13 EST (scontrol SubmitTime=2026-12-01T14:13:13)
+state after submit: 178638 advanced a15_b1p_full PENDING 0:00 (JobHeldUser); scontrol JobState=PENDING Reason=JobHeldUser Priority=0
+command: timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'HOLD=1 B1P_JOB=full MODE=submit bash -s' < stage/b1prime/submit_b1prime.sh
+dry run: bash stage/b1prime/selfcheck_dry.sh full HOLD=1 -> SELFCHECK_PASS job=full HOLD=1 (stage/b1prime/dryruns/dry_full_HOLD=1.out)
+
+settings:
+  partition=advanced qos=adv_4gpu_qos account=mt01 (default) nodes=1 ntasks=1 gpus-per-node=4 cpus-per-task=32 mem=512G time=10:00:00 no-requeue hold
+  RUN_ID=b1prime_v1_full_lr2e-6  LM_LR=default (2e-6 both phases; not the 1e-5 variant)  NGPUS=4  RESUME_PHASE1_URI=none
+  GCS_OUT_URI=gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/full_lr2e-6   (empty at submission: "matched no objects")
+  GCS_LIVE_LOG_URI=gs://cmu-gpucloud-jjyeung/orchard_live_logs/b1prime_v1/full_lr2e-6 -> job_178638.log
+  code tar  gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/code/b1prime_code_v2.tar.zst sha256=aacd3089fc1e2769f702eb30dc22ea314ddd36b1696c9ff3987cf1bdffe51532 (the smoke's)
+  S3 code   gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst sha256=159e269ea92bfb5940f50d97210cb3a9f966d334e0dfffce0a9dd7912324ef0b
+  schedule pins 10927ee780d42922b18b925adf7e94f3086f0b11a99d7f0a788929b676a9d4a9,edaab34a2ea88c0be1dd7092cd64f8fd1eb68b3efa627d64b7751a797e3f3e56
+  rows (pinned in job_body.sh inside the code tar) e05_v3n_r2_s2_nodt.jsonl rows=7289 sha256=42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792
+  expected trainable 8953803264 (trainer raises on mismatch)
+
+sbatch line (scontrol SubmitLine, wrap abbreviated):
+sbatch --parsable --job-name=a15_b1p_full --partition=advanced --qos=adv_4gpu_qos --nodes=1 --ntasks=1 --gpus-per-node=4 --cpus-per-task=32 --mem=512G --time=10:00:00 --no-requeue --hold --output=/tmp/a15_b1p_full_%j.out --error=/tmp/a15_b1p_full_%j.err --export=ALL --wrap <1328-byte base64 bootstrap>
+
+release (orchestrator only): timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'scontrol release 178638'
+watchdog: watch/b1prime_full_watch.sh pid 2788387, status logs/b1prime/full_watch_status.txt, live-log copy logs/b1prime/live_178638.log

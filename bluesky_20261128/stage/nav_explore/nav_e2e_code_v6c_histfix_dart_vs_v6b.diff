@@ -1,0 +1,84 @@
+diff -ruN code_v6/work_nav_e2e_vla/eval_nav_closed_loop.py code_v6c/work_nav_e2e_vla/eval_nav_closed_loop.py
+--- code_v6/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 10:45:16.584097561 -0500
++++ code_v6c/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 14:15:00.498209303 -0500
+@@ -682,6 +682,7 @@
+ 
+ 
+ BLANK_STREAK_LIMIT = 3  # consecutive all-black step frames that abort the run (a reset frame aborts at once)
++COLLECT_BLANK_END_MAX_EPISODES = 5  # nav_v5c collection: more episodes than this ending on a blank frame = broken renderer
+ 
+ 
+ def _rgb_is_blank(rgb: object) -> bool:
+@@ -953,6 +954,7 @@
+     all_total_step_ms: List[float] = []
+     action_counts = {name: 0 for name in ACTION_NAMES}
+     blank_frames_seen = 0
++    collect_blank_end_eps: List[str] = []  # nav_v5c: collection episodes ended on an all-black frame
+ 
+     # Group by scene to avoid repeated GLB reloads while keeping deterministic episode_id order per scene
+     by_scene: Dict[str, List[object]] = {}
+@@ -1046,6 +1048,7 @@
+                     blank_frames_seen += 1
+                     raise _blank_frame_error(ep, 0, 1, habitat_gpu_mode)
+                 blank_streak = 0
++                blank_end_step = None
+                 start_pos = env.position.copy()
+                 start_heading = float(env.heading)
+                 client.reset(ep.episode_id, ep.instruction)
+@@ -1147,10 +1150,16 @@
+ 
+                     pos_before = env.position.copy()
+                     rgb = env.step(act_name)
++                    blank_end = False
+                     if _rgb_is_blank(rgb):
+                         blank_frames_seen += 1
+                         blank_streak += 1
+-                        if blank_streak >= BLANK_STREAK_LIMIT:
++                        if collect:
++                            # nav_v5c (collection only): the policy's own walk can reach a navmesh spot that sees no
++                            # scene geometry (all-black frame). End the episode after this action: the blank frame is
++                            # never stored and never shown to the policy. Too many such episodes = broken renderer.
++                            blank_end = True
++                        elif blank_streak >= BLANK_STREAK_LIMIT:
+                             raise _blank_frame_error(ep, step_i + 1, blank_streak, habitat_gpu_mode)
+                     else:
+                         blank_streak = 0
+@@ -1175,6 +1184,15 @@
+ 
+                     if act_id == 0:
+                         break
++                    if blank_end:
++                        blank_end_step = step_i + 1
++                        collect_blank_end_eps.append(str(ep.episode_id))
++                        if len(collect_blank_end_eps) > COLLECT_BLANK_END_MAX_EPISODES:
++                            raise RuntimeError(
++                                f"{len(collect_blank_end_eps)} collection episodes ended on an all-black frame "
++                                f"({collect_blank_end_eps}); the renderer is broken (habitat_gpu_mode={habitat_gpu_mode!r})"
++                            )
++                        break
+ 
+                 m = vln_metrics(
+                     path=env.positions,
+@@ -1227,6 +1245,8 @@
+                 row["v5_actions"] = v5_actions
+                 row["v5_blocked_forward"] = v5_blocked
+                 row["frame_pipeline"] = frame_pipeline
++                if collect:
++                    row["v5c_blank_frame_end_step"] = blank_end_step
+                 if rec is not None:
+                     shard_rec = rec.save(Path(collect_onpolicy_dir))
+                     onpolicy_records.append(shard_rec)
+@@ -1253,9 +1273,11 @@
+                                   if navx_dart_eps <= 0.0 else
+                                   f"nav_v6 DART: follower action with perturbation bursts at eps={navx_dart_eps} (1-4 turns one way, "
+                                   f"then 0-4 forwards), wander around/past the goal after the follower's STOP; policy ignored"),
+-                "episode_end": (f"after max_steps={int(max_steps)} policy actions (STOP suppressed, no early end)"
++                "episode_end": (f"after max_steps={int(max_steps)} policy actions (STOP suppressed)"
+                                 if navx_dart_eps <= 0.0 else
+-                                f"after max_steps={int(max_steps)} actions or {navx_dart_postgoal} post-goal steps"),
++                                f"after max_steps={int(max_steps)} actions or {navx_dart_postgoal} post-goal steps")
++                               + ", or right after the action whose resulting frame is all black (nav_v5c; blank frame not stored)",
++                "blank_frame_end_episodes": list(collect_blank_end_eps),
+                 "navx_dart_eps": float(navx_dart_eps),
+                 "episode_ids": [str(ep.episode_id) for ep in ordered_eps],
+                 "scenes_used": sorted({str(ep.scene) for ep in ordered_eps}),

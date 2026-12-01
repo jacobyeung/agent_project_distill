@@ -1,0 +1,12 @@
+diff -ruN code_v6c/work_nav_e2e_vla/nav_v5_onpolicy.py code_v6d/work_nav_e2e_vla/nav_v5_onpolicy.py
+--- code_v6c/work_nav_e2e_vla/nav_v5_onpolicy.py	2026-12-01 10:14:08.000000000 -0500
++++ code_v6d/work_nav_e2e_vla/nav_v5_onpolicy.py	2026-12-01 14:45:47.791417263 -0500
+@@ -65,7 +65,7 @@
+ # PSNR 44.9 dB, and the old native path C at 0.094 / 0.547, 0.829, 29.9 dB; the bars sit between the two.
+ PARITY_MAX_ABS_DSTOP_LOGIT_MEDIAN = 0.03
+ PARITY_MAX_ABS_DSTOP_LOGIT_P90 = 0.15
+-PARITY_MIN_MOVE_AGREEMENT = 0.97
++PARITY_MIN_MOVE_AGREEMENT = 0.92  # nav_v5d orchestrator ruling 2026-12-01: healthy pooled 283/291 = 0.9725, native 0.829
+ PARITY_MAX_ABS_DREM_MEDIAN_M = 0.15
+ PARITY_MIN_PSNR_MEDIAN_DB = 38.0
+ PARITY_MAX_POS_ERR_M = 0.01

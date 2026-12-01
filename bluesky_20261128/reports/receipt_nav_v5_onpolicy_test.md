@@ -77,3 +77,42 @@ Collected data numbers (episodes, states, off-path states, blocked-forward state
 - Release 178487 only after all three `COLLECT_COMPLETE` objects exist (released earlier, it stops at staging).
 - Trace after `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v5test_onpolicy_s17_k300/TRAIN_COMPLETE`: submit `logs/nav_v5/nav5_trace_t300_p{0,1,2}/submit.sh` the same way (each dry-run checked; at most 3 queued).
 - Read-out: download each trace's `episodes.jsonl`, then `python -B stage/nav_v5/readout/nav_v5_readout.py --trace p0/episodes.jsonl p1/episodes.jsonl p2/episodes.jsonl [--baseline <step-1250 corrected traces>] --json logs/nav_v5/readout.json`; criteria in `logs/nav_v5/pass_criteria.txt`.
+
+## Collection on general (successor lane)
+Lane `spatial_v2_v11/nav_v5_collect_general`, trinity-2-18, 2026-12-01 11:15-14:55 ET. All three shards hold `COLLECT_COMPLETE` (written 13:45, 13:11 and 14:52 ET).
+
+**Preempt jobs cancelled while pending** (sacct `CANCELLED`, elapsed 00:00:00, start None, GCS prefix empty): 178481 (11:15 ET), 178482 (11:16), 178484 (11:54). **General twins** (`logs/nav_v5/nav5_collect_s<k>_general*/`): the only change from the preempt scripts is `-p general -q general_qos` (QoS name confirmed from 178431), plus the tar and parity-sample changes listed below. Job list: `logs/nav_v5/jobs_general.txt`. Watchdogs: `logs/nav_v5/watch_collect_general{,_v2,_v3}.sh`, status `logs/nav_v5/collect_general_watch_status.txt`.
+
+| shard (slice) | job | tar | start-end ET | result | parity: frames, move agree, PSNR dB, \|d stop\| med/p90, \|d rem\| m, pose m |
+|---|---|---|---|---|---|
+| s0 (0:50) | 178510 | v5 | 11:53-12:31 | FAILED at episode 47: blank-frame guard (3 all-black frames, ep 1470, SN83YJsR3w2, steps 118-120) | 79, 0.9873, 44.94, 0.0156/0.0625, 0.045, 0.000 (pass) |
+| s0 | 178549 | v5c | 13:12-13:45 | COMPLETE, 50 ep, 7417 states | 79, 0.9873, 44.94, 0.0156/0.0625, 0.045, 0.000 (pass) |
+| s1 (50:100) | 178511 | v5 | 12:34-13:11 | COMPLETE, 50 ep, 7500 states; 0 blank frames seen | 106, 0.9717, 43.71, 0.0156/0.0879, 0.045, 0.000 (pass) |
+| s2 (100:150) | 178529 | v5 | never ran | cancelled while pending at the orchestrator's request (12:49) | - |
+| s2 | 178565 | v5c | 14:04-14:11 | FAILED at start: parity, move agreement only | 106, 0.9623 < 0.97, 44.2, 0.0156/0.061, 0.045, 0.000 |
+| s2 | 178645 | v5c, `PARITY_EPISODES=4` | 14:18-14:52 | COMPLETE, 50 ep, 7470 states | 195 (eps 5007, 6993, 8361, 1440), 0.9795, 44.77, 0.0156/0.0586, 0.034, 0.000 (pass) |
+
+All collection jobs verified bundle step 1250, weights sha256 `7bf83fe6...f0cb`, corrected frame pipeline `train_512_pil_bilinear_jpeg90`.
+
+**v5c tar** (`gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_v5/code/nav_e2e_code_v5c_onpolicy.tar.zst`, sha256 `99fc8c5fdf4d549dcecd22a895df35793015699ba7113a82cccbb04561e6ebe4`; diff `stage/nav_v5/nav_v5c_vs_v5.diff`, one file): in collection mode only, an all-black frame after an action ends the episode right after that action; the blank frame is never stored or shown to the policy; more than 5 such episodes per job raise. Reason and tests: `logs/nav_v5/nav5_collect_s0_general_v5c/CHANGE_NOTE.txt` (`stage/nav_v5/tests/test_collect_blank_v5c.py` and `test_collect_pipeline.py` pass on trinity-2-28). Cross-check: Gemini Neon read-only `VERDICT: OK` (`stage/nav_v5/codex_v5c/neon_final.md`); Codex gpt-6.2-astra high, read-only, after its usage limit reset at 15:07 ET (`stage/nav_v5/codex_v5c/final.md`): `VERDICT: ISSUES`, one issue. It confirms alignment, unchanged evaluation and no 150-state assumption. The issue: the v5b dataset (`nav_dataset.py:533`) rejects an episode whose states are all masked, which a blank-ended episode of 1 state with a follower failure at reset could produce. This does not occur in the collected data: follower failures are 0 in every shard and every state is a training state. No change made. Episodes ended on a blank frame: s0 2 (9678 at 99 states, 1470 at 118), s1 0 (v5 tar, no blank frame seen), s2 1 (9807 at 120). Choice change: "Episode end: exactly 150 policy actions" now has this exception for 3 of 150 episodes.
+
+**Parity sample for s2**: `PARITY_EPISODES=4` (`logs/nav_v5/nav5_collect_s2_general_v5c_p4/CHANGE_NOTE.txt`); thresholds unchanged (178645 passed at 0.97). A v5d tar with the move-agreement bar at 0.92 (orchestrator ruling) is built, uploaded and dry-run checked but was not needed and not submitted: `nav_e2e_code_v5d_onpolicy.tar.zst`, sha256 `9aa3c5912ef23087c3a67f36bbf45ee97ad792b3b8614fccd9629e7d419562ab`, diff `stage/nav_v5/nav_v5d_vs_v5c.diff`, job `logs/nav_v5/nav5_collect_s2_general_v5d_p4/`.
+
+**Collected data** (`logs/nav_v5/collect_verify/verify_collection.py`, output `logs/nav_v5/collect_verify/verify_output.txt`; DONE hashes verified, 50 npz per shard on GCS, union = the 150 manifest episodes, no duplicate):
+| | s0 | s1 | s2 | total |
+|---|---|---|---|---|
+| episodes | 50 | 50 | 50 | 150 |
+| states (= training states; follower failures 0) | 7417 | 7500 | 7470 | 22387 |
+| scenes (all within the 56 training scenes) | 18 | 14 | 15 | 45 |
+| off the demonstration path > 1 m | 5184 | 5153 | 5561 | 15898 (71.0%) |
+| off the demonstration path > 3 m | 3316 | 3244 | 3538 | 10098 (45.1%) |
+| blocked-forward states | 2127 | 2835 | 1947 | 6909 (30.9%) |
+| STOP-target states | 158 | 106 | 188 | 452 (2.02%) |
+| follower STOP labels | 60 | 47 | 71 | 178 (0.80%) |
+| policy move = follower label | 1682 | 1414 | 1815 | 4911 (21.9%) |
+
+Scenes: 17DRP5sb8fy 1pXnuDYAj8r 29hnd4uzFmX 2n8kARJN3HM 5LpN3gDmAk7 759xd9YjKW5 82sE5b5pLXE 8WUmhLawc2A B6ByNegPMKs D7N2EKCX4Sj E9uDoFAP3SH EDJbREhghzL JeFG25nYj2p JmbYfDe2QKZ PX4nDJXEHrG Pm6F8kyY3z2 S9hNv5qa7GM SN83YJsR3w2 ULsKaCPVFJR Uxmj2M2itWa V2XKFyX4ASd Vvot9Ly1tCj VzqfbhrpDEA ZMojNkEp431 aayBHfsNo7d ac26ZMwG7aT b8cTxDM8gDG cV4RVeZvu5T e9zR4mvMWw7 gTV8FGcVJC9 i5noydFURQK jh4fc5c5qoQ kEZ7cmS4wCh mJXqzFtmKg4 pRbA3pwrgk9 qoiz87JEwZ2 r1Q1Z4BcV1o r47D5H71a5s rPc6DW4iMge s8pcmisQ38h sKLMLpTHeUy sT4fr6TAbpF uNb9QFRL6hY ur6pFq6Qu1A vyrNrziPKCB (45, as the manifest's 45).
+
+**Fine-tune 178487**: the condition it checks at staging now holds: `COLLECT_COMPLETE` exists under all three `ONPOLICY_SHARDS_GCS` prefixes, the union is the 150 manifest episodes with no duplicate, follower failures 0 of 22387 (< 5%). The s0 and s2 prefixes also hold `failed_logs_j178510/` and `failed_logs_j178565/`, which staging does not read. 178487 was not touched.
+
+**Parity knobs for later jobs**: sample size = launcher env `PARITY_EPISODES` (default 2; passed as `--parity-episodes`, CLI default 2). The move-agreement bar is the code constant `PARITY_MIN_MOVE_AGREEMENT = 0.97` in `work_nav_e2e_vla/nav_v5_onpolicy.py` line 68 (no environment variable; the other bars are the constants beside it); 0.92 needs a tar with that line changed (v5d shows the one-line change on the v5c tree; the trace jobs use the v5b tree).

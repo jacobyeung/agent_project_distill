@@ -1,0 +1,2835 @@
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/build_onpolicy_v5_manifest.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/build_onpolicy_v5_manifest.py	2026-12-01 09:54:20.000000000 -0500
+@@ -0,0 +1,82 @@
++"""Build the frozen on-policy collection manifest (nav_v5): 150 TRAINING episodes from the 56 training scenes.
++
++Population: `train_10pct_s0` (r2rce_g4_split_manifest.json) minus every episode in the 5 held-out `train_cal_dev`
++scenes = the 998 episodes / 56 scenes the v4 policy was trained on. Selection: sort by
++sha256("nav_v5_onpolicy|<episode_id>") and keep the first N (a fixed hash rule over episode ids only; no outcome,
++score or evaluation data is read). Output order: by (scene, int(episode_id)), so contiguous slices load few scenes.
++
++Usage: python build_onpolicy_v5_manifest.py --g4-manifest manifests/r2rce_g4_split_manifest.json \
++         --raw-train <navrun_inputs>/refs/r2r_vlnce/R2R_VLNCE_v1-3/train/train.json.gz --out manifests/... [--n 150]
++"""
++from __future__ import annotations
++
++import argparse
++import gzip
++import hashlib
++import json
++from pathlib import Path
++
++from nav_v5_onpolicy import (
++    COLLECT_SPLIT_KEY,
++    COLLECT_SPLIT_ROLE,
++    TRAIN56_SCENES,
++    TRAIN_CAL_DEV_SCENES,
++    ordered_ids_sha256,
++)
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--g4-manifest", type=Path, required=True)
++    ap.add_argument("--raw-train", type=Path, required=True)
++    ap.add_argument("--out", type=Path, required=True)
++    ap.add_argument("--n", type=int, default=150)
++    args = ap.parse_args()
++    g4_bytes = args.g4_manifest.read_bytes()
++    g4 = json.loads(g4_bytes)
++    parent = g4["splits"]["train_10pct_s0"]
++    raw = json.loads(gzip.open(args.raw_train, "rt", encoding="utf-8").read())
++    by_id = {str(e["episode_id"]): e for e in raw["episodes"]}
++
++    def scene(eid: str) -> str:
++        return Path(str(by_id[eid]["scene_id"])).stem
++
++    pop = [str(e) for e in parent["episode_ids"] if scene(str(e)) not in TRAIN_CAL_DEV_SCENES]
++    pop_scenes = sorted({scene(e) for e in pop})
++    if tuple(pop_scenes) != tuple(sorted(TRAIN56_SCENES)):
++        raise SystemExit(f"population scenes != TRAIN56_SCENES: {sorted(set(pop_scenes) ^ set(TRAIN56_SCENES))}")
++    ranked = sorted(pop, key=lambda e: hashlib.sha256(f"nav_v5_onpolicy|{e}".encode()).hexdigest())
++    chosen = sorted(ranked[: args.n], key=lambda e: (scene(e), int(e)))
++    scenes = sorted({scene(e) for e in chosen})
++    out = {
++        "schema": "r2rce_split_manifest_v1",
++        "created_by": "build_onpolicy_v5_manifest.py (lane spatial_v2_v11/nav_v5_onpolicy_test)",
++        "sources": {"g4_manifest_sha256": hashlib.sha256(g4_bytes).hexdigest(),
++                    "raw_train_sha256": hashlib.sha256(args.raw_train.read_bytes()).hexdigest()},
++        "splits": {
++            COLLECT_SPLIT_KEY: {
++                "role": COLLECT_SPLIT_ROLE,
++                "raw_split": "train",
++                "parent_split_key": "train_10pct_s0",
++                "population": "train_10pct_s0 minus the 5 train_cal_dev scenes (998 episodes, 56 scenes)",
++                "population_episodes": len(pop),
++                "selection_rule": "first N by sha256('nav_v5_onpolicy|<episode_id>'), then ordered by (scene, int(id))",
++                "excluded_scenes": list(TRAIN_CAL_DEV_SCENES),
++                "episodes": len(chosen),
++                "episode_ids": chosen,
++                "episode_scenes": {e: scene(e) for e in chosen},
++                "scenes": len(scenes),
++                "scene_ids": scenes,
++                "ordered_id_sha256": ordered_ids_sha256(chosen),
++            }
++        },
++    }
++    args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
++    sha = hashlib.sha256(args.out.read_bytes()).hexdigest()
++    Path(str(args.out) + ".sha256").write_text(f"{sha}  {args.out.name}\n", encoding="utf-8")
++    print(json.dumps({"n": len(chosen), "scenes": len(scenes), "population": len(pop),
++                      "ordered_id_sha256": out["splits"][COLLECT_SPLIT_KEY]["ordered_id_sha256"], "sha256": sha}))
++
++
++if __name__ == "__main__":
++    main()
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-11-30 10:32:57.293814986 -0500
++++ work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 14:15:00.498209303 -0500
+@@ -85,6 +85,7 @@
+ 
+ from nav_dataset import ACTION_NAMES, DEFAULT_SPLIT_MANIFEST as _NAV_DATASET_SPLIT_MANIFEST  # noqa: E402
+ from nav_dataset import compute_causal_proprio  # noqa: E402
++import nav_v5_onpolicy as v5  # noqa: E402  (nav_v5: corrected frames, parity check, on-policy collector, no-model rule)
+ 
+ # Prefer the manifest shipped next to this file (portable code tar) over the absolute trinity path.
+ _LOCAL_SPLIT_MANIFEST = WORK_DIR / "manifests" / "r2rce_g4_split_manifest.json"
+@@ -110,6 +111,7 @@
+     "val_unseen_full": "val_unseen",
+     "train_10pct_s0": "train",
+     "train_cal_dev": "train",
++    v5.COLLECT_SPLIT_KEY: "train",  # nav_v5 on-policy collection only (56 training scenes); never a plain evaluation
+ }
+ 
+ METRIC_KEYS_VLN = ("NE", "SR", "SPL", "OSR", "TL", "nDTW", "SDTW")
+@@ -680,6 +682,7 @@
+ 
+ 
+ BLANK_STREAK_LIMIT = 3  # consecutive all-black step frames that abort the run (a reset frame aborts at once)
++COLLECT_BLANK_END_MAX_EPISODES = 5  # nav_v5c collection: more episodes than this ending on a blank frame = broken renderer
+ 
+ 
+ def _rgb_is_blank(rgb: object) -> bool:
+@@ -756,6 +759,7 @@
+ 
+ def selected_manifest_episode_ids(manifest: dict, split_key: str, max_episodes: int = 0) -> List[str]:
+     ep_ids = [str(eid) for eid in manifest["splits"][split_key]["episode_ids"]]
++    ep_ids = v5.apply_episode_slice(ep_ids, split_key)  # nav_v5: NAV_EPISODE_SLICE (train_cal_dev / collection only)
+     if max_episodes > 0:
+         ep_ids = ep_ids[:max_episodes]
+     return ep_ids
+@@ -857,8 +861,42 @@
+     stop_rem_dist_m: Optional[float] = None,
+     stop_decision_mode: Optional[str] = None,
+     trace_stop_curve: bool = False,
++    frame_pipeline: str = v5.FRAME_PIPELINE_TRAIN,
++    collect_onpolicy_dir: Optional[Path] = None,
++    parity_shard_dir: Optional[Path] = None,
++    parity_episodes: int = 2,
+ ) -> dict:
+     sharded = worker_idx is not None
++    collect = collect_onpolicy_dir is not None
++    # nav_v6 (lane nav_explore_1201): NAVX_DART_EPS > 0 turns the collector into a policy-free DART-style collector
++    # (Laskey et al. 2017): the shortest-path follower drives, with probability eps a perturbation burst starts (1-4 turn
++    # steps one way, then 0-4 forward steps), and once the follower says STOP the agent wanders around / past the goal
++    # for at most NAVX_DART_POSTGOAL steps before the episode ends. Labels are unchanged (follower action at each visited
++    # state, geodesic STOP / remaining-distance targets), so the shards use the v5 on-policy schema as is.
++    navx_dart_eps = float(os.environ.get("NAVX_DART_EPS", "0") or 0.0)
++    navx_dart_postgoal = int(os.environ.get("NAVX_DART_POSTGOAL", "25") or 25)
++    if navx_dart_eps < 0.0 or navx_dart_eps > 1.0:
++        raise ValueError("NAVX_DART_EPS must be in [0, 1]")
++    if navx_dart_eps > 0.0 and not collect:
++        raise ValueError("NAVX_DART_EPS is a collection-only option")
++    render_px = v5.render_px_for(frame_pipeline, image_size)  # raises on an unknown pipeline
++    if collect or split_key == v5.COLLECT_SPLIT_KEY:
++        # Fail closed BEFORE any simulator / policy start-up: collection runs only on the frozen collection split (56
++        # training scenes), greedy, STOP suppressed, training-pipeline frames; that split is never evaluated plainly.
++        if not collect or split_key != v5.COLLECT_SPLIT_KEY:
++            raise ValueError(f"on-policy collection needs --collect-onpolicy-dir AND --split-key {v5.COLLECT_SPLIT_KEY}")
++        if trace_stop_curve or float(temperature) != 0.0 or int(min_stop_steps) != 0:
++            raise ValueError("on-policy collection needs --temperature 0, --min-stop-steps 0 and no --trace-stop-curve")
++        if frame_pipeline != v5.FRAME_PIPELINE_TRAIN:
++            raise ValueError("on-policy collection needs the training frame pipeline")
++        if parity_shard_dir is None:
++            raise ValueError("on-policy collection needs the parity check (--parity-shard-dir)")
++        if int(num_workers) != 1:
++            raise ValueError("on-policy collection writes one shard index per job: --num-workers 1 only")
++        v5.assert_collect_manifest_allowed(
++            json.loads(Path(split_manifest_path).read_text(encoding="utf-8")), split_key,
++            json.loads((WORK_DIR / "manifests" / "r2rce_g4_split_manifest.json").read_text(encoding="utf-8")),
++        )
+     if stop_decision_mode is not None and stop_decision_mode not in STOP_DECISION_MODES:
+         raise ValueError(f"stop_decision_mode must be one of {STOP_DECISION_MODES}, got {stop_decision_mode!r}")
+     if trace_stop_curve:
+@@ -891,6 +929,10 @@
+             raise ValueError(f"--trace-stop-curve is only allowed on raw_split={TRACE_RAW_SPLIT!r}")
+         assert_trace_scenes_allowed([ep.scene for ep in episodes], "loaded episodes")
+         assert_trace_episode_ids_allowed([str(ep.episode_id) for ep in episodes], "loaded episodes")
++    if collect:
++        v5.assert_collect_episodes_allowed(episodes)
++        if {str(ep.episode_id) for ep in episodes} & set(TRAIN_CAL_DEV_EPISODE_IDS):
++            raise ValueError("on-policy collection refuses train_cal_dev episodes")
+     out_dir.mkdir(parents=True, exist_ok=True)
+     selected_ids = selected_manifest_episode_ids(manifest, split_key, max_episodes)
+     if [str(ep.episode_id) for ep in episodes] != selected_ids:
+@@ -912,6 +954,7 @@
+     all_total_step_ms: List[float] = []
+     action_counts = {name: 0 for name in ACTION_NAMES}
+     blank_frames_seen = 0
++    collect_blank_end_eps: List[str] = []  # nav_v5c: collection episodes ended on an all-black frame
+ 
+     # Group by scene to avoid repeated GLB reloads while keeping deterministic episode_id order per scene
+     by_scene: Dict[str, List[object]] = {}
+@@ -920,7 +963,27 @@
+     ordered_eps = [ep for sc in sorted(by_scene.keys()) for ep in by_scene[sc]]
+ 
+     t_eval_start = time.time()
++    parity_result: Optional[dict] = None
++    parity_eps: List[object] = []
++    parity_index: Optional[dict] = None
++    onpolicy_records: List[dict] = []
+     try:
++        if parity_shard_dir is not None:
++            # nav_v5 parity check, training side first (one model on the GPU at a time). Uses the job's own first
++            # episodes that exist in the training shards (their scenes are in this job's asset tar).
++            if not collect and split_key != "train_cal_dev":
++                raise ValueError("the parity check runs on train_cal_dev or collection jobs only (training-scene assets)")
++            parity_index = json.loads((Path(parity_shard_dir) / "index.json").read_text(encoding="utf-8"))
++            pick = v5.pick_parity_episodes(parity_index, [str(ep.episode_id) for ep in ordered_eps], parity_episodes,
++                                           max_steps=max_steps)
++            if len(pick) < max(1, int(parity_episodes)):
++                raise RuntimeError(f"parity check: only {len(pick)} of the job's episodes are in the training shards")
++            parity_eps = [ep for ep in ordered_eps if str(ep.episode_id) in set(pick)]
++            v5.run_parity_trainside(
++                str(spatial_v2_bundle or bundle_dir), worker_python, worker_pythonpath, worker_cuda_visible_devices,
++                Path(parity_shard_dir), [str(ep.episode_id) for ep in parity_eps],
++                sorted({str(ep.scene) for ep in parity_eps}), out_dir / f"{prefix}parity_train.jsonl",
++            )
+         client = PolicyIPCClient(
+             bundle_dir=bundle_dir,
+             shm_path=shm_path,
+@@ -938,7 +1001,7 @@
+             stop_threshold=stop_threshold,
+             stop_rem_dist_m=stop_rem_dist_m,
+             stop_decision_mode=stop_decision_mode,
+-            suppress_stop=bool(trace_stop_curve),
++            suppress_stop=bool(trace_stop_curve or collect),
+         )
+         if ready_marker_file is not None:
+             ready_marker_file.parent.mkdir(parents=True, exist_ok=True)
+@@ -956,10 +1019,26 @@
+                 + "\n",
+             )
+ 
+-        cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
++        # nav_v5: the default frame pipeline renders at the training shards' 512 px and feeds the policy the training
++        # read path's frames (PIL bilinear to image_size + JPEG q90 + decode); `native` = the pre-v5 256 px render.
++        cfg = Config(render=True, rgb_px=render_px, hfov_deg=hfov_deg, step_cap=max_steps)
+         env = Environment(config=cfg)
+         if habitat_gpu_device_id is not None:  # None = navrun default; -1 = Magnum default EGL device
+             env.hs = _HabitatGpuProxy(env.hs, int(habitat_gpu_device_id))
++        if frame_pipeline == v5.FRAME_PIPELINE_TRAIN:
++            env = v5.TrainFramePipelineEnv(env, image_size)
++        if parity_shard_dir is not None:
++            ev_path = out_dir / f"{prefix}parity_eval.jsonl"
++            v5.run_parity_evalside(env, client, parity_eps, Path(parity_shard_dir), parity_index or {},
++                                   compute_causal_proprio, ev_path)
++            parity_result = v5.compare_parity(out_dir / f"{prefix}parity_train.jsonl", ev_path)
++            parity_result["episode_ids"] = [str(ep.episode_id) for ep in parity_eps]
++            parity_result["frame_pipeline"] = frame_pipeline
++            _atomic_write_text(out_dir / f"{prefix}parity_check.json", json.dumps(parity_result, indent=1) + "\n")
++            print("[parity] " + json.dumps(parity_result), flush=True)
++            if not parity_result["pass"]:
++                raise RuntimeError(f"PARITY_CHECK_FAILED (fail-closed): {parity_result.get('failed') or parity_result.get('reason')}")
++        follower = None
+ 
+         with episodes_jsonl.open("w", encoding="utf-8") as jf:
+             for idx, ep in enumerate(ordered_eps, start=1):
+@@ -969,6 +1048,7 @@
+                     blank_frames_seen += 1
+                     raise _blank_frame_error(ep, 0, 1, habitat_gpu_mode)
+                 blank_streak = 0
++                blank_end_step = None
+                 start_pos = env.position.copy()
+                 start_heading = float(env.heading)
+                 client.reset(ep.episode_id, ep.instruction)
+@@ -985,12 +1065,28 @@
+                 ep_polar_r_m: List[float] = []
+                 ep_rem_pred_m: List[float] = []
+                 ep_trace: List[list] = []
++                v5_trace: List[list] = []  # nav_v5: [step, p_stop, pred_rem, goal distance, path walked] every mode
++                v5_actions: List[int] = []
++                v5_blocked: List[int] = []
++                rec = v5.OnPolicyRecorder(ep, v5.V4_STOP_RADIUS_M) if collect else None
++                if collect:
++                    follower = v5.make_follower(env)
++                # nav_v6 DART state (inert unless NAVX_DART_EPS > 0): per-episode deterministic RNG from the episode id
++                dart_rng = np.random.default_rng(int(hashlib.sha256(f"navx_dart|{ep.episode_id}".encode()).hexdigest()[:12], 16))
++                dart_burst: List[int] = []
++                dart_postgoal = 0
++                fol_now: Optional[int] = None
+ 
+                 for step_i in range(max_steps):
+                     t_step_total = time.perf_counter()
+                     cur_pos = env.position.copy()
+                     cur_heading = float(env.heading)
+                     proprio = compute_causal_proprio(start_pos, start_heading, cur_pos, cur_heading, prev_act)
++                    if rec is not None:
++                        # Label of THIS state (the frame the policy is about to see): geodesic distance and the
++                        # follower's action, both computed before the policy acts and never shown to the policy.
++                        fol_now = v5.follower_action_id(follower, ep.goal)
++                        rec.add_state(env.last_jpeg, cur_pos, cur_heading, proprio, distances[step_i], fol_now)
+ 
+                     resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=temperature)
+                     act_probs = resp.get("action_probs")
+@@ -1003,6 +1099,15 @@
+                     if rem_pred is not None:
+                         ep_rem_pred_m.append(float(rem_pred))
+                     act_id = int(resp["action_id"])
++                    sp_v5 = resp.get("stop_prob")
++                    v5_trace.append([
++                        int(step_i), None if sp_v5 is None else float(sp_v5), None if rem_pred is None else float(rem_pred),
++                        float(distances[step_i]),
++                        float(np.linalg.norm(np.diff(np.asarray(env.positions, dtype=np.float64), axis=0), axis=1).sum())
++                        if len(env.positions) > 1 else 0.0,
++                    ])
++                    if collect and act_id == 0:  # STOP suppressed during collection (the worker suppresses it too)
++                        act_id = 1 + int(np.argmax(resp["action_logits"][1:]))
+                     if trace_stop_curve:
+                         # Metric-only per-step record (never seen by the policy); STOP is suppressed (tau = inf)
+                         sp_raw = resp.get("stop_prob")
+@@ -1018,6 +1123,23 @@
+                         # Optional diagnostic guard (default 0 = pure greedy policy)
+                         logits = resp["action_logits"]
+                         act_id = 1 + int(np.argmax(logits[1:]))
++                    if collect and navx_dart_eps > 0.0:
++                        # nav_v6 DART: the executed action ignores the policy (its outputs are kept as diagnostics)
++                        if dart_burst:
++                            act_id = dart_burst.pop(0)
++                        elif fol_now in (1, 2, 3):
++                            if float(dart_rng.random()) < navx_dart_eps:
++                                turn = 2 if float(dart_rng.random()) < 0.5 else 3
++                                dart_burst = [turn] * int(dart_rng.integers(1, 5)) + [1] * int(dart_rng.integers(0, 5))
++                                act_id = dart_burst.pop(0)
++                            else:
++                                act_id = int(fol_now)
++                        else:  # follower says STOP (within its goal radius) or failed: wander around / past the goal
++                            dart_postgoal += 1
++                            if dart_postgoal > navx_dart_postgoal:
++                                act_id = 0  # ends the episode; the STOP label of this state is the follower's
++                            else:
++                                act_id = 1 if float(dart_rng.random()) < 0.6 else int(dart_rng.integers(2, 4))
+ 
+                     act_name = ACTION_NAMES[act_id]
+                     action_counts[act_name] += 1
+@@ -1028,19 +1150,30 @@
+ 
+                     pos_before = env.position.copy()
+                     rgb = env.step(act_name)
++                    blank_end = False
+                     if _rgb_is_blank(rgb):
+                         blank_frames_seen += 1
+                         blank_streak += 1
+-                        if blank_streak >= BLANK_STREAK_LIMIT:
++                        if collect:
++                            # nav_v5c (collection only): the policy's own walk can reach a navmesh spot that sees no
++                            # scene geometry (all-black frame). End the episode after this action: the blank frame is
++                            # never stored and never shown to the policy. Too many such episodes = broken renderer.
++                            blank_end = True
++                        elif blank_streak >= BLANK_STREAK_LIMIT:
+                             raise _blank_frame_error(ep, step_i + 1, blank_streak, habitat_gpu_mode)
+                     else:
+                         blank_streak = 0
+                     pos_after = env.position.copy()
+                     step_disp = float(np.linalg.norm(pos_after - pos_before))
++                    blocked_now = bool(act_id == 1 and step_disp < v5.BLOCKED_FORWARD_DISP_M)
+                     if act_id == 1:
+                         forward_steps += 1
+                         if step_disp < 0.125:
+                             collisions += 1
++                    v5_actions.append(int(act_id))
++                    v5_blocked.append(int(blocked_now))
++                    if rec is not None:
++                        rec.add_action(act_id, resp.get("stop_prob"), rem_pred, blocked_now)
+ 
+                     # Metric-only distance query AFTER action execution (never seen by policy)
+                     distances.append(float(env.distance()))
+@@ -1051,6 +1184,15 @@
+ 
+                     if act_id == 0:
+                         break
++                    if blank_end:
++                        blank_end_step = step_i + 1
++                        collect_blank_end_eps.append(str(ep.episode_id))
++                        if len(collect_blank_end_eps) > COLLECT_BLANK_END_MAX_EPISODES:
++                            raise RuntimeError(
++                                f"{len(collect_blank_end_eps)} collection episodes ended on an all-black frame "
++                                f"({collect_blank_end_eps}); the renderer is broken (habitat_gpu_mode={habitat_gpu_mode!r})"
++                            )
++                        break
+ 
+                 m = vln_metrics(
+                     path=env.positions,
+@@ -1097,6 +1239,18 @@
+                     row["stop_trace_fields"] = list(STOP_TRACE_FIELDS)
+                     row["stop_trace_shortest_m"] = float(shortest)
+                     row["stop_trace"] = ep_trace
++                elif split_key in ("train_cal_dev", v5.COLLECT_SPLIT_KEY):
++                    row["v5_trace"] = v5_trace  # per-step signals are kept on training-scene splits only
++                row["v5_walk_rule"] = v5.walk_rule_episode(v5_trace, bool(env.stopped))
++                row["v5_actions"] = v5_actions
++                row["v5_blocked_forward"] = v5_blocked
++                row["frame_pipeline"] = frame_pipeline
++                if collect:
++                    row["v5c_blank_frame_end_step"] = blank_end_step
++                if rec is not None:
++                    shard_rec = rec.save(Path(collect_onpolicy_dir))
++                    onpolicy_records.append(shard_rec)
++                    row["onpolicy"] = shard_rec
+                 if sharded:
+                     row["worker_idx"] = int(worker_idx)
+                 episode_rows.append(row)
+@@ -1110,6 +1264,26 @@
+                     f"p50={row['p50_policy_ms']}ms",
+                     flush=True,
+                 )
++        if collect:
++            v5.write_onpolicy_index(Path(collect_onpolicy_dir), onpolicy_records, {
++                "split_key": split_key, "split_manifest_sha256": hashlib.sha256(split_manifest_path.read_bytes()).hexdigest(),
++                "bundle_dir": str(spatial_v2_bundle or bundle_dir), "max_steps": int(max_steps), "image_size": int(image_size),
++                "stop_radius_m": v5.V4_STOP_RADIUS_M, "follower_goal_radius_m": v5.FOLLOWER_GOAL_RADIUS_M,
++                "action_choice": ("policy's own greedy action (move argmax; STOP suppressed); follower action = label only"
++                                  if navx_dart_eps <= 0.0 else
++                                  f"nav_v6 DART: follower action with perturbation bursts at eps={navx_dart_eps} (1-4 turns one way, "
++                                  f"then 0-4 forwards), wander around/past the goal after the follower's STOP; policy ignored"),
++                "episode_end": (f"after max_steps={int(max_steps)} policy actions (STOP suppressed)"
++                                if navx_dart_eps <= 0.0 else
++                                f"after max_steps={int(max_steps)} actions or {navx_dart_postgoal} post-goal steps")
++                               + ", or right after the action whose resulting frame is all black (nav_v5c; blank frame not stored)",
++                "blank_frame_end_episodes": list(collect_blank_end_eps),
++                "navx_dart_eps": float(navx_dart_eps),
++                "episode_ids": [str(ep.episode_id) for ep in ordered_eps],
++                "scenes_used": sorted({str(ep.scene) for ep in ordered_eps}),
++                "parity_check": parity_result,
++                "worker_ready": client.ready_info if client is not None else None,
++            })
+     finally:
+         interrupted = isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt))
+         if env is not None:
+@@ -1136,6 +1310,10 @@
+         "stop_rem_dist_m_override": None if stop_rem_dist_m is None else float(stop_rem_dist_m),
+         "stop_decision_mode_override": stop_decision_mode,
+         "trace_stop_curve": bool(trace_stop_curve),
++        "frame_pipeline": frame_pipeline,
++        "render_px": int(render_px),
++        "collect_onpolicy": bool(collect),
++        "parity_check": parity_result,
+         "raw_split": resolve_raw_split(manifest, split_key),
+         "navrun_root": str(Path(navrun_paths.ROOT)),
+         "navrun_inputs": str(Path(navrun_paths.INPUTS)),
+@@ -1186,6 +1364,7 @@
+     if trace_stop_curve:
+         summary["stop_calibration_curve"] = compute_stop_calibration_curve(episode_rows)
+         summary["trace_population"] = trace_population_info([str(r["episode_id"]) for r in episode_rows])
++    summary["no_model_rule"] = v5.no_model_walk_rule(episode_rows)
+     (out_dir / "eval_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+     (out_dir / "EVAL_COMPLETE").write_text("ok\n", encoding="utf-8")
+     print("[EVAL_COMPLETE] " + json.dumps(summary, indent=2), flush=True)
+@@ -1202,6 +1381,7 @@
+     "stop_rem_dist_m_override",
+     "stop_decision_mode_override",
+     "trace_stop_curve",
++    "frame_pipeline",
+     # renderer provenance: pooling shards rendered on different EGL backends / numba stub states is invalid
+     "habitat_gpu_mode",
+     "libgl_always_software",
+@@ -1333,7 +1513,8 @@
+     if trace_stop_curve:
+         assert_trace_allowed(manifest, split_key)
+     want_ordered = manifest["splits"][split_key].get("ordered_id_sha256")
+-    if max_episodes <= 0 and want_ordered and ordered_id_sha256(expected_ids) != want_ordered:
++    if max_episodes <= 0 and not os.environ.get("NAV_EPISODE_SLICE", "").strip() and want_ordered \
++            and ordered_id_sha256(expected_ids) != want_ordered:
+         raise RuntimeError(f"Manifest {split_key} ordered_id_sha256 mismatch")
+ 
+     problems: List[str] = []
+@@ -1448,6 +1629,10 @@
+     if traced_meta:
+         summary["stop_calibration_curve"] = compute_stop_calibration_curve(merged)
+         summary["trace_population"] = trace_population_info([str(r["episode_id"]) for r in merged])
++    # nav_v5: every success number is reported beside the no-model "walk the median training path length" rule.
++    summary["no_model_rule"] = v5.no_model_walk_rule(merged)
++    summary["frame_pipeline"] = worker_meta[0].get("frame_pipeline")
++    summary["parity_checks"] = [m.get("parity_check") for m in worker_meta]
+     eval_meta = {
+         "merged_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+         "num_workers": int(num_workers),
+@@ -1559,6 +1744,13 @@
+         help=f"Calibration only (split role {CALIBRATION_SPLIT_ROLE}): suppress STOP, trace per-step p_stop / "
+         "pred_rem_dist_m / goal distance / path length, and compute the exact offline SR(tau)/SPL(tau) curve",
+     )
++    ap.add_argument("--frame-pipeline", type=str, default=v5.FRAME_PIPELINE_TRAIN, choices=list(v5.FRAME_PIPELINES),
++                    help="nav_v5 default: 512 px render + training resize/JPEG; 'native' = pre-v5 frames (reproduction only)")
++    ap.add_argument("--collect-onpolicy-dir", type=Path, default=None,
++                    help=f"nav_v5 on-policy collection into this shard dir (split {v5.COLLECT_SPLIT_KEY} only)")
++    ap.add_argument("--parity-shard-dir", type=Path, default=None,
++                    help="training shard dir: run the frame-path parity check first (fails closed)")
++    ap.add_argument("--parity-episodes", type=int, default=2)
+     args = ap.parse_args(argv)
+     if args.habitat_gpu_device_id is not None and args.habitat_gpu_device_id < -1:
+         ap.error(f"--habitat-gpu-device-id must be >= -1, got {args.habitat_gpu_device_id}")
+@@ -1615,6 +1807,10 @@
+         stop_rem_dist_m=args.stop_rem_dist_m,
+         stop_decision_mode=args.stop_decision_mode,
+         trace_stop_curve=args.trace_stop_curve,
++        frame_pipeline=args.frame_pipeline,
++        collect_onpolicy_dir=args.collect_onpolicy_dir,
++        parity_shard_dir=args.parity_shard_dir,
++        parity_episodes=args.parity_episodes,
+     )
+ 
+ 
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/manifests/r2rce_train_onpolicy_v5_manifest.json	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/manifests/r2rce_train_onpolicy_v5_manifest.json	2026-12-01 10:01:39.000000000 -0500
+@@ -0,0 +1,379 @@
++{
++ "schema": "r2rce_split_manifest_v1",
++ "created_by": "build_onpolicy_v5_manifest.py (lane spatial_v2_v11/nav_v5_onpolicy_test)",
++ "sources": {
++  "g4_manifest_sha256": "f164d97d2d1fc50310c67536c82b37b6b40793cbed18095bdab603b7fc0b9dd9",
++  "raw_train_sha256": "f411066b53f96d1241c045fd05a6a9e01b484c2ed9369f5b6f41806969056a34"
++ },
++ "splits": {
++  "train_onpolicy_v5": {
++   "role": "TRAIN_ONPOLICY_COLLECTION_ONLY",
++   "raw_split": "train",
++   "parent_split_key": "train_10pct_s0",
++   "population": "train_10pct_s0 minus the 5 train_cal_dev scenes (998 episodes, 56 scenes)",
++   "population_episodes": 998,
++   "selection_rule": "first N by sha256('nav_v5_onpolicy|<episode_id>'), then ordered by (scene, int(id))",
++   "excluded_scenes": [
++    "1LXtFkjw3qL",
++    "5q7pvUzZiYa",
++    "7y3sRwLe3Va",
++    "VFuaQ6m2Qom",
++    "VLzqgDo317F"
++   ],
++   "episodes": 150,
++   "episode_ids": [
++    "516",
++    "5797",
++    "2686",
++    "8245",
++    "1041",
++    "3993",
++    "7000",
++    "2570",
++    "7195",
++    "7700",
++    "8704",
++    "9151",
++    "88",
++    "4320",
++    "9678",
++    "10227",
++    "5256",
++    "10615",
++    "2638",
++    "9059",
++    "4861",
++    "7353",
++    "7523",
++    "772",
++    "3335",
++    "6279",
++    "6810",
++    "1628",
++    "2249",
++    "6133",
++    "6148",
++    "1049",
++    "5227",
++    "6110",
++    "8483",
++    "10360",
++    "2442",
++    "3395",
++    "8481",
++    "8935",
++    "10248",
++    "5114",
++    "7850",
++    "9125",
++    "6901",
++    "96",
++    "7915",
++    "1470",
++    "2418",
++    "3527",
++    "8879",
++    "1488",
++    "3956",
++    "6617",
++    "7545",
++    "282",
++    "760",
++    "3581",
++    "5410",
++    "6182",
++    "1772",
++    "3557",
++    "5930",
++    "6530",
++    "6667",
++    "179",
++    "5064",
++    "5589",
++    "7359",
++    "7688",
++    "1534",
++    "3623",
++    "4626",
++    "4725",
++    "9158",
++    "1319",
++    "2832",
++    "2887",
++    "6447",
++    "6715",
++    "10219",
++    "7437",
++    "6923",
++    "9469",
++    "723",
++    "6420",
++    "2130",
++    "3760",
++    "3954",
++    "5270",
++    "9453",
++    "10216",
++    "474",
++    "1112",
++    "1538",
++    "2404",
++    "1495",
++    "3626",
++    "3628",
++    "4799",
++    "5007",
++    "6993",
++    "8361",
++    "1440",
++    "6957",
++    "7306",
++    "7417",
++    "8234",
++    "9011",
++    "2615",
++    "3178",
++    "6503",
++    "10833",
++    "5893",
++    "6152",
++    "970",
++    "7232",
++    "9218",
++    "343",
++    "993",
++    "5870",
++    "6909",
++    "7292",
++    "9096",
++    "351",
++    "2597",
++    "2785",
++    "3464",
++    "5731",
++    "7928",
++    "8990",
++    "7567",
++    "10738",
++    "1603",
++    "2787",
++    "9807",
++    "10645",
++    "243",
++    "3712",
++    "4757",
++    "6781",
++    "1834",
++    "2951",
++    "671",
++    "2015",
++    "6237",
++    "6441",
++    "8422",
++    "8882",
++    "10131"
++   ],
++   "episode_scenes": {
++    "516": "17DRP5sb8fy",
++    "5797": "17DRP5sb8fy",
++    "2686": "1pXnuDYAj8r",
++    "8245": "1pXnuDYAj8r",
++    "1041": "29hnd4uzFmX",
++    "3993": "29hnd4uzFmX",
++    "7000": "29hnd4uzFmX",
++    "2570": "2n8kARJN3HM",
++    "7195": "2n8kARJN3HM",
++    "7700": "2n8kARJN3HM",
++    "8704": "2n8kARJN3HM",
++    "9151": "2n8kARJN3HM",
++    "88": "5LpN3gDmAk7",
++    "4320": "5LpN3gDmAk7",
++    "9678": "5LpN3gDmAk7",
++    "10227": "5LpN3gDmAk7",
++    "5256": "759xd9YjKW5",
++    "10615": "759xd9YjKW5",
++    "2638": "82sE5b5pLXE",
++    "9059": "82sE5b5pLXE",
++    "4861": "8WUmhLawc2A",
++    "7353": "8WUmhLawc2A",
++    "7523": "8WUmhLawc2A",
++    "772": "B6ByNegPMKs",
++    "3335": "B6ByNegPMKs",
++    "6279": "B6ByNegPMKs",
++    "6810": "B6ByNegPMKs",
++    "1628": "D7N2EKCX4Sj",
++    "2249": "D7N2EKCX4Sj",
++    "6133": "D7N2EKCX4Sj",
++    "6148": "D7N2EKCX4Sj",
++    "1049": "E9uDoFAP3SH",
++    "5227": "E9uDoFAP3SH",
++    "6110": "E9uDoFAP3SH",
++    "8483": "E9uDoFAP3SH",
++    "10360": "E9uDoFAP3SH",
++    "2442": "EDJbREhghzL",
++    "3395": "JeFG25nYj2p",
++    "8481": "JeFG25nYj2p",
++    "8935": "JeFG25nYj2p",
++    "10248": "JmbYfDe2QKZ",
++    "5114": "PX4nDJXEHrG",
++    "7850": "PX4nDJXEHrG",
++    "9125": "PX4nDJXEHrG",
++    "6901": "Pm6F8kyY3z2",
++    "96": "S9hNv5qa7GM",
++    "7915": "S9hNv5qa7GM",
++    "1470": "SN83YJsR3w2",
++    "2418": "SN83YJsR3w2",
++    "3527": "SN83YJsR3w2",
++    "8879": "SN83YJsR3w2",
++    "1488": "ULsKaCPVFJR",
++    "3956": "ULsKaCPVFJR",
++    "6617": "ULsKaCPVFJR",
++    "7545": "ULsKaCPVFJR",
++    "282": "Uxmj2M2itWa",
++    "760": "Uxmj2M2itWa",
++    "3581": "Uxmj2M2itWa",
++    "5410": "Uxmj2M2itWa",
++    "6182": "Uxmj2M2itWa",
++    "1772": "V2XKFyX4ASd",
++    "3557": "V2XKFyX4ASd",
++    "5930": "V2XKFyX4ASd",
++    "6530": "V2XKFyX4ASd",
++    "6667": "V2XKFyX4ASd",
++    "179": "Vvot9Ly1tCj",
++    "5064": "Vvot9Ly1tCj",
++    "5589": "Vvot9Ly1tCj",
++    "7359": "Vvot9Ly1tCj",
++    "7688": "Vvot9Ly1tCj",
++    "1534": "VzqfbhrpDEA",
++    "3623": "VzqfbhrpDEA",
++    "4626": "VzqfbhrpDEA",
++    "4725": "VzqfbhrpDEA",
++    "9158": "VzqfbhrpDEA",
++    "1319": "ZMojNkEp431",
++    "2832": "ZMojNkEp431",
++    "2887": "ZMojNkEp431",
++    "6447": "ZMojNkEp431",
++    "6715": "ZMojNkEp431",
++    "10219": "ZMojNkEp431",
++    "7437": "aayBHfsNo7d",
++    "6923": "ac26ZMwG7aT",
++    "9469": "ac26ZMwG7aT",
++    "723": "b8cTxDM8gDG",
++    "6420": "b8cTxDM8gDG",
++    "2130": "cV4RVeZvu5T",
++    "3760": "cV4RVeZvu5T",
++    "3954": "e9zR4mvMWw7",
++    "5270": "e9zR4mvMWw7",
++    "9453": "e9zR4mvMWw7",
++    "10216": "e9zR4mvMWw7",
++    "474": "gTV8FGcVJC9",
++    "1112": "gTV8FGcVJC9",
++    "1538": "gTV8FGcVJC9",
++    "2404": "gTV8FGcVJC9",
++    "1495": "i5noydFURQK",
++    "3626": "i5noydFURQK",
++    "3628": "i5noydFURQK",
++    "4799": "i5noydFURQK",
++    "5007": "i5noydFURQK",
++    "6993": "i5noydFURQK",
++    "8361": "i5noydFURQK",
++    "1440": "jh4fc5c5qoQ",
++    "6957": "jh4fc5c5qoQ",
++    "7306": "jh4fc5c5qoQ",
++    "7417": "jh4fc5c5qoQ",
++    "8234": "jh4fc5c5qoQ",
++    "9011": "jh4fc5c5qoQ",
++    "2615": "kEZ7cmS4wCh",
++    "3178": "kEZ7cmS4wCh",
++    "6503": "kEZ7cmS4wCh",
++    "10833": "mJXqzFtmKg4",
++    "5893": "pRbA3pwrgk9",
++    "6152": "pRbA3pwrgk9",
++    "970": "qoiz87JEwZ2",
++    "7232": "qoiz87JEwZ2",
++    "9218": "qoiz87JEwZ2",
++    "343": "r1Q1Z4BcV1o",
++    "993": "r1Q1Z4BcV1o",
++    "5870": "r1Q1Z4BcV1o",
++    "6909": "r1Q1Z4BcV1o",
++    "7292": "r1Q1Z4BcV1o",
++    "9096": "r1Q1Z4BcV1o",
++    "351": "r47D5H71a5s",
++    "2597": "r47D5H71a5s",
++    "2785": "r47D5H71a5s",
++    "3464": "r47D5H71a5s",
++    "5731": "r47D5H71a5s",
++    "7928": "r47D5H71a5s",
++    "8990": "rPc6DW4iMge",
++    "7567": "s8pcmisQ38h",
++    "10738": "s8pcmisQ38h",
++    "1603": "sKLMLpTHeUy",
++    "2787": "sKLMLpTHeUy",
++    "9807": "sKLMLpTHeUy",
++    "10645": "sKLMLpTHeUy",
++    "243": "sT4fr6TAbpF",
++    "3712": "sT4fr6TAbpF",
++    "4757": "uNb9QFRL6hY",
++    "6781": "uNb9QFRL6hY",
++    "1834": "ur6pFq6Qu1A",
++    "2951": "ur6pFq6Qu1A",
++    "671": "vyrNrziPKCB",
++    "2015": "vyrNrziPKCB",
++    "6237": "vyrNrziPKCB",
++    "6441": "vyrNrziPKCB",
++    "8422": "vyrNrziPKCB",
++    "8882": "vyrNrziPKCB",
++    "10131": "vyrNrziPKCB"
++   },
++   "scenes": 45,
++   "scene_ids": [
++    "17DRP5sb8fy",
++    "1pXnuDYAj8r",
++    "29hnd4uzFmX",
++    "2n8kARJN3HM",
++    "5LpN3gDmAk7",
++    "759xd9YjKW5",
++    "82sE5b5pLXE",
++    "8WUmhLawc2A",
++    "B6ByNegPMKs",
++    "D7N2EKCX4Sj",
++    "E9uDoFAP3SH",
++    "EDJbREhghzL",
++    "JeFG25nYj2p",
++    "JmbYfDe2QKZ",
++    "PX4nDJXEHrG",
++    "Pm6F8kyY3z2",
++    "S9hNv5qa7GM",
++    "SN83YJsR3w2",
++    "ULsKaCPVFJR",
++    "Uxmj2M2itWa",
++    "V2XKFyX4ASd",
++    "Vvot9Ly1tCj",
++    "VzqfbhrpDEA",
++    "ZMojNkEp431",
++    "aayBHfsNo7d",
++    "ac26ZMwG7aT",
++    "b8cTxDM8gDG",
++    "cV4RVeZvu5T",
++    "e9zR4mvMWw7",
++    "gTV8FGcVJC9",
++    "i5noydFURQK",
++    "jh4fc5c5qoQ",
++    "kEZ7cmS4wCh",
++    "mJXqzFtmKg4",
++    "pRbA3pwrgk9",
++    "qoiz87JEwZ2",
++    "r1Q1Z4BcV1o",
++    "r47D5H71a5s",
++    "rPc6DW4iMge",
++    "s8pcmisQ38h",
++    "sKLMLpTHeUy",
++    "sT4fr6TAbpF",
++    "uNb9QFRL6hY",
++    "ur6pFq6Qu1A",
++    "vyrNrziPKCB"
++   ],
++   "ordered_id_sha256": "b7b9e886002de9899f5a2b6fe096de93bc4e87a8b5a2f333805fc0a4c4e787b9"
++  }
++ }
++}
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/manifests/r2rce_train_onpolicy_v5_manifest.json.sha256	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/manifests/r2rce_train_onpolicy_v5_manifest.json.sha256	2026-12-01 10:01:39.000000000 -0500
+@@ -0,0 +1 @@
++613469a011c8885c9129e47a09af2e4a0e69d5128839c8cefed2a0e6c36c5214  r2rce_train_onpolicy_v5_manifest.json
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_dataset.py	2026-11-30 04:43:02.306097712 -0500
++++ work_nav_e2e_vla/nav_dataset.py	2026-12-01 10:23:37.000000000 -0500
+@@ -236,6 +236,16 @@
+     return tgt.astype(np.float32)
+ 
+ 
++ONPOLICY_SHARD_SCHEMA = "r2rce_onpolicy_shards_v5"
++
++
++def onpolicy_stop_targets(actions: np.ndarray, geodesic_m: np.ndarray, stop_radius_m: float) -> np.ndarray:
++    """v4 STOP rule on an on-policy state: follower STOP label OR geodesic distance to the goal <= stop_radius_m."""
++    geo = np.asarray(geodesic_m, dtype=np.float64)
++    geo = np.where(np.isfinite(geo), geo, np.inf)
++    return soft_stop_targets(actions, geo, 1.0, stop_radius_m, False)
++
++
+ def encode_rgb_jpeg(rgb: np.ndarray, image_size: int = 256, quality: int = 90) -> bytes:
+     img = Image.fromarray(rgb)
+     if img.size != (image_size, image_size):
+@@ -450,12 +460,30 @@
+             extra_shard_dirs: Optional[Sequence[str | Path]] = None,
+             load_action_labels: bool = False,
+             stop_radius_m: float = 0.0,
++            onpolicy_shard_dirs: Optional[Sequence[str | Path]] = None,
++            keyframe_weight: float = 1.0,
++            history_window_max: int = 0,
++            history_window_prob: float = 0.0,
++            history_window_seed: int = 0,
+         ) -> None:
+             self.shard_dir = Path(shard_dir)
+             self.index_path = self.shard_dir / "index.json"
+             if not self.index_path.is_file():
+                 raise FileNotFoundError(f"Missing shard index: {self.index_path}")
+             self.index = json.loads(self.index_path.read_text(encoding="utf-8"))
++            # nav_v6 (lane nav_explore_1201), every default reproduces v5 exactly:
++            #   keyframe_weight > 1: demonstration frames whose action differs from the previous demonstrated action
++            #     (and is not STOP) carry move-loss weight keyframe_weight (the move head copies the previous action).
++            #   history_window_max > 0: with probability history_window_prob the history is built over the random window
++            #     [max(0, t - L), t], L ~ Uniform{1..history_window_max} (bounds the distance-walked cue).
++            self.keyframe_weight = float(keyframe_weight)
++            self.history_window_max = int(history_window_max)
++            self.history_window_prob = float(history_window_prob)
++            if self.keyframe_weight < 1.0 or not math.isfinite(self.keyframe_weight):
++                raise ValueError(f"keyframe_weight must be >= 1, got {keyframe_weight}")
++            if self.history_window_max < 0 or not (0.0 <= self.history_window_prob <= 1.0):
++                raise ValueError("history_window_max must be >= 0 and history_window_prob in [0, 1]")
++            self._window_rng = np.random.default_rng(int(history_window_seed))
+             self.history_frames = int(history_frames)
+             self.image_size = int(image_size)
+             self.history_mode = str(history_mode)
+@@ -473,31 +501,69 @@
+             self.sample_is_recovery: List[bool] = []
+             # STOP-bucket membership (`stop_target == 1.0`) for the balanced sampler; filled whenever labels are loaded.
+             self.sample_stop_flags: List[bool] = []
++            # nav_v5: on-policy shards (schema r2rce_onpolicy_shards_v5) come LAST, so their samples form the tail.
++            self.sample_is_onpolicy: List[bool] = []
+             need_labels = bool(load_action_labels or self.stop_radius_m > 0.0)
+ 
+-            sources: List[Tuple[Path, dict, bool]] = [(self.shard_dir, self.index, False)]
++            sources: List[Tuple[Path, dict, str]] = [(self.shard_dir, self.index, "demo")]
+             if extra_shard_dirs:
+                 for edir in extra_shard_dirs:
+                     epath = Path(edir)
+                     eidx_p = epath / "index.json"
+                     if not eidx_p.is_file():
+                         raise FileNotFoundError(f"Missing extra shard index: {eidx_p}")
+-                    sources.append((epath, json.loads(eidx_p.read_text(encoding="utf-8")), True))
+-
+-            for root_dir, idx_obj, is_rec in sources:
++                    sources.append((epath, json.loads(eidx_p.read_text(encoding="utf-8")), "recovery"))
++            for odir in onpolicy_shard_dirs or []:
++                opath = Path(odir)
++                oidx_p = opath / "index.json"
++                if not oidx_p.is_file() or not (opath / "DONE.json").is_file():
++                    raise FileNotFoundError(f"Missing on-policy shard index/DONE: {opath}")
++                oidx = json.loads(oidx_p.read_text(encoding="utf-8"))
++                if oidx.get("schema") != ONPOLICY_SHARD_SCHEMA:
++                    raise ValueError(f"{oidx_p}: schema {oidx.get('schema')!r} != {ONPOLICY_SHARD_SCHEMA!r}")
++                sources.append((opath, oidx, "onpolicy"))
++
++            for root_dir, idx_obj, kind in sources:
++                is_rec = kind == "recovery"
++                is_onp = kind == "onpolicy"
+                 for ep in idx_obj["episodes"]:
+                     sc_norm = str(ep["scene"]).casefold()
+                     if sc_norm in blocked_set:
+                         raise RuntimeError(f"Scene leakage blocked in R2RCETrajectoryDataset: {ep['scene']}")
+                     if allowed_set is not None and sc_norm not in allowed_set:
++                        if is_onp:  # on-policy data outside the training scenes is refused, never silently skipped
++                            raise RuntimeError(f"On-policy shard episode {ep['episode_id']} in a non-training scene {ep['scene']}")
+                         continue
+                     ep_rec = dict(ep)
+                     ep_rec["_shard_abspath"] = str(root_dir / ep["shard_relpath"])
+                     ep_rec["_is_recovery"] = bool(is_rec)
++                    ep_rec["_is_onpolicy"] = bool(is_onp)
+                     ep_local_idx = len(self.episodes)
+                     self.episodes.append(ep_rec)
+ 
+-                    if is_rec or need_labels:
++                    if is_onp:
++                        data = _load_episode_npz_keys(
++                            Path(ep_rec["_shard_abspath"]), ("actions", "train_mask", "geodesic_m", "stop_target")
++                        )
++                        acts = data["actions"]
++                        tmask = np.asarray(data["train_mask"], dtype=np.bool_)
++                        if not bool(np.any(tmask)):
++                            raise ValueError(f"{ep_rec['_shard_abspath']}: on-policy episode without a usable state")
++                        stop_t = onpolicy_stop_targets(acts, data["geodesic_m"], self.stop_radius_m)
++                        stored = np.asarray(data["stop_target"], dtype=np.float32)
++                        if self.stop_radius_m > 0.0 and not np.array_equal(stop_t[tmask], stored[tmask]):
++                            raise ValueError(f"{ep_rec['_shard_abspath']}: stored stop_target != v4 rule at stop_radius_m={self.stop_radius_m}")
++                        for t in range(len(acts)):
++                            if not bool(tmask[t]):
++                                continue
++                            self.samples.append((ep_local_idx, t))
++                            self.sample_actions.append(int(acts[t]))
++                            self.sample_is_recovery.append(False)
++                            self.sample_is_onpolicy.append(True)
++                            self.sample_stop_flags.append(bool(stop_t[t] > 0.5))
++                            if max_samples is not None and len(self.samples) >= int(max_samples):
++                                break
++                    elif is_rec or need_labels:
+                         data = _load_episode_npz_keys(
+                             Path(ep_rec["_shard_abspath"]), ("actions", "train_mask", "positions")
+                         )
+@@ -513,6 +579,7 @@
+                             self.samples.append((ep_local_idx, t))
+                             self.sample_actions.append(int(acts[t]))
+                             self.sample_is_recovery.append(bool(is_rec))
++                            self.sample_is_onpolicy.append(False)
+                             self.sample_stop_flags.append(bool(stop_t[t] > 0.5))
+                             if max_samples is not None and len(self.samples) >= int(max_samples):
+                                 break
+@@ -520,6 +587,7 @@
+                         for t in range(int(ep["num_steps"])):
+                             self.samples.append((ep_local_idx, t))
+                             self.sample_is_recovery.append(False)
++                            self.sample_is_onpolicy.append(False)
+                             if max_samples is not None and len(self.samples) >= int(max_samples):
+                                 break
+                     if max_samples is not None and len(self.samples) >= int(max_samples):
+@@ -551,9 +619,15 @@
+             ep = self.episodes[ep_local_idx]
+             data = self._get_ep_data(ep_local_idx)
+ 
+-            hist_idxs = select_causal_history_indices(step_t, self.history_frames, mode=self.history_mode)
++            win_start = 0
++            if self.history_window_max > 0 and self.history_window_prob > 0.0 and step_t > 0:
++                if float(self._window_rng.random()) < self.history_window_prob:
++                    win_len = int(self._window_rng.integers(1, self.history_window_max + 1))
++                    win_start = max(0, step_t - win_len)
++            hist_idxs = [win_start + i for i in
++                         select_causal_history_indices(step_t - win_start, self.history_frames, mode=self.history_mode)]
+             # Hard causality assertion: NO index > step_t may ever be touched
+-            assert max(hist_idxs) == step_t, f"Causality breach: {hist_idxs} vs step_t={step_t}"
++            assert max(hist_idxs) == step_t and min(hist_idxs) >= 0, f"Causality breach: {hist_idxs} vs step_t={step_t}"
+ 
+             jpeg_bytes = data["jpeg_bytes"]
+             offsets = data["jpeg_offsets"]
+@@ -562,10 +636,18 @@
+             is_rec = bool(ep.get("_is_recovery", False))
+             acts_all = data["actions"]
+             if "_rem_dist_m" not in data:
+-                rem_all, rem_ok = compute_remaining_path_m(None if is_rec else data.get("positions"), acts_all)
+-                data["_rem_dist_m"] = rem_all
+-                data["_rem_valid"] = np.asarray(rem_ok, dtype=np.float32)
+-                data["_stop_target"] = soft_stop_targets(acts_all, rem_all, rem_ok, self.stop_radius_m, is_rec)
++                if bool(ep.get("_is_onpolicy", False)):
++                    # nav_v5 on-policy state: remaining-distance target = geodesic distance to the goal; STOP target =
++                    # the v4 rule on that distance (exact STOP label OR distance <= stop_radius_m).
++                    geo = np.asarray(data["geodesic_m"], dtype=np.float32)
++                    data["_rem_dist_m"] = np.where(np.isfinite(geo), geo, 0.0).astype(np.float32)
++                    data["_rem_valid"] = np.asarray(1.0, dtype=np.float32)
++                    data["_stop_target"] = onpolicy_stop_targets(acts_all, geo, self.stop_radius_m)
++                else:
++                    rem_all, rem_ok = compute_remaining_path_m(None if is_rec else data.get("positions"), acts_all)
++                    data["_rem_dist_m"] = rem_all
++                    data["_rem_valid"] = np.asarray(rem_ok, dtype=np.float32)
++                    data["_stop_target"] = soft_stop_targets(acts_all, rem_all, rem_ok, self.stop_radius_m, is_rec)
+             rem_t = float(data["_rem_dist_m"][step_t]) if len(data["_rem_dist_m"]) > step_t else 0.0
+             rem_valid_t = float(data["_rem_valid"])
+             stop_target_t = float(data["_stop_target"][step_t])
+@@ -580,12 +662,18 @@
+                 proprio_hist[slot_i] = data["proprio"][t_idx]
+                 frame_mask[slot_i] = True
+ 
++            move_weight = 1.0
++            if (self.keyframe_weight != 1.0 and step_t > 0 and not is_rec and not bool(ep.get("_is_onpolicy", False))
++                    and int(acts_all[step_t]) != 0 and int(acts_all[step_t]) != int(acts_all[step_t - 1])):
++                move_weight = self.keyframe_weight
++
+             rgb_tensor = torch.from_numpy(rgb_hist).permute(0, 3, 1, 2).contiguous()  # [K, 3, H, W] uint8
+             return {
+                 "rgb_history": rgb_tensor,
+                 "frame_mask": torch.from_numpy(frame_mask),
+                 "proprio": torch.from_numpy(proprio_hist),
+                 "instruction": str(ep["instruction"]),
++                "move_weight": torch.tensor(move_weight, dtype=torch.float32),
+                 "action_gt": torch.tensor(int(data["actions"][step_t]), dtype=torch.long),
+                 "aux_polar_gt": torch.from_numpy(data["aux_polar"][step_t].astype(np.float32)),
+                 "polar_valid": torch.tensor(float(data["polar_valid"][step_t]), dtype=torch.float32),
+@@ -669,6 +757,10 @@
+             "episode_ids": [str(b["episode_id"]) for b in batch],
+             "scenes": [str(b["scene"]) for b in batch],
+             "step_indices": [int(b["step_idx"]) for b in batch],
++            # nav_v6: per-sample move-loss weight (1.0 when the item carries none)
++            "move_weight": torch.stack(
++                [b["move_weight"] if "move_weight" in b else torch.tensor(1.0, dtype=torch.float32) for b in batch], dim=0
++            ),
+         }
+ 
+     return R2RCETrajectoryDataset, SyntheticCausalNavDataset, nav_collate_fn
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_policy.py	2026-11-30 08:01:02.166286174 -0500
++++ work_nav_e2e_vla/nav_policy.py	2026-12-01 10:23:47.000000000 -0500
+@@ -946,9 +946,13 @@
+         stop_target: Optional[torch.Tensor] = None,
+         rem_dist_gt: Optional[torch.Tensor] = None,
+         rem_dist_valid: Optional[torch.Tensor] = None,
++        move_sample_weight: Optional[torch.Tensor] = None,
+     ) -> Dict[str, object]:
+         """Forward pass with strict temporal causality over `[B, K, 3, H, W]` RGB history.
+ 
++        nav_v6: `move_sample_weight` [B] (factorized head only) turns the move cross-entropy into a weighted mean over
++        non-STOP samples; None (default) or all-ones reproduces v4/v5 exactly.
++
+         Masked-out slots (`frame_mask == False`) are excluded BEFORE vision encoding,
+         LM attention, and action head cross-attention so future frames can never leak.
+         """
+@@ -1074,7 +1078,11 @@
+                     stop_logit, is_stop_gt, float(getattr(self.cfg, "stop_label_smoothing", 0.0))
+                 )
+                 non_stop = action_gt_dev != 0
+-                if bool(non_stop.any().item()):
++                if bool(non_stop.any().item()) and move_sample_weight is not None:
++                    w_ns = move_sample_weight.to(device=device, dtype=torch.float32)[non_stop]
++                    ce_ns = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1, reduction="none")
++                    move_loss = (ce_ns * w_ns).sum() / w_ns.sum().clamp(min=1e-6)
++                elif bool(non_stop.any().item()):
+                     move_loss = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1)
+                 else:
+                     move_loss = torch.zeros((), device=device, dtype=torch.float32)
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_v5_onpolicy.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/nav_v5_onpolicy.py	2026-12-01 10:14:08.000000000 -0500
+@@ -0,0 +1,572 @@
++"""nav_v5 (lane spatial_v2_v11/nav_v5_onpolicy_test): corrected evaluator frames, the frame-path parity check, the
++on-policy collector and the no-model reference rule. Runs inside the evaluator process (nav_habitat024, Python 3.9).
++
++1. Frames (`TrainFramePipelineEnv`): the evaluator renders at 512 px and passes every frame through
++   `nav_dataset.encode_rgb_jpeg(256, q90)` + `decode_rgb_jpeg`, the exact write/read path of the training shards.
++   `--frame-pipeline native` keeps the old 256 px native render for reproducing earlier numbers only.
++2. Parity check (`run_parity_check`): at the start of every train_cal_dev / collection job, K ground-truth training
++   trajectories are replayed through the evaluator's input path (this env wrapper + PolicyIPCClient + worker) and
++   compared frame by frame with the training-side validation code on the stored shard frames
++   (`nav_v5_trainpath_check.py`, run before the worker loads). Fails closed.
++3. Collector (`OnPolicyRecorder`): the policy acts (greedy move argmax, STOP suppressed); every visited state is
++   stored in the training shard format plus the simulator's geodesic distance to the goal, the shortest-path
++   follower's action at that state (labels only; never an input and never executed) and the v4 STOP target computed
++   from the geodesic distance. Only the 56 training scenes are accepted (by construction).
++4. No-model reference rule (`no_model_walk_rule`): STOP at the first step with >= 8.76 m walked (the median ground-
++   truth path length of the 998 v4 training episodes), computed on the same trajectories as the model's numbers.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import math
++import os
++import subprocess
++import time
++from pathlib import Path
++from typing import Dict, List, Optional, Sequence
++
++import numpy as np
++
++COLLECT_SPLIT_KEY = "train_onpolicy_v5"
++COLLECT_SPLIT_ROLE = "TRAIN_ONPOLICY_COLLECTION_ONLY"
++TRAIN_CAL_DEV_SPLIT_KEY = "train_cal_dev"
++TRAIN_CAL_DEV_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
++# The 56 scenes of the v4 training set (train_10pct_s0 minus the 5 train_cal_dev scenes).
++TRAIN56_SCENES = (
++    "17DRP5sb8fy", "1pXnuDYAj8r", "29hnd4uzFmX", "2n8kARJN3HM", "5LpN3gDmAk7", "759xd9YjKW5", "82sE5b5pLXE",
++    "8WUmhLawc2A", "B6ByNegPMKs", "D7G3Y4RVNrH", "D7N2EKCX4Sj", "E9uDoFAP3SH", "EDJbREhghzL", "GdvgFV5R1Z5",
++    "HxpKQynjfin", "JF19kD82Mey", "JeFG25nYj2p", "JmbYfDe2QKZ", "PX4nDJXEHrG", "Pm6F8kyY3z2", "PuKPg4mmafe",
++    "S9hNv5qa7GM", "SN83YJsR3w2", "ULsKaCPVFJR", "Uxmj2M2itWa", "V2XKFyX4ASd", "VVfe2KiqLaN", "Vvot9Ly1tCj",
++    "VzqfbhrpDEA", "XcA2TqTSSAj", "YmJkqBEsHnH", "ZMojNkEp431", "aayBHfsNo7d", "ac26ZMwG7aT", "b8cTxDM8gDG",
++    "cV4RVeZvu5T", "dhjEzFoUFzH", "e9zR4mvMWw7", "gTV8FGcVJC9", "gZ6f7yhEvPG", "i5noydFURQK", "jh4fc5c5qoQ",
++    "kEZ7cmS4wCh", "mJXqzFtmKg4", "p5wJjkQkbXX", "pRbA3pwrgk9", "qoiz87JEwZ2", "r1Q1Z4BcV1o", "r47D5H71a5s",
++    "rPc6DW4iMge", "s8pcmisQ38h", "sKLMLpTHeUy", "sT4fr6TAbpF", "uNb9QFRL6hY", "ur6pFq6Qu1A", "vyrNrziPKCB",
++)
++_TRAIN56_LC = frozenset(s.lower() for s in TRAIN56_SCENES)
++_CAL_LC = frozenset(s.lower() for s in TRAIN_CAL_DEV_SCENES)
++assert len(TRAIN56_SCENES) == 56 and not (_TRAIN56_LC & _CAL_LC)
++
++TRAIN_RENDER_PX = 512  # nav_dataset.render_r2rce_shards: Config(rgb_px=512)
++TRAIN_JPEG_QUALITY = 90
++FRAME_PIPELINE_TRAIN = "train_512_pil_bilinear_jpeg90"
++FRAME_PIPELINE_NATIVE = "native"
++FRAME_PIPELINES = (FRAME_PIPELINE_TRAIN, FRAME_PIPELINE_NATIVE)
++FOLLOWER_GOAL_RADIUS_M = 0.5  # navrun.sim.Environment.follower default (also VLN-CE's shortest-path goal radius)
++V4_STOP_RADIUS_M = 1.0  # v4 soft-STOP radius (nav_dataset.soft_stop_targets, --stop-radius-m 1.0)
++NO_MODEL_WALK_M = 8.76  # median ground-truth path length of the 998 v4 training episodes (training data only)
++BLOCKED_FORWARD_DISP_M = 0.125  # evaluator collision rule: a forward that moves < half a step is blocked
++SUCCESS_RADIUS_M = 3.0
++ONPOLICY_SHARD_SCHEMA = "r2rce_onpolicy_shards_v5"
++ACTION_NAMES = ("stop", "forward", "turn_left", "turn_right")
++
++# Parity check thresholds (evaluator input path vs training validation code on the same trajectories). The debug lane
++# measured path D (512 px + training resize/JPEG) at |d stop_logit| median 0.000 / p90 0.016, move agreement 0.996,
++# PSNR 44.9 dB, and the old native path C at 0.094 / 0.547, 0.829, 29.9 dB; the bars sit between the two.
++PARITY_MAX_ABS_DSTOP_LOGIT_MEDIAN = 0.03
++PARITY_MAX_ABS_DSTOP_LOGIT_P90 = 0.15
++PARITY_MIN_MOVE_AGREEMENT = 0.97
++PARITY_MAX_ABS_DREM_MEDIAN_M = 0.15
++PARITY_MIN_PSNR_MEDIAN_DB = 38.0
++PARITY_MAX_POS_ERR_M = 0.01
++
++
++def ordered_ids_sha256(ids: Sequence[str]) -> str:
++    """Same convention as eval_nav_closed_loop.ordered_id_sha256 (UTF-8 ids, each LF-terminated)."""
++    return hashlib.sha256("".join(str(i) + "\n" for i in ids).encode()).hexdigest()
++
++
++def scene_key(scene: object) -> str:
++    name = Path(str(scene)).name
++    if name.lower().endswith(".glb"):
++        name = name[: -len(".glb")]
++    return name.lower()
++
++
++def _log(msg: str) -> None:
++    print(f"[nav_v5 {time.strftime('%H:%M:%SZ', time.gmtime())}] {msg}", flush=True)
++
++
++# ---------------------------------------------------------------- episode slice (both splits that allow it) ----------
++def apply_episode_slice(ep_ids: Sequence[str], split_key: str) -> List[str]:
++    """NAV_EPISODE_SLICE="a:b" keeps ep_ids[a:b] (train_cal_dev and the collection split only); unset = unchanged."""
++    sl = os.environ.get("NAV_EPISODE_SLICE", "").strip()
++    ids = [str(e) for e in ep_ids]
++    if not sl:
++        return ids
++    if split_key not in (TRAIN_CAL_DEV_SPLIT_KEY, COLLECT_SPLIT_KEY):
++        raise ValueError(f"NAV_EPISODE_SLICE is only allowed on {TRAIN_CAL_DEV_SPLIT_KEY} / {COLLECT_SPLIT_KEY}")
++    a_s, b_s = sl.split(":")
++    a, b = int(a_s), int(b_s)
++    if not (0 <= a < b <= len(ids)):
++        raise ValueError(f"NAV_EPISODE_SLICE={sl!r} out of range for {len(ids)} episodes")
++    return ids[a:b]
++
++
++# ---------------------------------------------------------------- 1. corrected frames ------------------------------
++class TrainFramePipelineEnv:
++    """Wraps navrun.sim.Environment rendered at 512 px: every frame from reset()/step() goes through
++    nav_dataset.encode_rgb_jpeg(image_size, q90) and decode_rgb_jpeg, exactly as the training shards were written and
++    read. `last_jpeg` keeps the bytes of the current frame (the collector stores them unchanged)."""
++
++    def __init__(self, inner, image_size: int) -> None:
++        object.__setattr__(self, "_inner", inner)
++        object.__setattr__(self, "_size", int(image_size))
++        object.__setattr__(self, "last_jpeg", None)
++        object.__setattr__(self, "frame_pipeline", FRAME_PIPELINE_TRAIN)
++        if int(getattr(inner.config, "rgb_px", -1)) != TRAIN_RENDER_PX:
++            raise ValueError(f"TrainFramePipelineEnv needs a {TRAIN_RENDER_PX} px render, got {inner.config.rgb_px}")
++
++    def _conv(self, rgb):
++        if rgb is None:
++            object.__setattr__(self, "last_jpeg", None)
++            return rgb
++        from nav_dataset import decode_rgb_jpeg, encode_rgb_jpeg
++
++        blob = encode_rgb_jpeg(np.ascontiguousarray(rgb), image_size=self._size, quality=TRAIN_JPEG_QUALITY)
++        object.__setattr__(self, "last_jpeg", blob)
++        return decode_rgb_jpeg(blob, image_size=self._size)
++
++    def reset(self, episode):
++        return self._conv(self._inner.reset(episode))
++
++    def step(self, action):
++        return self._conv(self._inner.step(action))
++
++    def __getattr__(self, name):
++        return getattr(object.__getattribute__(self, "_inner"), name)
++
++    def __setattr__(self, name, value):
++        setattr(object.__getattribute__(self, "_inner"), name, value)
++
++
++def render_px_for(frame_pipeline: str, image_size: int) -> int:
++    if frame_pipeline not in FRAME_PIPELINES:
++        raise ValueError(f"frame_pipeline must be one of {FRAME_PIPELINES}, got {frame_pipeline!r}")
++    return TRAIN_RENDER_PX if frame_pipeline == FRAME_PIPELINE_TRAIN else int(image_size)
++
++
++# ---------------------------------------------------------------- 3. collection scope --------------------------------
++def assert_collect_manifest_allowed(manifest: dict, split_key: str, g4_manifest: dict) -> None:
++    """Fail closed unless the split is the frozen on-policy collection split: role, raw train split, every scene one of
++    the 56 training scenes, every episode a train_10pct_s0 episode outside the train_cal_dev ids and scenes."""
++    from eval_nav_closed_loop import TRAIN_CAL_DEV_EPISODE_IDS  # frozen 84 ids
++
++    problems: List[str] = []
++    if split_key != COLLECT_SPLIT_KEY:
++        problems.append(f"split_key={split_key!r} (need {COLLECT_SPLIT_KEY!r})")
++    entry = manifest.get("splits", {}).get(split_key, {})
++    entry = entry if isinstance(entry, dict) else {}
++    if entry.get("role") != COLLECT_SPLIT_ROLE:
++        problems.append(f"role={entry.get('role')!r}")
++    if entry.get("raw_split") != "train":
++        problems.append(f"raw_split={entry.get('raw_split')!r}")
++    sc = entry.get("scene_ids")
++    if not isinstance(sc, list) or not sc:
++        problems.append("scene_ids missing")
++    else:
++        bad = sorted({str(s) for s in sc if scene_key(s) not in _TRAIN56_LC})
++        if bad:
++            problems.append(f"scenes outside the 56 training scenes: {bad[:10]}")
++    ids = entry.get("episode_ids")
++    if not isinstance(ids, list) or not ids:
++        problems.append("episode_ids missing")
++    else:
++        ids = [str(e) for e in ids]
++        if len(set(ids)) != len(ids):
++            problems.append("duplicate episode_ids")
++        parent = {str(e) for e in g4_manifest["splits"]["train_10pct_s0"]["episode_ids"]}
++        outside = sorted(set(ids) - parent)
++        if outside:
++            problems.append(f"episode_ids outside train_10pct_s0: {outside[:10]}")
++        cal = sorted(set(ids) & set(TRAIN_CAL_DEV_EPISODE_IDS))
++        if cal:
++            problems.append(f"train_cal_dev episode_ids: {cal[:10]}")
++        eps_sc = entry.get("episode_scenes") or {}
++        bad_ep = sorted(e for e in ids if scene_key(eps_sc.get(e, "")) not in _TRAIN56_LC)
++        if bad_ep:
++            problems.append(f"episodes without a training scene: {bad_ep[:10]}")
++    if problems:
++        raise ValueError("on-policy collection refused: " + "; ".join(problems))
++
++
++def assert_collect_episodes_allowed(episodes: Sequence[object]) -> None:
++    """Every LOADED episode must come from one of the 56 training scenes (never train_cal_dev, never eval scenes)."""
++    bad = sorted({str(ep.scene) for ep in episodes if scene_key(ep.scene) not in _TRAIN56_LC})
++    if bad or not len(episodes):
++        raise ValueError(f"on-policy collection refuses {len(episodes)} episodes with scenes outside the 56: {bad[:10]}")
++
++
++# ---------------------------------------------------------------- follower labels -----------------------------------
++def make_follower(env, goal_radius: float = FOLLOWER_GOAL_RADIUS_M):
++    """habitat_sim GreedyGeodesicFollower on the env's own pathfinder and agent, without its thrashing memory, so each
++    label is a pure function of the current state (the agent executes the policy's actions, not the follower's)."""
++    hs = env.hs
++    return hs.nav.GreedyGeodesicFollower(
++        env.pathfinder, env.agent, goal_radius=float(goal_radius), stop_key="stop", forward_key="forward",
++        left_key="turn_left", right_key="turn_right", fix_thrashing=False,
++    )
++
++
++def follower_action_id(follower, goal) -> Optional[int]:
++    """Shortest-path follower action at the agent's CURRENT state (0 stop, 1 forward, 2 left, 3 right); None when the
++    follower cannot produce one (no path / error), which masks that state out of training."""
++    try:
++        key = follower.next_action_along(np.asarray(goal, dtype=np.float32))
++    except Exception:  # habitat_sim.errors.GreedyFollowerError and navmesh failures
++        return None
++    if key is None or key not in ACTION_NAMES:
++        return None
++    return ACTION_NAMES.index(key)
++
++
++def point_to_polyline_m(p: np.ndarray, poly: Sequence[Sequence[float]]) -> float:
++    """3-D distance from p to the reference-path polyline (piecewise linear between waypoints)."""
++    pts = np.asarray(poly, dtype=np.float64)
++    q = np.asarray(p, dtype=np.float64)
++    if pts.ndim != 2 or len(pts) == 0:
++        return float("nan")
++    if len(pts) == 1:
++        return float(np.linalg.norm(q - pts[0]))
++    a, b = pts[:-1], pts[1:]
++    ab = b - a
++    den = np.maximum((ab * ab).sum(1), 1e-12)
++    t = np.clip(((q - a) * ab).sum(1) / den, 0.0, 1.0)
++    proj = a + t[:, None] * ab
++    return float(np.min(np.linalg.norm(q - proj, axis=1)))
++
++
++# ---------------------------------------------------------------- 3. collector --------------------------------------
++class OnPolicyRecorder:
++    """One episode's on-policy states, in the training shard format plus the on-policy labels.
++
++    Per state t (the observation the policy saw BEFORE choosing its action at t):
++      jpeg bytes, position, heading, proprio (compute_causal_proprio, as the shards), geodesic distance to the goal,
++      follower action, executed policy action, p_stop / predicted remaining distance (diagnostics only), blocked flag of
++      the executed action, distance to the reference path. Label arrays: `actions` = follower action (the move/STOP
++      label), `geodesic_m` (remaining-distance target), `stop_target` (v4 rule on the geodesic distance), `train_mask`.
++    """
++
++    def __init__(self, episode, stop_radius_m: float) -> None:
++        self.ep = episode
++        self.stop_radius_m = float(stop_radius_m)
++        self.jpegs: List[bytes] = []
++        self.positions: List[np.ndarray] = []
++        self.headings: List[float] = []
++        self.proprio: List[np.ndarray] = []
++        self.geodesic: List[float] = []
++        self.follower: List[int] = []
++        self.follower_ok: List[bool] = []
++        self.policy_act: List[int] = []
++        self.p_stop: List[float] = []
++        self.pred_rem: List[float] = []
++        self.blocked: List[bool] = []
++        self.ref_dev: List[float] = []
++
++    def add_state(self, jpeg: bytes, pos, heading: float, proprio, geodesic_m: float, follower_act: Optional[int]) -> None:
++        if not jpeg:
++            raise RuntimeError("collector needs the training-pipeline JPEG bytes of every frame")
++        self.jpegs.append(bytes(jpeg))
++        self.positions.append(np.asarray(pos, dtype=np.float64).copy())
++        self.headings.append(float(heading))
++        self.proprio.append(np.asarray(proprio, dtype=np.float32).copy())
++        self.geodesic.append(float(geodesic_m))
++        ok = follower_act is not None and math.isfinite(float(geodesic_m))
++        self.follower_ok.append(bool(ok))
++        self.follower.append(int(follower_act) if follower_act is not None else -1)
++        self.ref_dev.append(point_to_polyline_m(np.asarray(pos), getattr(self.ep, "reference_path", []) or []))
++
++    def add_action(self, policy_act: int, p_stop: Optional[float], pred_rem: Optional[float], blocked: bool) -> None:
++        if len(self.policy_act) != len(self.jpegs) - 1:
++            raise RuntimeError("add_action must follow add_state for the same step")
++        self.policy_act.append(int(policy_act))
++        self.p_stop.append(float("nan") if p_stop is None else float(p_stop))
++        self.pred_rem.append(float("nan") if pred_rem is None else float(pred_rem))
++        self.blocked.append(bool(blocked))
++
++    def arrays(self) -> Dict[str, np.ndarray]:
++        from nav_dataset import AUX_POLAR_DIM, onpolicy_stop_targets
++
++        n = len(self.jpegs)
++        if n == 0 or len(self.policy_act) != n:
++            raise RuntimeError(f"incomplete episode record: {n} states, {len(self.policy_act)} actions")
++        offsets = np.zeros((n + 1,), dtype=np.int64)
++        for i, b in enumerate(self.jpegs):
++            offsets[i + 1] = offsets[i] + len(b)
++        geo = np.asarray(self.geodesic, dtype=np.float64)
++        ok = np.asarray(self.follower_ok, dtype=np.bool_) & np.isfinite(geo)
++        acts = np.where(ok, np.asarray(self.follower, dtype=np.int64), 1).astype(np.int64)  # masked rows: any valid id
++        geo_store = np.where(np.isfinite(geo), geo, np.nan)  # non-finite states are masked (train_mask False)
++        # The v4 rule for demonstration frames (exact STOP action OR remaining distance <= radius), with the geodesic
++        # distance to the goal in place of the remaining demonstration path (nav_dataset.onpolicy_stop_targets).
++        stop_t = onpolicy_stop_targets(acts, geo, self.stop_radius_m)
++        return {
++            "jpeg_bytes": np.frombuffer(b"".join(self.jpegs), dtype=np.uint8),
++            "jpeg_offsets": offsets,
++            "proprio": np.stack(self.proprio, 0).astype(np.float32),
++            "actions": acts,
++            "aux_polar": np.zeros((n, AUX_POLAR_DIM), dtype=np.float32),
++            "polar_valid": np.zeros((n,), dtype=np.float32),
++            "positions": np.asarray(self.positions, dtype=np.float32),
++            "headings": np.asarray(self.headings, dtype=np.float32),
++            "geodesic_m": geo_store.astype(np.float32),
++            "stop_target": stop_t.astype(np.float32),
++            "train_mask": ok,
++            "follower_ok": np.asarray(self.follower_ok, dtype=np.bool_),
++            "policy_actions": np.asarray(self.policy_act, dtype=np.int64),
++            "p_stop": np.asarray(self.p_stop, dtype=np.float32),
++            "pred_rem_m": np.asarray(self.pred_rem, dtype=np.float32),
++            "blocked_forward": np.asarray(self.blocked, dtype=np.bool_),
++            "ref_path_dev_m": np.asarray(self.ref_dev, dtype=np.float32),
++        }
++
++    def save(self, shard_dir: Path) -> dict:
++        arr = self.arrays()
++        rel = f"episodes/ep_{self.ep.episode_id}.npz"
++        path = shard_dir / rel
++        path.parent.mkdir(parents=True, exist_ok=True)
++        tmp = path.with_name(path.name + ".tmp.npz")
++        np.savez(str(tmp), **arr)
++        os.replace(str(tmp), str(path))
++        n = int(len(arr["actions"]))
++        m = arr["train_mask"]
++        blocked = arr["blocked_forward"]
++        prev_blocked = np.concatenate([[False], blocked[:-1]])
++        return {
++            "episode_id": str(self.ep.episode_id),
++            "trajectory_id": str(self.ep.trajectory_id),
++            "scene": str(self.ep.scene),
++            "instruction": str(self.ep.instruction),
++            "num_steps": n,
++            "shard_relpath": rel,
++            "source": "onpolicy_v5",
++            "train_states": int(m.sum()),
++            "stop_target_states": int(((arr["stop_target"] > 0.5) & m).sum()),
++            "follower_stop_states": int(((arr["actions"] == 0) & m).sum()),
++            "follower_fail_states": int((~arr["follower_ok"]).sum()),
++            "min_geodesic_m": float(np.min(arr["geodesic_m"][m])) if m.any() else None,
++            "last_state_geodesic_m": float(arr["geodesic_m"][-1]) if math.isfinite(float(arr["geodesic_m"][-1])) else None,
++            "off_path_1m_states": int((arr["ref_path_dev_m"] > 1.0).sum()),
++            "off_path_3m_states": int((arr["ref_path_dev_m"] > 3.0).sum()),
++            "policy_forward": int((arr["policy_actions"] == 1).sum()),
++            "blocked_forward": int(blocked.sum()),
++            "states_after_blocked_forward": int(prev_blocked.sum()),
++            "policy_matches_follower": int(((arr["policy_actions"] == arr["actions"]) & m).sum()),
++        }
++
++
++def write_onpolicy_index(shard_dir: Path, records: Sequence[dict], meta: dict) -> dict:
++    """index.json (dataset-compatible schema) + DONE.json with sha256 provenance. Episode order = collection order."""
++    from nav_dataset import ACTION_NAMES as DS_ACTIONS, AUX_POLAR_DIM, PROPRIO_DIM
++
++    scenes = sorted({r["scene"] for r in records})
++    bad = sorted(s for s in scenes if scene_key(s) not in _TRAIN56_LC)
++    if bad:
++        raise RuntimeError(f"refusing to index scenes outside the 56 training scenes: {bad}")
++    tot = lambda k: int(sum(int(r.get(k) or 0) for r in records))  # noqa: E731
++    index = {
++        "schema": ONPOLICY_SHARD_SCHEMA,
++        "source": "onpolicy_v5",
++        "action_names": list(DS_ACTIONS),
++        "proprio_dim": PROPRIO_DIM,
++        "aux_polar_dim": AUX_POLAR_DIM,
++        "image_size": int(meta.get("image_size", 256)),
++        "jpeg_quality": TRAIN_JPEG_QUALITY,
++        "render_px": TRAIN_RENDER_PX,
++        "frame_pipeline": FRAME_PIPELINE_TRAIN,
++        "label_rules": {
++            "actions": f"habitat_sim GreedyGeodesicFollower(goal_radius={FOLLOWER_GOAL_RADIUS_M}, fix_thrashing=False) at the state",
++            "geodesic_m": "pathfinder geodesic distance from the state to the episode goal (remaining-distance target)",
++            "stop_target": f"nav_dataset.soft_stop_targets(actions, geodesic_m, valid=1, stop_radius_m={meta.get('stop_radius_m')})",
++            "train_mask": "follower produced an action and the geodesic distance is finite",
++            "aux_polar": "zeros, polar_valid 0 (no demonstration lookahead exists off the demonstration path)",
++        },
++        "collection": meta,
++        "num_episodes": len(records),
++        "total_steps": tot("num_steps"),
++        "totals": {k: tot(k) for k in ("train_states", "stop_target_states", "follower_stop_states",
++                                        "follower_fail_states", "off_path_1m_states", "off_path_3m_states",
++                                        "policy_forward", "blocked_forward", "states_after_blocked_forward",
++                                        "policy_matches_follower")},
++        "scenes": scenes,
++        "episodes": list(records),
++    }
++    ip = shard_dir / "index.json"
++    ip.write_text(json.dumps(index, indent=1) + "\n", encoding="utf-8")
++    files = {}
++    for r in records:
++        h = hashlib.sha256((shard_dir / r["shard_relpath"]).read_bytes()).hexdigest()
++        files[r["shard_relpath"]] = h
++    done = {"status": "DONE", "schema": ONPOLICY_SHARD_SCHEMA, "num_episodes": len(records),
++            "total_steps": index["total_steps"], "index_sha256": hashlib.sha256(ip.read_bytes()).hexdigest(),
++            "files_sha256": files}
++    (shard_dir / "DONE.json").write_text(json.dumps(done, indent=1) + "\n", encoding="utf-8")
++    return index
++
++
++# ---------------------------------------------------------------- 2. parity check -----------------------------------
++def _stop_logit(p: float) -> float:
++    p = min(max(float(p), 1e-7), 1.0 - 1e-7)
++    return math.log(p / (1.0 - p))
++
++
++def _psnr(a: np.ndarray, b: np.ndarray) -> float:
++    d = a.astype(np.float32) - b.astype(np.float32)
++    mse = float(np.mean(d * d))
++    return 10.0 * math.log10(255.0 ** 2 / max(mse, 1e-6))
++
++
++def pick_parity_episodes(shard_index: dict, candidate_ids: Sequence[str], k: int, max_steps: int = 10 ** 9) -> List[str]:
++    """The first k of the job's own episodes that exist in the training shards and fit the env step cap."""
++    have = {str(e["episode_id"]): int(e["num_steps"]) for e in shard_index["episodes"]}
++    return [str(e) for e in candidate_ids if str(e) in have and have[str(e)] < int(max_steps)][: int(k)]
++
++
++def run_parity_trainside(bundle_dir: str, worker_python: str, worker_pythonpath: str, cuda_visible_devices,
++                         shard_dir: Path, episode_ids: Sequence[str], allowed_scenes: Sequence[str], out: Path,
++                         timeout_s: float = 900.0) -> None:
++    """Training-side validation code on the shard frames (nav_v5_trainpath_check.py), before the worker loads."""
++    env = os.environ.copy()
++    env["PYTHONPATH"] = worker_pythonpath
++    env["PYTHONNOUSERSITE"] = "1"
++    env["TOKENIZERS_PARALLELISM"] = "false"
++    if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
++        env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
++    if cuda_visible_devices is not None:
++        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
++    cmd = [worker_python, "-B", str(Path(__file__).resolve().parent / "nav_v5_trainpath_check.py"),
++           "--bundle-dir", str(bundle_dir), "--shard-dir", str(shard_dir), "--out", str(out),
++           "--episode-ids", ",".join(episode_ids), "--allowed-scenes", ",".join(allowed_scenes)]
++    _log("parity train-side: " + " ".join(cmd))
++    t0 = time.time()
++    with out.with_suffix(".log").open("w") as lf:
++        rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout_s).returncode
++    _log(f"parity train-side rc={rc} in {time.time() - t0:.1f}s")
++    if rc != 0:
++        raise RuntimeError(f"parity check: training-side pass failed rc={rc} (see {out.with_suffix('.log')})")
++
++
++def run_parity_evalside(env, client, episodes, shard_dir: Path, shard_index: dict, compute_causal_proprio,
++                        out: Path) -> None:
++    """Replays the shard's ground-truth actions through the evaluator's own input path (env wrapper -> IPC client ->
++    worker) and records the worker outputs, the pose error against the shard poses and the PSNR against the shard frame."""
++    from nav_dataset import decode_rgb_jpeg
++
++    by_id = {str(e["episode_id"]): e for e in shard_index["episodes"]}
++    with out.open("w", encoding="utf-8") as f:
++        for ep in episodes:
++            meta = by_id[str(ep.episode_id)]
++            with np.load(shard_dir / meta["shard_relpath"], allow_pickle=False) as z:
++                sh = {k: z[k] for k in ("jpeg_bytes", "jpeg_offsets", "actions", "positions", "headings")}
++            if str(meta["instruction"]).strip() != str(ep.instruction).strip():
++                raise RuntimeError(f"parity check: instruction differs for episode {ep.episode_id}")
++            rgb = env.reset(ep)
++            start_pos, start_heading = env.position.copy(), float(env.heading)
++            client.reset(ep.episode_id, ep.instruction)
++            prev = -1
++            acts = [int(a) for a in sh["actions"]]
++            for t, a in enumerate(acts):
++                pos, hd = env.position.copy(), float(env.heading)
++                b0, b1 = int(sh["jpeg_offsets"][t]), int(sh["jpeg_offsets"][t + 1])
++                ref = decode_rgb_jpeg(sh["jpeg_bytes"][b0:b1].tobytes(), image_size=rgb.shape[0])
++                proprio = compute_causal_proprio(start_pos, start_heading, pos, hd, prev)
++                resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=0.0)
++                al = [float(x) for x in resp["action_logits"]]
++                f.write(json.dumps({
++                    "episode_id": str(ep.episode_id), "step": t, "stop_prob": float(resp["stop_prob"]),
++                    "move_argmax": 1 + int(np.argmax(al[1:])), "pred_rem_m": resp.get("pred_rem_dist_m"),
++                    "pos_err_m": float(np.linalg.norm(pos - sh["positions"][t].astype(np.float64))),
++                    "psnr_db": round(_psnr(rgb, ref), 3),
++                }) + "\n")
++                if a == 0:
++                    break
++                rgb = env.step(ACTION_NAMES[a])
++                prev = a
++
++
++def compare_parity(train_jsonl: Path, eval_jsonl: Path) -> dict:
++    tr = {}
++    for ln in train_jsonl.read_text(encoding="utf-8").splitlines():
++        if ln.strip():
++            r = json.loads(ln)
++            tr[(str(r["episode_id"]), int(r["step"]))] = r
++    n_train_lines = sum(1 for ln in train_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip())
++    ev = [json.loads(ln) for ln in eval_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
++    keys = [(str(r["episode_id"]), int(r["step"])) for r in ev]
++    # Identical UNIQUE (episode, step) sets on both sides; every compared value finite; remaining distance on both sides.
++    if not ev or len(set(keys)) != len(keys) or n_train_lines != len(tr) or set(keys) != set(tr):
++        return {"pass": False, "failed": ["frame_sets"], "reason": f"frame sets differ: eval {len(ev)} ({len(set(keys))} unique) "
++                f"train {n_train_lines} ({len(tr)} unique) missing {sorted(set(tr) - set(keys))[:5]} extra {sorted(set(keys) - set(tr))[:5]}"}
++    vals = [float(r["stop_prob"]) for r in ev] + [float(tr[k]["stop_logit"]) for k in keys]
++    rem_both = [(r.get("pred_rem_m"), tr[k].get("pred_rem_m")) for r, k in zip(ev, keys)]
++    if any(a is None or b is None for a, b in rem_both):
++        return {"pass": False, "failed": ["rem_missing"], "reason": "remaining-distance prediction missing on one side"}
++    vals += [float(a) for a, _ in rem_both] + [float(b) for _, b in rem_both] + [float(r["psnr_db"]) for r in ev]
++    if not all(math.isfinite(v) for v in vals):
++        return {"pass": False, "failed": ["nonfinite"], "reason": "non-finite parity value"}
++    dsl = np.asarray([_stop_logit(r["stop_prob"]) - float(tr[k]["stop_logit"]) for r, k in zip(ev, keys)])
++    agree = float(np.mean([int(r["move_argmax"]) == int(tr[k]["move_argmax"]) for r, k in zip(ev, keys)]))
++    drem = np.asarray([abs(float(r["pred_rem_m"]) - float(tr[k]["pred_rem_m"])) for r, k in zip(ev, keys)
++                       if r.get("pred_rem_m") is not None and tr[k].get("pred_rem_m") is not None])
++    psnr = float(np.median([float(r["psnr_db"]) for r in ev]))
++    pos_err = float(max(float(r["pos_err_m"]) for r in ev))
++    res = {
++        "frames": len(ev), "episodes": len({k[0] for k in keys}),
++        "abs_dstop_logit_median": round(float(np.median(np.abs(dsl))), 4),
++        "abs_dstop_logit_p90": round(float(np.percentile(np.abs(dsl), 90)), 4),
++        "move_agreement": round(agree, 4),
++        "abs_drem_median_m": round(float(np.median(drem)), 4) if drem.size else None,
++        "psnr_median_db": round(psnr, 2), "pos_err_max_m": round(pos_err, 5),
++        "thresholds": {"abs_dstop_logit_median": PARITY_MAX_ABS_DSTOP_LOGIT_MEDIAN,
++                       "abs_dstop_logit_p90": PARITY_MAX_ABS_DSTOP_LOGIT_P90,
++                       "move_agreement": PARITY_MIN_MOVE_AGREEMENT, "abs_drem_median_m": PARITY_MAX_ABS_DREM_MEDIAN_M,
++                       "psnr_median_db": PARITY_MIN_PSNR_MEDIAN_DB, "pos_err_max_m": PARITY_MAX_POS_ERR_M},
++    }
++    fails = []
++    if res["abs_dstop_logit_median"] > PARITY_MAX_ABS_DSTOP_LOGIT_MEDIAN:
++        fails.append("abs_dstop_logit_median")
++    if res["abs_dstop_logit_p90"] > PARITY_MAX_ABS_DSTOP_LOGIT_P90:
++        fails.append("abs_dstop_logit_p90")
++    if agree < PARITY_MIN_MOVE_AGREEMENT:
++        fails.append("move_agreement")
++    if res["abs_drem_median_m"] is not None and res["abs_drem_median_m"] > PARITY_MAX_ABS_DREM_MEDIAN_M:
++        fails.append("abs_drem_median_m")
++    if psnr < PARITY_MIN_PSNR_MEDIAN_DB:
++        fails.append("psnr_median_db")
++    if pos_err > PARITY_MAX_POS_ERR_M:
++        fails.append("pos_err_max_m")
++    res["failed"] = fails
++    res["pass"] = not fails
++    return res
++
++
++# ---------------------------------------------------------------- 4. no-model reference rule ------------------------
++def walk_rule_episode(trace: Sequence[Sequence[float]], stopped: bool, walk_m: float = NO_MODEL_WALK_M,
++                      radius_m: float = SUCCESS_RADIUS_M) -> dict:
++    """Per-episode outcome of the no-model rule on one trajectory ([step, p, rem, goal distance, path walked] rows)."""
++    k = next((i for i, t in enumerate(trace) if float(t[4]) >= walk_m), None)
++    if k is None:
++        return {"success": False, "stops": False, "censored": bool(stopped)}
++    return {"success": bool(float(trace[k][3]) < radius_m), "stops": True, "censored": False}
++
++
++def no_model_walk_rule(rows: Sequence[dict], walk_m: float = NO_MODEL_WALK_M, radius_m: float = SUCCESS_RADIUS_M) -> dict:
++    """SR of "STOP at the first step with >= walk_m walked" on the SAME trajectories as the model's numbers.
++
++    Traced rows (STOP suppressed): exact. Untraced rows (the policy stopped itself): the per-episode outcome computed
++    online (`v5_walk_rule`); a trajectory the model's own STOP ended before walk_m is censored and counted as a failure,
++    so the SR is then a LOWER BOUND (reported with the censored count)."""
++    n, succ, stops, cens = 0, 0, 0, 0
++    for r in rows:
++        tr = r.get("stop_trace")
++        o = walk_rule_episode(tr, False, walk_m, radius_m) if tr else r.get("v5_walk_rule")
++        if not o:
++            continue
++        n += 1
++        succ += int(o["success"])
++        stops += int(o["stops"])
++        cens += int(o["censored"])
++    return {"rule": f"STOP at the first step with >= {walk_m} m walked (median training path length)",
++            "walk_m": float(walk_m), "radius_m": float(radius_m), "n_episodes": n, "successes": succ,
++            "SR": (succ / n) if n else None, "stops": stops, "censored_by_model_stop": cens,
++            "SR_is_lower_bound": bool(cens > 0)}
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_v5_trainpath_check.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/nav_v5_trainpath_check.py	2026-12-01 09:56:55.000000000 -0500
+@@ -0,0 +1,74 @@
++"""nav_v5 parity check, training side: the training validation input path on stored shard frames.
++
++Runs in the PyTorch worker env BEFORE the evaluator's policy worker loads (one model on the GPU at a time). Loads the
++bundle exactly as nav_policy_worker.py does (bf16 params on CUDA), builds `R2RCETrajectoryDataset` exactly as the
++trainer's held-out validation does (hybrid history, the bundle's history settings), restricted to the given episode ids
++and scenes, and runs `policy(...)` under bf16 autocast with all frames of one episode batched in fours (no instruction
++padding). Writes one JSON line per frame: stop_logit, move_argmax, pred_rem_m.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import time
++
++import torch
++
++from nav_dataset import R2RCETrajectoryDataset, nav_collate_fn
++from nav_policy import load_nav_policy_bundle
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bundle-dir", required=True)
++    ap.add_argument("--shard-dir", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--episode-ids", required=True)
++    ap.add_argument("--allowed-scenes", required=True)
++    ap.add_argument("--device", default="cuda")
++    args = ap.parse_args()
++    t0 = time.time()
++    device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
++    param_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
++    policy, _meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=param_dtype)
++    policy.eval()
++    cfg = policy.cfg
++    keep = [x.strip() for x in args.episode_ids.split(",") if x.strip()]
++    scenes = [x.strip() for x in args.allowed_scenes.split(",") if x.strip()]
++    ds = R2RCETrajectoryDataset(
++        shard_dir=args.shard_dir, history_frames=cfg.history_frames, image_size=cfg.image_size,
++        history_mode=cfg.history_mode, allowed_scenes=scenes, blocked_scenes=None, extra_shard_dirs=None,
++        load_action_labels=True, stop_radius_m=float(cfg.stop_radius_m),
++    )
++    by_ep = {}
++    for i, (e_local, t) in enumerate(ds.samples):
++        eid = str(ds.episodes[e_local]["episode_id"])
++        if eid in keep:
++            by_ep.setdefault(eid, []).append(i)
++    if sorted(by_ep) != sorted(keep):
++        raise SystemExit(f"parity episodes missing from the shards: {sorted(set(keep) - set(by_ep))}")
++    n = 0
++    with open(args.out, "w", encoding="utf-8") as f, torch.no_grad(), torch.autocast(
++        device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")
++    ):
++        for eid in keep:
++            idxs = by_ep[eid]
++            for b in range(0, len(idxs), 4):
++                chunk = idxs[b : b + 4]
++                batch = nav_collate_fn([ds[i] for i in chunk])
++                out = policy(rgb_history=batch["rgb_history"], frame_mask=batch["frame_mask"],
++                             instructions=batch["instructions"], proprio=batch["proprio"])
++                sl = out["stop_logit"].detach().float().cpu()
++                ml = out["move_logits"].detach().float().cpu()
++                rem = out.get("pred_rem_dist_m")
++                rem = rem.detach().float().cpu() if rem is not None else None
++                for j, i in enumerate(chunk):
++                    f.write(json.dumps({"episode_id": eid, "step": int(ds.samples[i][1]), "stop_logit": float(sl[j]),
++                                        "move_argmax": 1 + int(torch.argmax(ml[j])),
++                                        "pred_rem_m": float(rem[j]) if rem is not None else None}) + "\n")
++                    n += 1
++    print(f"[parity-train] {n} frames over {len(keep)} episodes in {time.time() - t0:.1f}s", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_eval_nav_launch.sh	2026-11-30 10:34:04.761577423 -0500
++++ work_nav_e2e_vla/orchard_eval_nav_launch.sh	2026-12-01 10:14:08.000000000 -0500
+@@ -56,6 +56,14 @@
+ #      bundle's STOP rule. TRACE_STOP_CURVE=1 (SPLIT=train_cal_dev only; refused elsewhere) suppresses STOP, traces
+ #      per-step p_stop / pred_rem_dist_m / goal distance / path length, and the merge writes the exact offline
+ #      SR(tau)/SPL(tau) `stop_calibration_curve` into summary.json.
++#      nav_v5: FRAME_PIPELINE=train (default) renders at 512 px and feeds the policy the training shards' frames (PIL
++#      bilinear 256 + JPEG q90); FRAME_PIPELINE=native reproduces pre-v5 numbers only. PARITY_CHECK=1 (default on
++#      train_cal_dev and collection jobs) stages the training shards and replays PARITY_EPISODES ground-truth
++#      trajectories through the evaluator's input path against the training validation code first (fail-closed).
++#      COLLECT_ONPOLICY=1 with SPLIT=train_onpolicy_v5 (56 training scenes only; EVAL_WORKERS=1, TEMPERATURE=0) collects
++#      on-policy shards (policy acts, STOP suppressed; geodesic distance + follower action labels) into
++#      ${GCS_DST}/onpolicy_shard/ instead of evaluating. NAV_EPISODE_SLICE=a:b selects a manifest slice
++#      (train_cal_dev / train_onpolicy_v5 only). Every summary reports the no-model "walk 8.76 m, then STOP" rule.
+ # ==============================================================================
+ 
+ set -euo pipefail
+@@ -83,7 +91,31 @@
+   case "${ACTION_EXIT_LAYER}" in *[!0-9]*) echo "FATAL: ACTION_EXIT_LAYER must be an integer" >&2; exit 2 ;; esac
+ fi
+ [ "${EVAL_WORKERS}" -ge 1 ] && [ "${EVAL_WORKERS}" -le 8 ] || { echo "FATAL: EVAL_WORKERS must be 1..8" >&2; exit 2; }
+-case "${SPLIT}" in val_unseen_600_s0|rand100|train_cal_dev) ;; *) echo "FATAL: SPLIT must be val_unseen_600_s0, rand100 or train_cal_dev, got '${SPLIT}'" >&2; exit 2 ;; esac
++case "${SPLIT}" in val_unseen_600_s0|rand100|train_cal_dev|train_onpolicy_v5) ;; *) echo "FATAL: SPLIT must be val_unseen_600_s0, rand100, train_cal_dev or train_onpolicy_v5, got '${SPLIT}'" >&2; exit 2 ;; esac
++# nav_v5 options
++FRAME_PIPELINE="${FRAME_PIPELINE:-train}"
++COLLECT_ONPOLICY="${COLLECT_ONPOLICY:-0}"
++case "${FRAME_PIPELINE}" in train|native) ;; *) echo "FATAL: FRAME_PIPELINE must be train or native" >&2; exit 2 ;; esac
++case "${COLLECT_ONPOLICY}" in 0|1) ;; *) echo "FATAL: COLLECT_ONPOLICY must be 0 or 1" >&2; exit 2 ;; esac
++if [ "${SPLIT}" = "train_cal_dev" ] || [ "${SPLIT}" = "train_onpolicy_v5" ]; then PARITY_CHECK="${PARITY_CHECK:-1}"; else PARITY_CHECK="${PARITY_CHECK:-0}"; fi
++PARITY_EPISODES="${PARITY_EPISODES:-2}"
++case "${PARITY_CHECK}" in 0|1) ;; *) echo "FATAL: PARITY_CHECK must be 0 or 1" >&2; exit 2 ;; esac
++case "${PARITY_EPISODES}" in ''|*[!0-9]*|0) echo "FATAL: PARITY_EPISODES must be a positive integer" >&2; exit 2 ;; esac
++SHARDS_GCS_URI="${SHARDS_GCS_URI:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_train_10pct_s0.tar.zst}"
++if [ "${PARITY_CHECK}" = "1" ] && [ "${SPLIT}" != "train_cal_dev" ] && [ "${SPLIT}" != "train_onpolicy_v5" ]; then
++  echo "FATAL: PARITY_CHECK=1 needs training-scene assets (SPLIT=train_cal_dev or train_onpolicy_v5)" >&2; exit 2
++fi
++if [ "${COLLECT_ONPOLICY}" = "1" ] || [ "${SPLIT}" = "train_onpolicy_v5" ]; then
++  # On-policy collection: the 56 training scenes only, never a plain evaluation of that split.
++  [ "${COLLECT_ONPOLICY}" = "1" ] && [ "${SPLIT}" = "train_onpolicy_v5" ] \
++    || { echo "FATAL: COLLECT_ONPOLICY=1 and SPLIT=train_onpolicy_v5 go together" >&2; exit 2; }
++  [ "${EVAL_WORKERS}" = "1" ] || { echo "FATAL: COLLECT_ONPOLICY=1 needs EVAL_WORKERS=1" >&2; exit 2; }
++  [ "${FRAME_PIPELINE}" = "train" ] || { echo "FATAL: COLLECT_ONPOLICY=1 needs FRAME_PIPELINE=train" >&2; exit 2; }
++  [ "${TEMPERATURE}" = "0" ] || { echo "FATAL: COLLECT_ONPOLICY=1 needs TEMPERATURE=0" >&2; exit 2; }
++  [ "${TRACE_STOP_CURVE:-0}" = "0" ] || { echo "FATAL: COLLECT_ONPOLICY=1 excludes TRACE_STOP_CURVE" >&2; exit 2; }
++  [ "${MAX_STEPS}" = "150" ] || { echo "FATAL: COLLECT_ONPOLICY=1 uses MAX_STEPS=150 (the nav_v5 test)" >&2; exit 2; }
++  [ "${PARITY_CHECK}" = "1" ] || { echo "FATAL: COLLECT_ONPOLICY=1 needs PARITY_CHECK=1" >&2; exit 2; }
++fi
+ STOP_THRESHOLD="${STOP_THRESHOLD:-}"
+ STOP_REM_DIST_M="${STOP_REM_DIST_M:-}"
+ STOP_DECISION_MODE="${STOP_DECISION_MODE:-}"
+@@ -115,6 +147,8 @@
+ GCS_EVAL_ASSETS="${GCS_EVAL_ASSETS:-${BUCKET}/nav_e2e_vla/eval_assets}"
+ if [ "${SPLIT}" = "train_cal_dev" ]; then
+   GCS_EVAL_ASSETS_TAR="${GCS_EVAL_ASSETS_TAR:-r2rce_train_cal_dev_eval_assets.tar.zst}"
++elif [ "${SPLIT}" = "train_onpolicy_v5" ]; then
++  GCS_EVAL_ASSETS_TAR="${GCS_EVAL_ASSETS_TAR:-gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_v5/assets/r2rce_train56_onpolicy_assets_v5.tar.zst}"
+ else
+   GCS_EVAL_ASSETS_TAR="${GCS_EVAL_ASSETS_TAR:-r2rce_val_unseen_eval_assets.tar.zst}"
+ fi
+@@ -164,7 +198,7 @@
+   BUNDLE_TAG="$(basename "$(dirname "${LOCAL_BUNDLE_DIR%/}")")"
+ fi
+ BUNDLE_TAG="${BUNDLE_TAG%.tar.zst}"
+-TRACE_TAG=""; [ "${TRACE_STOP_CURVE}" = "1" ] && TRACE_TAG="_trace"
++TRACE_TAG=""; [ "${TRACE_STOP_CURVE}" = "1" ] && TRACE_TAG="_trace"; [ "${COLLECT_ONPOLICY}" = "1" ] && TRACE_TAG="_collect"
+ RUN_ID="${RUN_ID:-evalhab_${BUNDLE_TAG}_${SPLIT}${TRACE_TAG}_me${MAX_EPISODES}_w${EVAL_WORKERS}_j${JOB_TAG}}"
+ WORK_ROOT="${WORK_ROOT:-/tmp/a15_nav_evalhab_${JOB_TAG}}"
+ CACHE_ROOT="${WORK_ROOT}/cache"
+@@ -335,6 +369,8 @@
+ REPO_ROOT="${CODE_ROOT:-$(dirname "${CODE_DIR}")}"
+ if [ "${SPLIT}" = "train_cal_dev" ]; then
+   SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_train_cal_dev_manifest.json}"
++elif [ "${SPLIT}" = "train_onpolicy_v5" ]; then
++  SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_train_onpolicy_v5_manifest.json}"
+ else
+   SPLIT_MANIFEST="${SPLIT_MANIFEST:-${CODE_DIR}/manifests/r2rce_g4_split_manifest.json}"
+ fi
+@@ -872,6 +908,25 @@
+ # 4b. Preflight C: policy worker imports (e_sv) before the bundle pull
+ worker_preflight
+ 
++# 4c. nav_v5 parity check: stage the training shards (index.json + DONE.json index hash verified)
++PARITY_SHARD_DIR=""
++if [ "${PARITY_CHECK}" = "1" ]; then
++  PARITY_SHARD_DIR="${STAGE_ROOT}/r2rce_train_10pct_s0"
++  echo "[$(date -u +%FT%TZ)] [parity] staging training shards ${SHARDS_GCS_URI}"
++  mkdir -p "${PARITY_SHARD_DIR}"
++  gcloud storage cp "${SHARDS_GCS_URI}" "${STAGE_ROOT}/dl/parity_shards.tar.zst" || { echo "FATAL: download failed ${SHARDS_GCS_URI}" >&2; exit 4; }
++  extract_zst_tar "${STAGE_ROOT}/dl/parity_shards.tar.zst" "${PARITY_SHARD_DIR}"
++  LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B - "${PARITY_SHARD_DIR}" <<'PYSH' || { echo "FATAL: parity shards incomplete" >&2; exit 4; }
++import hashlib, json, sys
++from pathlib import Path
++d = Path(sys.argv[1])
++done = json.loads((d / "DONE.json").read_text())
++got = hashlib.sha256((d / "index.json").read_bytes()).hexdigest()
++assert done.get("status") == "DONE" and done.get("index_sha256") == got, (done.get("index_sha256"), got)
++print(f"[parity] shards OK: {done.get('num_episodes')} episodes, index sha256 {got}")
++PYSH
++fi
++
+ # 5. Stage the model bundle (byte-verified against GCS)
+ tree_bytes() {  # exact total file bytes (Python int: no 32-bit awk %d clamp, no 53-bit float rounding)
+   LD_LIBRARY_PATH="${HAB_LD}" "${HAB_PY}" -I -B -c '
+@@ -1001,6 +1056,14 @@
+ [ -n "${STOP_THRESHOLD}" ] && EXTRA_FLAGS+=(--stop-threshold "${STOP_THRESHOLD}")
+ [ -n "${STOP_REM_DIST_M}" ] && EXTRA_FLAGS+=(--stop-rem-dist-m "${STOP_REM_DIST_M}")
+ [ -n "${STOP_DECISION_MODE}" ] && EXTRA_FLAGS+=(--stop-decision-mode "${STOP_DECISION_MODE}")
++EXTRA_FLAGS+=(--frame-pipeline "$([ "${FRAME_PIPELINE}" = "train" ] && echo train_512_pil_bilinear_jpeg90 || echo native)")
++[ -n "${PARITY_SHARD_DIR}" ] && EXTRA_FLAGS+=(--parity-shard-dir "${PARITY_SHARD_DIR}" --parity-episodes "${PARITY_EPISODES}")
++COLLECT_DIR=""
++if [ "${COLLECT_ONPOLICY}" = "1" ]; then
++  COLLECT_DIR="${OUT_DIR}/onpolicy_shard"
++  mkdir -p "${COLLECT_DIR}"
++  EXTRA_FLAGS+=(--collect-onpolicy-dir "${COLLECT_DIR}")
++fi
+ MERGE_FLAGS=()
+ if [ "${TRACE_STOP_CURVE}" = "1" ]; then
+   EXTRA_FLAGS+=(--trace-stop-curve)
+@@ -1105,6 +1168,41 @@
+ done
+ EVAL_PIDS=()
+ 
++# 7b. nav_v5 on-policy collection: no merge; verify the shard and upload it (COLLECT_COMPLETE last).
++if [ "${COLLECT_ONPOLICY}" = "1" ]; then
++  hab_py - "${COLLECT_DIR}" "${OUT_DIR}/w0_meta.json" <<'PYC' || { echo "FATAL: collected shard failed its checks" >&2; exit 8; }
++import hashlib, json, sys
++from pathlib import Path
++import nav_v5_onpolicy as v5
++d = Path(sys.argv[1]); meta = json.loads(Path(sys.argv[2]).read_text())
++idx = json.loads((d / "index.json").read_text()); done = json.loads((d / "DONE.json").read_text())
++assert meta.get("status") == "WORKER_COMPLETE" and meta.get("collect_onpolicy") is True, meta.get("status")
++assert done["index_sha256"] == hashlib.sha256((d / "index.json").read_bytes()).hexdigest()
++assert idx["num_episodes"] == len(meta["assigned_episode_ids"]) == len(done["files_sha256"]), (idx["num_episodes"], len(meta["assigned_episode_ids"]))
++for rel, h in done["files_sha256"].items():
++    assert hashlib.sha256((d / rel).read_bytes()).hexdigest() == h, rel
++bad = [s for s in idx["scenes"] if v5.scene_key(s) not in {x.lower() for x in v5.TRAIN56_SCENES}]
++assert not bad, bad
++pc = meta.get("parity_check") or {}
++assert pc.get("pass") is True, pc
++print("[collect] shard OK", json.dumps({"episodes": idx["num_episodes"], "steps": idx["total_steps"], **idx["totals"]}))
++PYC
++  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_START ${GCS_DST}"
++  gcloud storage cp -r "${COLLECT_DIR}" "${GCS_DST}/" || { echo "FATAL: shard upload failed" >&2; exit 9; }
++  for f in w0_meta.json w0_episodes.jsonl w0_parity_check.json w0_parity_train.jsonl w0_parity_eval.jsonl; do
++    [ -f "${OUT_DIR}/${f}" ] && { gcloud storage cp "${OUT_DIR}/${f}" "${GCS_DST}/${f}" || { echo "FATAL: upload failed ${f}" >&2; exit 9; }; }
++  done
++  gcloud storage cp -r "${LOG_DIR}" "${GCS_DST}/" || echo "WARNING: log upload failed" >&2
++  UPLOADED_FAIL_LOGS=1
++  want_n=$(hab_py -c "import json; print(len(json.load(open('${COLLECT_DIR}/DONE.json'))['files_sha256']))")
++  got_n=$(gcloud storage ls "${GCS_DST}/onpolicy_shard/episodes/" 2>/dev/null | grep -c '\.npz$' || true)
++  [ "${got_n}" = "${want_n}" ] || { echo "FATAL: post-upload check: ${got_n} remote npz != ${want_n}" >&2; exit 9; }
++  printf '{"status": "COLLECT_COMPLETE", "episodes": %s, "utc": "%s"}\n' "${want_n}" "$(date -u +%FT%TZ)" > "${OUT_DIR}/COLLECT_COMPLETE"
++  gcloud storage cp "${OUT_DIR}/COLLECT_COMPLETE" "${GCS_DST}/COLLECT_COMPLETE" || { echo "FATAL: upload failed COLLECT_COMPLETE" >&2; exit 9; }
++  echo "[$(date -u +%FT%TZ)] GCS_UPLOAD_DONE ${GCS_DST} (collect: ${want_n} episodes, COLLECT_COMPLETE)"
++  exit 0
++fi
++
+ # 8. Fail-closed merge: completeness + zero duplicates + pooled CIs/latency
+ hab_py "${CODE_DIR}/eval_nav_closed_loop.py" --merge-only --num-workers "${EVAL_WORKERS}" \
+   --split-key "${SPLIT}" --split-manifest "${SPLIT_MANIFEST}" --max-episodes "${MAX_EPISODES}" \
+@@ -1125,6 +1223,11 @@
+ for f in "${REQUIRED[@]}" "${OPTIONAL[@]}"; do
+   gcloud storage cp "${OUT_DIR}/${f}" "${GCS_DST}/${f}" || { echo "FATAL: upload failed ${f}" >&2; exit 9; }
+ done
++for w in $(seq 0 $((EVAL_WORKERS - 1))); do  # nav_v5 parity-check records (present when PARITY_CHECK=1)
++  for f in "w${w}_parity_check.json" "w${w}_parity_train.jsonl" "w${w}_parity_eval.jsonl"; do
++    [ -f "${OUT_DIR}/${f}" ] && { gcloud storage cp "${OUT_DIR}/${f}" "${GCS_DST}/${f}" || echo "WARNING: upload failed ${f}" >&2; }
++  done
++done
+ gcloud storage cp -r "${LOG_DIR}" "${GCS_DST}/" || echo "WARNING: log upload failed" >&2
+ UPLOADED_FAIL_LOGS=1
+ for f in "${REQUIRED[@]}" EVAL_COMPLETE; do
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/orchard_train_nav_vla.sh	2026-11-30 10:32:43.213864562 -0500
++++ work_nav_e2e_vla/orchard_train_nav_vla.sh	2026-12-01 10:24:29.000000000 -0500
+@@ -31,6 +31,9 @@
+ #   # Nav VLA v4 STOP-collapse recipe (needs the v4 code tar; uploads best_bundle/ + final_bundle/):
+ #   GCS_CODE_TAR=gs://cmu-gpucloud-jjyeung/nav_e2e_vla/code/nav_e2e_code_v4_fsdp2.tar.zst NAV_RECIPE=v4 ARM=N0 \
+ #     spatial_v2/orchard_submit_gcs.sh train_nav
++#   # nav_v5 on-policy fine-tune (N0/N1): start from an exported bundle, mix collected on-policy states 50/50:
++#   INIT_NAV_BUNDLE_GCS=gs://.../best_bundle INIT_NAV_BUNDLE_WEIGHTS_SHA256=<64 hex> \
++#     ONPOLICY_SHARDS_GCS="gs://.../collect_run_a gs://.../collect_run_b" ONPOLICY_BATCH_FRAC=0.5 NAV_RECIPE=v4 ...
+ #   # Legacy DeepSpeed ZeRO-3 opt-in:
+ #   SHARDING=deepspeed sbatch -J a15_cot_apnav01 orchard_train_nav_vla.sh N0 2500 17
+ #   # Env form (positional args win; otherwise exported ARM / STEPS / SEED; defaults N0 / 2500 / 17):
+@@ -391,6 +394,94 @@
+     ;;
+ esac
+ 
++# 4b. nav_v5: initial bundle (BEST_BUNDLE_READY verified, weights sha256 pinned) + collected on-policy shards
++NAV5_FLAGS=()
++INIT_NAV_BUNDLE_GCS="${INIT_NAV_BUNDLE_GCS:-}"
++ONPOLICY_SHARDS_GCS="${ONPOLICY_SHARDS_GCS:-}"
++ONPOLICY_BATCH_FRAC="${ONPOLICY_BATCH_FRAC:-0.5}"
++if [ -n "${INIT_NAV_BUNDLE_GCS}" ]; then
++  case "${ARM}" in N0|N1) ;; *) echo "REFUSED: INIT_NAV_BUNDLE_GCS supports ARM=N0|N1 only" >&2; exit 4 ;; esac
++  [[ "${INIT_NAV_BUNDLE_WEIGHTS_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "FATAL: INIT_NAV_BUNDLE_WEIGHTS_SHA256 must be 64 hex" >&2; exit 2; }
++  INIT_BUNDLE_DIR="${STAGE_ROOT}/init_nav_bundle"
++  mkdir -p "${INIT_BUNDLE_DIR}"
++  echo "[$(date -u +%FT%TZ)] Staging init bundle ${INIT_NAV_BUNDLE_GCS}"
++  gcloud storage cp -r "${INIT_NAV_BUNDLE_GCS%/}/*" "${INIT_BUNDLE_DIR}/"
++  "${PYTHON_BIN}" -B - "${INIT_BUNDLE_DIR}" "${INIT_NAV_BUNDLE_WEIGHTS_SHA256}" <<'PYI' || { echo "FATAL: init bundle failed its READY / sha256 check" >&2; exit 4; }
++import hashlib, json, sys
++from pathlib import Path
++b, want = Path(sys.argv[1]), sys.argv[2]
++m = json.loads((b / "BEST_BUNDLE_READY.json").read_text())
++assert m.get("status") == "READY" and m.get("hash_scope") == "recursive", m.get("status")
++files = dict(m.get("files_sha256") or {})
++disk = sorted(p.relative_to(b).as_posix() for p in b.rglob("*") if p.is_file() and p.name != "BEST_BUNDLE_READY.json")
++assert sorted(files) == disk, (sorted(set(files) ^ set(disk)))[:10]
++for name, h in files.items():
++    d = hashlib.sha256()
++    with open(b / name, "rb") as f:
++        for chunk in iter(lambda: f.read(1 << 24), b""):
++            d.update(chunk)
++    assert d.hexdigest() == h, name
++assert m["weights_sha256"] == want and files[m["weights_file"]] == want, (m["weights_sha256"], want)
++print(f"[init_bundle] READY step={m.get('step')} {m['weights_file']} sha256={want} ({len(files)} files verified)")
++PYI
++  NAV5_FLAGS+=(--init-nav-bundle "${INIT_BUNDLE_DIR}")
++fi
++if [ -n "${ONPOLICY_SHARDS_GCS}" ]; then
++  [ -n "${BALANCED_BATCH_QUOTA}" ] || { echo "FATAL: ONPOLICY_SHARDS_GCS needs BALANCED_BATCH_QUOTA" >&2; exit 2; }
++  ONP_DIRS=""; _k=0
++  for _u in ${ONPOLICY_SHARDS_GCS//,/ }; do
++    _d="${STAGE_ROOT}/onpolicy_${_k}"; mkdir -p "${_d}"
++    gcloud storage ls "${_u%/}/COLLECT_COMPLETE" >/dev/null || { echo "FATAL: ${_u} has no COLLECT_COMPLETE" >&2; exit 4; }
++    echo "[$(date -u +%FT%TZ)] Staging on-policy shard ${_u%/}/onpolicy_shard -> ${_d}"
++    gcloud storage cp -r "${_u%/}/onpolicy_shard" "${_d}/"
++    "${PYTHON_BIN}" -B - "${_d}/onpolicy_shard" <<'PYO' || { echo "FATAL: on-policy shard ${_u} failed its checks" >&2; exit 4; }
++import hashlib, json, sys
++from pathlib import Path
++d = Path(sys.argv[1])
++done = json.loads((d / "DONE.json").read_text()); idx = json.loads((d / "index.json").read_text())
++assert done["status"] == "DONE" and done["index_sha256"] == hashlib.sha256((d / "index.json").read_bytes()).hexdigest()
++for rel, h in done["files_sha256"].items():
++    assert hashlib.sha256((d / rel).read_bytes()).hexdigest() == h, rel
++print(f"[onpolicy] {d}: {idx['num_episodes']} episodes, {idx['total_steps']} states, scenes {len(idx['scenes'])}, totals {json.dumps(idx['totals'])}")
++PYO
++    ONP_DIRS="${ONP_DIRS:+${ONP_DIRS},}${_d}/onpolicy_shard"; _k=$((_k + 1))
++  done
++  # The staged shards together must be exactly the frozen collection manifest's episodes (no duplicate, none missing,
++  # training scenes only), each collected by the pinned bundle step, with < 5% follower failures.
++  "${PYTHON_BIN}" -B - "${CODE_DIR}/manifests/r2rce_train_onpolicy_v5_manifest.json" "${ONP_DIRS}" <<'PYU' || { echo "FATAL: on-policy shard union check failed" >&2; exit 4; }
++import json, sys
++from pathlib import Path
++man = json.loads(Path(sys.argv[1]).read_text())["splits"]["train_onpolicy_v5"]
++want = [str(e) for e in man["episode_ids"]]
++got, fails, states = [], 0, 0
++for d in sys.argv[2].split(","):
++    idx = json.loads((Path(d) / "index.json").read_text())
++    got += [str(e["episode_id"]) for e in idx["episodes"]]
++    fails += int(idx["totals"]["follower_fail_states"]); states += int(idx["total_steps"])
++    wr = (idx.get("collection") or {}).get("worker_ready") or {}
++    print(f"[onpolicy] {d}: bundle={idx['collection'].get('bundle_dir')} ready_keys={sorted(wr)[:6]}")
++dups = sorted({e for e in got if got.count(e) > 1})
++assert not dups, f"duplicate on-policy episodes {dups[:10]}"
++assert sorted(got) == sorted(want), f"union != manifest: missing {sorted(set(want) - set(got))[:10]} extra {sorted(set(got) - set(want))[:10]}"
++assert states > 0 and fails <= 0.05 * states, f"follower failures {fails}/{states}"
++print(f"[onpolicy] union OK: {len(got)} episodes = manifest, {states} states, follower failures {fails}")
++PYU
++  NAV5_FLAGS+=(--onpolicy-shard-dirs "${ONP_DIRS}" --onpolicy-batch-frac "${ONPOLICY_BATCH_FRAC}")
++fi
++echo "[$(date -u +%FT%TZ)] nav_v5 flags=[${NAV5_FLAGS[*]:-}]"
++# nav_v6 (lane nav_explore_1201): history-shortcut knobs; defaults reproduce v5 exactly.
++#   KEYFRAME_WEIGHT     move-loss weight on demonstration frames whose action differs from the previous one (1 = off)
++#   HISTORY_WINDOW_MAX  random history window cap in steps (0 = off); HISTORY_WINDOW_PROB its per-item probability
++KEYFRAME_WEIGHT="${KEYFRAME_WEIGHT:-1}"
++HISTORY_WINDOW_MAX="${HISTORY_WINDOW_MAX:-0}"
++HISTORY_WINDOW_PROB="${HISTORY_WINDOW_PROB:-0}"
++is_nonneg_num() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
++is_nonneg_num "${KEYFRAME_WEIGHT}" || { echo "FATAL: KEYFRAME_WEIGHT must be a number >= 1" >&2; exit 2; }
++case "${HISTORY_WINDOW_MAX}" in ''|*[!0-9]*) echo "FATAL: HISTORY_WINDOW_MAX must be a non-negative integer" >&2; exit 2 ;; esac
++is_nonneg_num "${HISTORY_WINDOW_PROB}" || { echo "FATAL: HISTORY_WINDOW_PROB must be in [0, 1]" >&2; exit 2; }
++NAV5_FLAGS+=(--keyframe-weight "${KEYFRAME_WEIGHT}" --history-window-max "${HISTORY_WINDOW_MAX}" --history-window-prob "${HISTORY_WINDOW_PROB}")
++echo "[$(date -u +%FT%TZ)] nav_v6 flags: keyframe_weight=${KEYFRAME_WEIGHT} history_window_max=${HISTORY_WINDOW_MAX} history_window_prob=${HISTORY_WINDOW_PROB}"
++
+ # 5. Launch 4x H100 training (default: PyTorch FSDP2 FP32-master/BF16-compute; legacy opt-in: SHARDING=deepspeed)
+ EXTRA_FLAGS=()
+ if [ "${FACTORIZED_STOP_HEAD}" = "1" ]; then
+@@ -490,6 +581,7 @@
+   --action-weight-cap "${ACTION_WEIGHT_CAP}" \
+   "${EXTRA_FLAGS[@]}" \
+   ${V4_FLAGS[@]+"${V4_FLAGS[@]}"} \
++  ${NAV5_FLAGS[@]+"${NAV5_FLAGS[@]}"} \
+   --warmup-steps "${WARMUP_STEPS}" \
+   --seed "${SEED}" || rc=$?
+ 
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/test_nav_v5_collect_pipeline.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/test_nav_v5_collect_pipeline.py	2026-12-01 10:14:27.000000000 -0500
+@@ -0,0 +1,229 @@
++"""nav_v5 end-to-end CPU test of the evaluator's collection path (nav_habitat024 python, real Habitat navmesh + real
++follower + real navrun metrics; frames synthesized from the pose at 512 px because CPU mode has no renderer; the
++policy worker is replaced by an in-process fake that logs exactly what it was shown).
++
++Checks: the collector refuses non-collection splits / scenes; the parity check passes on training-pipeline frames and
++FAILS on native frames; every stored state's frame bytes decode to exactly the frame the policy saw at that step;
++geodesic distance / follower label / proprio are attached to the same step; STOP is suppressed; index/DONE hashes.
++Usage: python -B test_collect_pipeline.py <code_dir> <navrun_root> <tmp_dir>
++"""
++import dataclasses
++import hashlib
++import json
++import math
++import os
++import sys
++import types
++from pathlib import Path
++
++import numpy as np
++
++code_dir, navrun_root, tmp = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
++tmp.mkdir(parents=True, exist_ok=True)
++sys.path.insert(0, navrun_root)
++sys.path.insert(0, str(code_dir))
++os.environ["NAV_EPISODE_SLICE"] = "0:3"
++import navrun.sim as real_sim  # noqa: E402
++import eval_nav_closed_loop as evm  # noqa: E402
++import nav_v5_onpolicy as v5  # noqa: E402
++from nav_dataset import ACTION_NAMES, compute_causal_proprio, decode_rgb_jpeg, encode_rgb_jpeg  # noqa: E402
++
++
++def synth_frame(pos, heading, px):
++    """Deterministic pose-dependent image with fine texture (so resize/JPEG differences are visible)."""
++    g = np.arange(px, dtype=np.float32)
++    xx, yy = np.meshgrid(g, g)
++    a = 40.0 * np.sin(xx * 0.37 + 3.0 * heading) + 40.0 * np.cos(yy * 0.29 + pos[0] * 2.0)
++    b = 30.0 * np.sin((xx + yy) * 0.11 + pos[2] * 3.0)
++    img = np.stack([128 + a, 128 + b, 128 + 0.5 * (a - b)], axis=-1)
++    return np.clip(img, 0, 255).astype(np.uint8)
++
++
++class CpuEnvironment(real_sim.Environment):
++    """Real navmesh agent (CPU mode); frame() synthesizes a config.rgb_px image from the pose."""
++
++    def __init__(self, config=None, scenes=real_sim.SCENES):
++        self.render_px = int(config.rgb_px)
++        super().__init__(config=dataclasses.replace(config, render=False), scenes=scenes)
++
++    def frame(self):
++        return synth_frame(self.position, self.heading, self.render_px)
++
++
++fake_sim = types.ModuleType("navrun.sim")
++fake_sim.Environment = CpuEnvironment
++sys.modules["navrun.sim"] = fake_sim
++
++
++def fake_model(rgb):
++    m = rgb.astype(np.float32).mean() / 255.0
++    s = rgb[::7, ::5].astype(np.float32).std() / 255.0
++    return {"stop_logit": float(5 * m - 2.6 + s), "move": [float(m), float(s), float(0.5 * m + s * 0.1)],
++            "rem": float(10 * m + s)}
++
++
++LOG = []
++
++
++class FakeClient:
++    def __init__(self, **kw):
++        self.suppress = kw.get("suppress_stop")
++        self.ready_info = {"ready": True, "fake": True, "suppress_stop": self.suppress}
++        self.pid = 0
++        self.t = 0
++
++    def reset(self, episode_id, instruction):
++        self.ep, self.t = str(episode_id), 0
++
++    def step(self, rgb_hwc, proprio, temperature=0.0):
++        out = fake_model(rgb_hwc)
++        p = 1.0 / (1.0 + math.exp(-out["stop_logit"]))
++        al = [out["stop_logit"]] + out["move"]
++        act = 0 if p >= 0.5 else 1 + int(np.argmax(out["move"]))
++        LOG.append({"ep": self.ep, "t": self.t, "md5": hashlib.md5(rgb_hwc.tobytes()).hexdigest(),
++                    "proprio": [float(x) for x in proprio], "act": act})
++        self.t += 1
++        probs = [p] + [(1 - p) / 3] * 3
++        return {"action_id": act, "stop_prob": p, "action_probs": probs, "action_logits": al,
++                "aux_polar": [0.0, 0.0, 1.0], "pred_rem_dist_m": out["rem"], "policy_ms": 1.0}
++
++    def close(self, timeout_s=0):
++        pass
++
++
++evm.PolicyIPCClient = FakeClient
++evm.validate_eval_bundle_for_closed_loop = lambda *a, **k: None
++
++
++def fake_trainside(bundle_dir, worker_python, worker_pythonpath, cvd, shard_dir, episode_ids, allowed_scenes, out,
++                   timeout_s=900.0):
++    """Training-side stand-in: the same fake model on the STORED shard frames (decoded as the dataset decodes)."""
++    idx = json.loads((Path(shard_dir) / "index.json").read_text())
++    by = {e["episode_id"]: e for e in idx["episodes"]}
++    with open(out, "w") as f:
++        for eid in episode_ids:
++            with np.load(Path(shard_dir) / by[eid]["shard_relpath"]) as z:
++                jb, off, acts = z["jpeg_bytes"], z["jpeg_offsets"], z["actions"]
++            for t in range(len(acts)):
++                o = fake_model(decode_rgb_jpeg(jb[off[t]:off[t + 1]].tobytes(), image_size=256))
++                f.write(json.dumps({"episode_id": eid, "step": t, "stop_logit": o["stop_logit"],
++                                    "move_argmax": 1 + int(np.argmax(o["move"])), "pred_rem_m": o["rem"]}) + "\n")
++
++
++v5.run_parity_trainside = fake_trainside
++
++# ---- demonstration shards for the parity check: follower paths rendered at 512 + training resize/JPEG ----
++man_path = code_dir / "manifests" / "r2rce_train_onpolicy_v5_manifest.json"
++man = json.loads(man_path.read_text())
++ids = man["splits"][v5.COLLECT_SPLIT_KEY]["episode_ids"][:3]
++from navrun.config import Config  # noqa: E402
++from navrun.episodes import load_split  # noqa: E402
++from navrun.paths import R2R  # noqa: E402
++
++eps = {e.episode_id: e for e in load_split("train", R2R)}
++shards = tmp / "demo_shards"
++(shards / "episodes").mkdir(parents=True, exist_ok=True)
++env = CpuEnvironment(Config(render=True, rgb_px=512, step_cap=500))
++recs = []
++for eid in ids:
++    ep = eps[eid]
++    env.reset(ep)
++    fol = v5.make_follower(env)
++    jp, pos, hds, acts = [], [], [], []
++    for t in range(35):
++        a = v5.follower_action_id(fol, ep.goal)
++        jp.append(encode_rgb_jpeg(env.frame(), image_size=256, quality=90))
++        pos.append(env.position.copy())
++        hds.append(env.heading)
++        a = 0 if t == 34 else a
++        acts.append(a)
++        if a == 0:
++            break
++        env.step(ACTION_NAMES[a])
++    off = np.zeros(len(jp) + 1, dtype=np.int64)
++    for i, b in enumerate(jp):
++        off[i + 1] = off[i] + len(b)
++    np.savez(shards / "episodes" / f"ep_{eid}.npz", jpeg_bytes=np.frombuffer(b"".join(jp), dtype=np.uint8),
++             jpeg_offsets=off, actions=np.asarray(acts), positions=np.asarray(pos, np.float32),
++             headings=np.asarray(hds, np.float32), proprio=np.zeros((len(jp), 8), np.float32),
++             aux_polar=np.zeros((len(jp), 3), np.float32), polar_valid=np.ones(len(jp), np.float32))
++    recs.append({"episode_id": eid, "trajectory_id": ep.trajectory_id, "scene": ep.scene, "instruction": ep.instruction,
++                 "num_steps": len(jp), "shard_relpath": f"episodes/ep_{eid}.npz"})
++env.close()
++(shards / "index.json").write_text(json.dumps({"schema": "r2rce_e2e_causal_shards_v1", "episodes": recs}))
++(shards / "DONE.json").write_text(json.dumps({"status": "DONE"}))
++print("DEMO_SHARDS", [(r["episode_id"], r["scene"], r["num_steps"]) for r in recs])
++
++common = dict(bundle_dir=str(tmp / "nobundle"), split_key=v5.COLLECT_SPLIT_KEY, split_manifest_path=man_path,
++              max_steps=40, image_size=256, worker_idx=0, num_workers=1, parity_shard_dir=shards, parity_episodes=2)
++
++# ---- refusals ----
++for bad in ({"split_key": "train_cal_dev"}, {"collect_onpolicy_dir": None}, {"frame_pipeline": v5.FRAME_PIPELINE_NATIVE},
++            {"temperature": 0.5}):
++    kw = dict(common, collect_onpolicy_dir=tmp / "refused", out_dir=tmp / "refused_out")
++    kw.update(bad)
++    try:
++        evm.evaluate_closed_loop(**kw)
++        raise SystemExit(f"FAIL: accepted {bad}")
++    except (ValueError, RuntimeError) as e:
++        print("REFUSED_OK", bad, str(e)[:90])
++
++# ---- parity must FAIL on native 256 px frames (the pre-v5 evaluator input) ----
++nat_env = CpuEnvironment(Config(render=True, rgb_px=256, step_cap=500))
++LOG.clear()
++v5.run_parity_evalside(nat_env, FakeClient(), [eps[i] for i in ids[:2]], shards, json.loads((shards / "index.json").read_text()),
++                       compute_causal_proprio, tmp / "native_parity_eval.jsonl")
++fake_trainside(None, None, None, None, shards, ids[:2], None, tmp / "native_parity_train.jsonl")
++res_nat = v5.compare_parity(tmp / "native_parity_train.jsonl", tmp / "native_parity_eval.jsonl")
++print("NATIVE_PARITY", json.dumps({k: res_nat[k] for k in ("pass", "failed", "psnr_median_db", "abs_dstop_logit_median")}))
++assert res_nat["pass"] is False, "parity check must fail on native frames"
++
++# ---- the real collection run (train pipeline) ----
++LOG.clear()
++out = tmp / "collect_out"
++shard_out = out / "onpolicy_shard"
++meta = evm.evaluate_closed_loop(**dict(common, out_dir=out, collect_onpolicy_dir=shard_out))
++pc = meta["parity_check"]
++print("PARITY", json.dumps({k: pc[k] for k in ("pass", "frames", "psnr_median_db", "abs_dstop_logit_median", "move_agreement")}))
++assert pc["pass"] is True
++assert meta["frame_pipeline"] == v5.FRAME_PIPELINE_TRAIN and meta["render_px"] == 512 and meta["collect_onpolicy"]
++idx = json.loads((shard_out / "index.json").read_text())
++done = json.loads((shard_out / "DONE.json").read_text())
++assert done["index_sha256"] == hashlib.sha256((shard_out / "index.json").read_bytes()).hexdigest()
++assert idx["num_episodes"] == 3 and all(v5.scene_key(s) in {x.lower() for x in v5.TRAIN56_SCENES} for s in idx["scenes"])
++# The collection LOG entries come after the parity replays: take the last 3 x 40 policy calls.
++coll = LOG[-3 * 40:]
++by_ep = {}
++for r in coll:
++    by_ep.setdefault(r["ep"], []).append(r)
++env2 = CpuEnvironment(Config(render=True, rgb_px=512, step_cap=500))
++for rec in idx["episodes"]:
++    with np.load(shard_out / rec["shard_relpath"]) as z:
++        arr = {k: z[k] for k in z.files}
++    seen = by_ep[rec["episode_id"]]
++    n = len(arr["actions"])
++    assert n == len(seen) == 40, (n, len(seen))
++    for t in range(n):
++        fr = decode_rgb_jpeg(arr["jpeg_bytes"][arr["jpeg_offsets"][t]:arr["jpeg_offsets"][t + 1]].tobytes(), image_size=256)
++        assert hashlib.md5(fr.tobytes()).hexdigest() == seen[t]["md5"], f"frame/state misaligned at t={t}"
++        assert np.allclose(arr["proprio"][t], seen[t]["proprio"]), f"proprio misaligned at t={t}"
++        assert arr["policy_actions"][t] != 0, "STOP not suppressed"
++        assert arr["policy_actions"][t] == (seen[t]["act"] if seen[t]["act"] != 0 else arr["policy_actions"][t])
++    # replay the executed policy actions in a fresh env: geodesic distance and follower label of state t
++    ep = eps[rec["episode_id"]]
++    env2.reset(ep)
++    fol = v5.make_follower(env2)
++    for t in range(n):
++        assert np.allclose(env2.position, arr["positions"][t], atol=1e-4), f"position misaligned at t={t}"
++        d = env2.distance()
++        assert abs(d - float(arr["geodesic_m"][t])) < 1e-3, f"geodesic misaligned at t={t}"
++        assert v5.follower_action_id(fol, ep.goal) == int(arr["actions"][t]), f"follower label misaligned at t={t}"
++        assert float(arr["stop_target"][t]) == float(d <= 1.0 or int(arr["actions"][t]) == 0)
++        env2.step(ACTION_NAMES[int(arr["policy_actions"][t])])
++    print(f"EPISODE_OK {rec['episode_id']} n={n} stop_tgt={rec['stop_target_states']} blocked={rec['blocked_forward']} "
++          f"off1m={rec['off_path_1m_states']} match_follower={rec['policy_matches_follower']}")
++env2.close()
++rows = [json.loads(l) for l in (out / "w0_episodes.jsonl").read_text().splitlines()]
++assert all(len(r["v5_actions"]) == r["steps"] == len(r["v5_trace"]) for r in rows)
++print("NO_MODEL_RULE", json.dumps(v5.no_model_walk_rule(rows)))
++print("COLLECT_PIPELINE_TESTS_PASS")
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/test_nav_v5_dataset_trainer.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/test_nav_v5_dataset_trainer.py	2026-12-01 10:14:27.000000000 -0500
+@@ -0,0 +1,188 @@
++"""nav_v5 CPU tests of the trainer side (p1cpu python: torch + transformers). Inputs come from
++test_collect_pipeline.py (<tmp>/demo_shards and <tmp>/collect_out/onpolicy_shard).
++
++1. A collected shard round-trips through R2RCETrajectoryDataset into a batch with the right targets: frames/history of
++   that state, follower action label, remaining distance = geodesic distance, v4 STOP target, polar masked.
++2. Refusals: tampered STOP targets, an on-policy episode in a non-training scene.
++3. OnPolicyMixStepSampler: every micro-batch is exactly half on-policy; the demonstration half keeps the v4 quota.
++4. The trainer CLI (tiny Qwen3.5, FSDP2 on 2 CPU ranks): --init-nav-bundle copies every tensor of a bundle, and a
++   2-step fine-tune with --onpolicy-shard-dirs runs end to end and exports a final bundle.
++Usage: PYTHONPATH=<code_dir>:<repo_root with spatial_v2> python -B test_dataset_trainer.py <code_dir> <tmp>
++"""
++import copy
++import json
++import os
++import shutil
++import socket
++import subprocess
++import sys
++from pathlib import Path
++
++import numpy as np
++import torch
++
++code_dir, tmp = Path(sys.argv[1]), Path(sys.argv[2])
++sys.path.insert(0, str(code_dir))
++from nav_dataset import (  # noqa: E402
++    R2RCETrajectoryDataset, decode_rgb_jpeg, nav_collate_fn, select_causal_history_indices,
++)
++import train_nav_vla as T  # noqa: E402
++
++demo = tmp / "demo_shards"
++onp = tmp / "collect_out" / "onpolicy_shard"
++TRAIN56 = json.loads((code_dir / "manifests" / "r2rce_train_onpolicy_v5_manifest.json").read_text())
++G4 = code_dir / "manifests" / "r2rce_g4_split_manifest.json"
++blocked = T.get_blocked_eval_scenes(G4)
++allowed, excl = T.filter_excluded_scenes(demo, "1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F")
++ds = R2RCETrajectoryDataset(shard_dir=demo, history_frames=8, image_size=256, history_mode="hybrid_4g4r",
++                            allowed_scenes=allowed, blocked_scenes=blocked, load_action_labels=True, stop_radius_m=1.0,
++                            onpolicy_shard_dirs=[onp])
++flags = ds.sample_is_onpolicy
++n_onp = sum(flags)
++n_demo = len(ds) - n_onp
++assert n_onp > 0 and not any(flags[:n_demo]) and all(flags[n_demo:]), "on-policy samples must be the tail"
++idx = json.loads((onp / "index.json").read_text())
++assert n_onp == sum(int(e["train_states"]) for e in idx["episodes"])
++checked = 0
++for i in range(n_demo, len(ds)):
++    e_local, t = ds.samples[i]
++    ep = ds.episodes[e_local]
++    with np.load(ep["_shard_abspath"]) as z:
++        arr = {k: z[k] for k in z.files}
++    it = ds[i]
++    hist = select_causal_history_indices(t, 8, mode="hybrid_4g4r")
++    for slot, ti in enumerate(hist):
++        want = decode_rgb_jpeg(arr["jpeg_bytes"][arr["jpeg_offsets"][ti]:arr["jpeg_offsets"][ti + 1]].tobytes(), image_size=256)
++        assert torch.equal(it["rgb_history"][slot].permute(1, 2, 0), torch.from_numpy(want)), (i, slot)
++    assert bool(it["frame_mask"][: len(hist)].all()) and not bool(it["frame_mask"][len(hist):].any())
++    assert int(it["action_gt"]) == int(arr["actions"][t])
++    assert abs(float(it["rem_dist_m"]) - float(arr["geodesic_m"][t])) < 1e-5
++    assert abs(float(it["rem_dist_gt"]) - float(np.log1p(arr["geodesic_m"][t]))) < 1e-5
++    assert float(it["rem_dist_valid"]) == 1.0 and float(it["polar_valid"]) == 0.0
++    want_stop = float(arr["geodesic_m"][t] <= 1.0 or int(arr["actions"][t]) == 0)
++    assert float(it["stop_target"]) == want_stop == float(arr["stop_target"][t])
++    assert ds.sample_stop_flags[i] == (want_stop > 0.5) and ds.sample_actions[i] == int(arr["actions"][t])
++    assert torch.allclose(it["proprio"][len(hist) - 1], torch.from_numpy(arr["proprio"][t]))
++    checked += 1
++batch = nav_collate_fn([ds[0], ds[n_demo], ds[1], ds[n_demo + 5]])
++assert batch["rgb_history"].shape == (4, 8, 3, 256, 256) and batch["rem_dist_valid"].tolist()[1] == 1.0
++print(f"ROUNDTRIP_OK demo={n_demo} onpolicy={n_onp} checked={checked} batch_stop={batch['stop_target'].tolist()} "
++      f"batch_rem={[round(x, 2) for x in batch['rem_dist_m'].tolist()]}")
++
++# 2. refusals
++bad = tmp / "bad_onp"
++if not bad.exists():
++    shutil.copytree(onp, bad)
++f0 = bad / idx["episodes"][0]["shard_relpath"]
++with np.load(f0) as z:
++    arr = {k: z[k] for k in z.files}
++arr["stop_target"] = 1.0 - arr["stop_target"]
++np.savez(str(f0), **arr)
++try:
++    R2RCETrajectoryDataset(shard_dir=demo, history_frames=8, image_size=256, history_mode="hybrid_4g4r",
++                           allowed_scenes=allowed, blocked_scenes=blocked, load_action_labels=True, stop_radius_m=1.0,
++                           onpolicy_shard_dirs=[bad])
++    raise SystemExit("FAIL: tampered stop_target accepted")
++except ValueError as e:
++    print("REFUSES_TAMPERED_STOP_OK", str(e)[-60:])
++try:
++    R2RCETrajectoryDataset(shard_dir=demo, history_frames=8, image_size=256, history_mode="hybrid_4g4r",
++                           allowed_scenes=[s for s in allowed if s != idx["episodes"][0]["scene"]], blocked_scenes=blocked,
++                           load_action_labels=True, stop_radius_m=1.0, onpolicy_shard_dirs=[onp])
++    raise SystemExit("FAIL: on-policy episode in a non-allowed scene accepted")
++except RuntimeError as e:
++    print("REFUSES_NON_TRAINING_SCENE_OK", str(e)[:80])
++
++# 3. sampler composition (rank 0 and 1)
++quota = [1, 9, 3, 3]
++for rank in (0, 1):
++    base = T.BalancedQuotaStepSampler(sample_actions=ds.sample_actions[:n_demo], sample_is_recovery=ds.sample_is_recovery[:n_demo],
++                                      quota=quota, num_steps=200, step_samples_per_rank=16, seed=17, rank=rank,
++                                      sample_stop_flags=ds.sample_stop_flags[:n_demo])
++    mix = T.OnPolicyMixStepSampler(base, list(range(n_demo, len(ds))), num_steps=300, batch_size=4, grad_accum=4, frac=0.5,
++                                   seed=17, rank=rank)
++    seq = list(iter(mix))
++    assert len(seq) == len(mix) == 300 * 16
++    for b in range(0, len(seq), 4):
++        assert sum(1 for x in seq[b:b + 4] if x >= n_demo) == 2, "micro-batch is not half on-policy"
++    demo_seq = [x for x in seq if x < n_demo]
++    eff = [0 if ds.sample_stop_flags[x] else ds.sample_actions[x] for x in demo_seq]
++    for blk in range(0, len(eff), 16):
++        assert np.bincount(eff[blk:blk + 16], minlength=4).tolist() == quota, "demo half lost the v4 quota"
++    assert seq == list(iter(mix)), "sampler not deterministic"
++print("SAMPLER_OK every micro-batch 2 demo + 2 on-policy; demo half = exact 1:9:3:3 per 2 steps")
++
++
++# 4. trainer CLI
++def port():
++    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
++
++
++EXCL = "1LXtFkjw3qL,5q7pvUzZiYa,7y3sRwLe3Va,VFuaQ6m2Qom,VLzqgDo317F"
++
++
++def cli(out_dir, extra, nproc=2, expect_fail=False):
++    cmd = [sys.executable, "-B", "-m", "torch.distributed.run", "--nproc_per_node", str(nproc), f"--master_port={port()}",
++           str(code_dir / "train_nav_vla.py"), "--arm", "N0", "--backbone-type", "qwen35", "--sharding", "fsdp2",
++           "--shard-dir", str(demo), "--split-manifest", str(G4), "--exclude-scenes", EXCL,
++           "--out-dir", str(out_dir), "--trainable-scope", "full", "--factorized-stop-head", "--subgoal-cond-move",
++           "--drop-prev-action", "--proprio-mode", "none", "--balanced-batch-quota", "1,9,3,3", "--history-mode", "hybrid_4g4r",
++           "--batch-size", "4", "--grad-accum", "4", "--history-frames", "8", "--image-size", "64",
++           "--head-dim", "64", "--head-num-heads", "4", "--num-workers", "0", "--tiny", "--stop-radius-m", "1.0",
++           "--no-stop-uses-polar-cond", "--use-rem-dist-head", "--rem-dist-weight", "0.5", "--stop-label-smoothing", "0.05",
++           "--warmup-steps", "1", *extra]
++    env = dict(os.environ, OMP_NUM_THREADS="2")
++    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1800)
++    if expect_fail:
++        return r
++    if r.returncode != 0:
++        print(r.stdout[-3000:]); print(r.stderr[-5000:])
++        raise SystemExit(f"FAIL: trainer rc={r.returncode}")
++    return r
++
++
++base_out = tmp / "train_base"
++if not (base_out / "final_bundle" / "nav_policy_config.json").is_file():
++    cli(base_out, ["--steps", "1", "--seed", "3"])
++from nav_policy import load_nav_policy_bundle  # noqa: E402
++
++init_pol, _ = load_nav_policy_bundle(base_out / "final_bundle", device="cpu", param_dtype=torch.float32)
++init_sd = {k: v.detach().clone() for k, v in init_pol.state_dict().items()}
++# 4a. load_init_nav_bundle into a differently seeded fresh policy reproduces the bundle exactly
++torch.manual_seed(123)
++fresh = T.Qwen35NavPolicy.from_backbone(cfg=copy.deepcopy(init_pol.cfg), param_dtype=torch.float32, gradient_checkpointing=False)
++diff_before = sum(int(not torch.equal(fresh.state_dict()[k], init_sd[k])) for k in init_sd)
++info = T.load_init_nav_bundle(fresh, str(base_out / "final_bundle"))
++diff_after = [k for k in init_sd if not torch.equal(fresh.state_dict()[k].float(), init_sd[k].float())]
++assert diff_before > 0 and not diff_after and info["tensors_copied"] == len(init_sd), (diff_before, diff_after[:3])
++bad_cfg = copy.deepcopy(init_pol.cfg)
++bad_cfg.history_frames = 4
++try:
++    T.load_init_nav_bundle(T.Qwen35NavPolicy.from_backbone(cfg=bad_cfg, param_dtype=torch.float32, gradient_checkpointing=False),
++                           str(base_out / "final_bundle"))
++    raise SystemExit("FAIL: mismatched config accepted")
++except ValueError:
++    pass
++print(f"INIT_BUNDLE_OK tensors={info['tensors_copied']} differed_before={diff_before} differ_after=0; mismatched cfg refused")
++# 4b'. only two of the five held-out scenes excluded -> refused
++EXCL_FULL = EXCL
++EXCL = "1LXtFkjw3qL,5q7pvUzZiYa"
++rr = cli(tmp / "train_refused", ["--steps", "1", "--onpolicy-shard-dirs", str(onp)], expect_fail=True)
++assert rr.returncode != 0 and "all five train_cal_dev scenes" in (rr.stdout + rr.stderr), rr.stderr[-800:]
++EXCL = EXCL_FULL
++print("REFUSES_PARTIAL_HOLDOUT_OK")
++# 4b. the fine-tune CLI: init bundle + on-policy shards, 2 steps, FSDP2 x 2 ranks
++ft_out = tmp / "train_ft"
++r = cli(ft_out, ["--steps", "2", "--seed", "17", "--init-nav-bundle", str(base_out / "final_bundle"),
++                 "--onpolicy-shard-dirs", str(onp), "--onpolicy-batch-frac", "0.5", "--verify-cold-reload"])
++ev = [json.loads(l) for l in r.stdout.splitlines() if l.startswith("{") and '"event"' in l]
++start = next(e for e in ev if e.get("event") == "train_start")
++init_ev = next(e for e in ev if e.get("event") == "init_nav_bundle")
++onp_info = start["balanced_quota"]["onpolicy"]
++assert onp_info["onpolicy_states"] == n_onp and onp_info["per_microbatch"] == {"demo": 2, "onpolicy": 2}
++assert init_ev["tensors_copied"] == len(init_sd)
++summ = json.loads((ft_out / "run_summary.json").read_text())
++assert (ft_out / "TRAIN_COMPLETE").is_file() and (ft_out / "final_bundle" / "policy_weights.safetensors").is_file()
++print("FINETUNE_CLI_OK", json.dumps({"onpolicy": onp_info, "init": init_ev["tensors_copied"],
++                                       "steps": summ.get("steps"), "final_loss": summ.get("final_loss")}))
++print("DATASET_TRAINER_TESTS_PASS")
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/test_nav_v5_follower_habitat.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/test_nav_v5_follower_habitat.py	2026-12-01 10:06:15.000000000 -0500
+@@ -0,0 +1,101 @@
++"""nav_v5 check on real Habitat 0.2.4 (CPU navmesh mode, no rendering): shortest-path follower labels, geodesic
++distances, the STOP target rule and the recorder arrays, on 3 collection episodes (training scenes only).
++Usage (nav_habitat024 python): python -B test_follower_habitat.py <code_dir> <navrun_root>
++"""
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++
++code_dir, navrun_root = sys.argv[1], sys.argv[2]
++sys.path.insert(0, navrun_root)
++sys.path.insert(0, code_dir)
++import nav_v5_onpolicy as v5  # noqa: E402
++from nav_dataset import compute_causal_proprio  # noqa: E402
++from navrun.config import Config  # noqa: E402
++from navrun.episodes import load_split  # noqa: E402
++from navrun.paths import R2R  # noqa: E402
++from navrun.sim import Environment  # noqa: E402
++
++man = json.loads((Path(code_dir) / "manifests" / "r2rce_train_onpolicy_v5_manifest.json").read_text())
++sp = man["splits"][v5.COLLECT_SPLIT_KEY]
++g4 = json.loads((Path(code_dir) / "manifests" / "r2rce_g4_split_manifest.json").read_text())
++v5.assert_collect_manifest_allowed(man, v5.COLLECT_SPLIT_KEY, g4)
++print("MANIFEST_SCOPE_OK", len(sp["episode_ids"]), "episodes", len(sp["scene_ids"]), "scenes")
++bad = dict(man)
++bad_sp = dict(sp, scene_ids=sp["scene_ids"] + ["1LXtFkjw3qL"])
++try:
++    v5.assert_collect_manifest_allowed({"splits": {v5.COLLECT_SPLIT_KEY: bad_sp}}, v5.COLLECT_SPLIT_KEY, g4)
++    raise SystemExit("FAIL: a train_cal_dev scene was accepted")
++except ValueError as e:
++    print("REFUSES_CAL_SCENE_OK", str(e)[:100])
++try:
++    v5.assert_collect_manifest_allowed(man, "train_cal_dev", g4)
++    raise SystemExit("FAIL: wrong split key accepted")
++except ValueError:
++    print("REFUSES_OTHER_SPLIT_OK")
++
++eps = {e.episode_id: e for e in load_split("train", R2R)}
++picked, seen = [], set()
++for eid in sp["episode_ids"]:
++    e = eps[eid]
++    if e.scene not in seen:
++        picked.append(e)
++        seen.add(e.scene)
++    if len(picked) == 3:
++        break
++v5.assert_collect_episodes_allowed(picked)
++env = Environment(config=Config(render=False, step_cap=400))
++rng = np.random.default_rng(0)
++for ep in picked:
++    # (a) following the follower from the start reaches the goal and ends with its STOP label
++    env.reset(ep)
++    fol = v5.make_follower(env)
++    d0 = env.distance()
++    labels = []
++    for t in range(400):
++        a = v5.follower_action_id(fol, ep.goal)
++        assert a is not None, "follower failed on a demonstration start"
++        a2 = v5.follower_action_id(fol, ep.goal)
++        assert a == a2, "follower label is not a pure function of the state"
++        labels.append(a)
++        if a == 0:
++            break
++        env.step(v5.ACTION_NAMES[a])
++    d_end = env.distance()
++    print(f"FOLLOW ep={ep.episode_id} scene={ep.scene} d0={d0:.2f} steps={len(labels)} d_end={d_end:.3f} last={labels[-1]}")
++    assert labels[-1] == 0 and d_end <= v5.FOLLOWER_GOAL_RADIUS_M + 1e-3, "follower did not reach the goal radius"
++    # (b) a perturbed rollout (biased random actions): labels at every visited state + recorder arrays
++    env.reset(ep)
++    fol = v5.make_follower(env)
++    rec = v5.OnPolicyRecorder(ep, v5.V4_STOP_RADIUS_M)
++    sp0, sh0 = env.position.copy(), float(env.heading)
++    dists = [env.distance()]
++    prev = -1
++    for t in range(150):
++        pos, hd = env.position.copy(), float(env.heading)
++        rec.add_state(b"\xff\xd8fake", pos, hd, compute_causal_proprio(sp0, sh0, pos, hd, prev), dists[t],
++                      v5.follower_action_id(fol, ep.goal))
++        act = int(rng.choice([1, 1, 1, 2, 3])) if t % 3 else (rec.follower[-1] if rec.follower[-1] > 0 else 1)
++        before = env.position.copy()
++        env.step(v5.ACTION_NAMES[act])
++        disp = float(np.linalg.norm(env.position - before))
++        rec.add_action(act, 0.1, 5.0, act == 1 and disp < v5.BLOCKED_FORWARD_DISP_M)
++        dists.append(env.distance())
++        prev = act
++    arr = rec.arrays()
++    m = arr["train_mask"]
++    geo = arr["geodesic_m"]
++    want_stop = ((geo <= 1.0) | (arr["actions"] == 0)).astype(np.float32)
++    assert np.array_equal(arr["stop_target"][m], want_stop[m]), "stop_target != v4 rule on geodesic distance"
++    assert np.allclose(geo[m], np.asarray(dists[:150], dtype=np.float32)[m]), "geodesic attached to the wrong step"
++    # follower STOP exactly where d <= goal radius
++    assert np.all((arr["actions"][m] == 0) == (geo[m] <= v5.FOLLOWER_GOAL_RADIUS_M + 1e-4)), "follower STOP != d<=0.5"
++    dev = arr["ref_path_dev_m"]
++    print(f"ROLLOUT ep={ep.episode_id} states={len(m)} masked={int((~m).sum())} stop_tgt={int(arr['stop_target'][m].sum())} "
++          f"blocked={int(arr['blocked_forward'].sum())} dev0={dev[0]:.3f} dev_max={dev.max():.2f} "
++          f"labels={np.bincount(arr['actions'][m], minlength=4).tolist()} min_d={geo[m].min():.2f}")
++    assert dev[0] < 0.05, "reference-path deviation at the start must be ~0"
++env.close()
++print("FOLLOWER_HABITAT_TESTS_PASS")
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/train_nav_vla.py	2026-11-30 10:32:43.211864569 -0500
++++ work_nav_e2e_vla/train_nav_vla.py	2026-12-01 10:24:08.000000000 -0500
+@@ -900,6 +900,90 @@
+         return iter(indices)
+ 
+ 
++class OnPolicyMixStepSampler(Sampler[int]):
++    """nav_v5: every micro-batch is exactly `batch_size * (1 - frac)` demonstration samples + `batch_size * frac`
++    on-policy samples, so every optimizer step (and every batch) is that mix.
++
++    Demonstration slots come, in order, from the unchanged v4 `BalancedQuotaStepSampler` stream (quota, soft-STOP
++    bucket and wall-recovery mixing as v4); with frac 0.5 and 16 samples per rank-step, two consecutive steps consume
++    one exact quota block. On-policy slots are drawn uniformly with replacement from all on-policy states (standard
++    DAgger aggregation: the collected states in their natural proportions). Deterministic per (seed, rank, epoch).
++    """
++
++    def __init__(self, demo_sampler: "BalancedQuotaStepSampler", onpolicy_indices: Sequence[int], num_steps: int,
++                 batch_size: int, grad_accum: int, frac: float, seed: int = 17, rank: int = 0) -> None:
++        n_onp = int(round(batch_size * float(frac)))
++        if not (0 < n_onp < batch_size) or abs(n_onp - batch_size * float(frac)) > 1e-9:
++            raise ValueError(f"--onpolicy-batch-frac {frac} must give an integer 0 < k < batch_size={batch_size}")
++        if len(onpolicy_indices) == 0:
++            raise ValueError("OnPolicyMixStepSampler: no on-policy samples")
++        self.demo_sampler = demo_sampler
++        self.onp = np.asarray(onpolicy_indices, dtype=np.int64)
++        self.num_steps, self.batch_size, self.grad_accum = int(num_steps), int(batch_size), int(grad_accum)
++        self.n_onp, self.n_demo = n_onp, int(batch_size) - n_onp
++        self.seed, self.rank, self.epoch = int(seed), int(rank), 0
++        need = self.num_steps * self.grad_accum * self.n_demo
++        if len(demo_sampler) < need:
++            raise ValueError(f"demo sampler yields {len(demo_sampler)} < {need} demonstration slots")
++
++    def set_epoch(self, epoch: int) -> None:
++        self.epoch = int(epoch)
++        self.demo_sampler.set_epoch(epoch)
++
++    def __len__(self) -> int:
++        return self.num_steps * self.grad_accum * self.batch_size
++
++    def __iter__(self):
++        rng = np.random.default_rng(self.seed + 7919 + self.rank * 1009 + self.epoch * 100003)
++        demo_it = iter(self.demo_sampler)
++        out: List[int] = []
++        for _ in range(self.num_steps * self.grad_accum):
++            mb = [int(next(demo_it)) for _ in range(self.n_demo)]
++            mb += [int(self.onp[int(rng.integers(0, len(self.onp)))]) for _ in range(self.n_onp)]
++            rng.shuffle(mb)
++            out.extend(mb)
++        return iter(out)
++
++
++def load_init_nav_bundle(policy, bundle_dir: str) -> Dict[str, object]:
++    """nav_v5 fine-tune start: copy every tensor of an exported NavPolicy bundle into the freshly built policy (strict
++    key set, shapes equal; bf16 bundle tensors upcast exactly into FP32 masters; the 72 GatedDeltaNet tensors are FP32
++    in the bundle). Refuses a bundle whose head / input config differs from this run's."""
++    from safetensors import safe_open
++
++    bdir = Path(bundle_dir)
++    bcfg = json.loads((bdir / "nav_policy_config.json").read_text(encoding="utf-8"))
++    man = json.loads((bdir / "dtype_manifest.json").read_text(encoding="utf-8"))
++    cur = asdict(policy.cfg)
++    keys = ("backbone_type", "arm_name", "head_dim", "head_num_heads", "head_num_layers", "use_aux_polar", "image_size",
++            "history_frames", "history_mode", "drop_prev_action", "proprio_mode", "factorized_stop_head",
++            "subgoal_cond_move", "stop_uses_polar_cond", "use_rem_dist_head", "stop_radius_m", "tap_layers",
++            "stop_at_max_tap", "max_text_tokens")
++    diff = {k: (bcfg.get(k), cur.get(k)) for k in keys
++            if (list(bcfg.get(k)) if isinstance(bcfg.get(k), (list, tuple)) else bcfg.get(k))
++            != (list(cur.get(k)) if isinstance(cur.get(k), (list, tuple)) else cur.get(k))}
++    if diff:
++        raise ValueError(f"--init-nav-bundle config differs from this run (bundle, run): {diff}")
++    sd = policy.state_dict()
++    copied = 0
++    with safe_open(str(bdir / man["weights_file"]), framework="pt", device="cpu") as f:
++        fkeys = set(f.keys())
++        if fkeys != set(sd.keys()):
++            raise RuntimeError(f"--init-nav-bundle key mismatch: missing={sorted(set(sd) - fkeys)[:5]} "
++                               f"unexpected={sorted(fkeys - set(sd))[:5]}")
++        with torch.no_grad():
++            for k in sorted(fkeys):
++                t = f.get_tensor(k)
++                if tuple(t.shape) != tuple(sd[k].shape):
++                    raise RuntimeError(f"--init-nav-bundle shape mismatch {k}: {tuple(t.shape)} vs {tuple(sd[k].shape)}")
++                if _is_deltanet_fp32_param_name(k) and t.dtype != torch.float32:
++                    raise RuntimeError(f"--init-nav-bundle GatedDeltaNet tensor {k} is {t.dtype} in the bundle (need float32)")
++                sd[k].copy_(t.to(dtype=sd[k].dtype))
++                copied += 1
++    return {"init_nav_bundle": str(bdir), "tensors_copied": copied, "weights_sha256": man.get("weights_sha256"),
++            "bundle_extra_meta": man.get("extra_meta")}
++
++
+ VAL_NEAR_STOP_RADIUS_M = 1.0
+ VAL_REM_MAE_SCALE_M = 5.0
+ 
+@@ -1186,6 +1270,18 @@
+     )
+     ap.add_argument("--recovery-shard-dir", type=str, default="", help="Optional train-only wall-recovery shard directory")
+     ap.add_argument("--recovery-mix-frac", type=float, default=0.18, help="Fraction of non-STOP balanced slots drawn from recovery shards")
++    ap.add_argument("--onpolicy-shard-dirs", type=str, default="",
++                    help="nav_v5: comma list of on-policy shard dirs (schema r2rce_onpolicy_shards_v5); training scenes only")
++    ap.add_argument("--onpolicy-batch-frac", type=float, default=0.5,
++                    help="nav_v5: share of every micro-batch drawn from the on-policy states (needs --balanced-batch-quota)")
++    ap.add_argument("--init-nav-bundle", type=str, default="",
++                    help="nav_v5: start from an exported NavPolicy bundle (all weights incl. heads; N0/N1 only)")
++    ap.add_argument("--keyframe-weight", type=float, default=1.0,
++                    help="nav_v6: move-loss weight on demonstration frames whose action differs from the previous one (1 = v5)")
++    ap.add_argument("--history-window-max", type=int, default=0,
++                    help="nav_v6: random history window length cap in steps for training items (0 = off, v5)")
++    ap.add_argument("--history-window-prob", type=float, default=0.0,
++                    help="nav_v6: probability that a training item's history is built over a random window")
+     ap.add_argument("--exclude-scenes", type=str, default="", help="Optional comma-separated train scenes held out for calibration dev")
+     # ---- Nav VLA v4 STOP recipe (every default reproduces v3)
+     ap.add_argument("--stop-radius-m", type=float, default=0.0, help="Soft STOP targets on clean GT frames with remaining path <= this (v4: 1.0)")
+@@ -1325,6 +1421,8 @@
+         raise ValueError("--stop-label-smoothing must be in [0, 0.5)")
+     if args.stop_decision_mode != "prob" and not args.use_rem_dist_head:
+         raise ValueError(f"--stop-decision-mode {args.stop_decision_mode} requires --use-rem-dist-head")
++    if args.init_nav_bundle and (use_s2_bridge or args.deepspeed):
++        raise ValueError("--init-nav-bundle supports N0/N1 Qwen3.5 policies under FSDP2 / single rank only")
+ 
+     rank = int(os.environ.get("RANK", "0"))
+     world_size = int(os.environ.get("WORLD_SIZE", "1"))
+@@ -1376,6 +1474,15 @@
+         # Filter out held-out train_cal_dev scenes via allowed_scenes while keeping eval splits strictly blocked
+         allowed_scenes, excluded_scenes_list = filter_excluded_scenes(args.shard_dir, args.exclude_scenes)
+         extra_dirs = [args.recovery_shard_dir] if args.recovery_shard_dir else None
++        onpolicy_dirs = [d for d in args.onpolicy_shard_dirs.split(",") if d.strip()]
++        if onpolicy_dirs:
++            # nav_v5: the five frozen train_cal_dev scenes are always held out, and the canonical split manifest's
++            # evaluation scenes are always blocked, whatever --exclude-scenes says.
++            frozen_cal = {"1lxtfkjw3ql", "5q7pvuzziya", "7y3srwle3va", "vfuaq6m2qom", "vlzqgdo317f"}
++            if allowed_scenes is None or not frozen_cal <= {s.casefold() for s in excluded_scenes_list}:
++                raise ValueError("--onpolicy-shard-dirs needs all five train_cal_dev scenes in --exclude-scenes")
++            if not blocked_scenes:
++                raise ValueError("--onpolicy-shard-dirs needs the canonical --split-manifest (evaluation scene blocklist)")
+         dataset = R2RCETrajectoryDataset(
+             shard_dir=args.shard_dir,
+             history_frames=args.history_frames,
+@@ -1386,6 +1493,11 @@
+             extra_shard_dirs=extra_dirs,
+             load_action_labels=need_action_labels,
+             stop_radius_m=args.stop_radius_m,
++            onpolicy_shard_dirs=onpolicy_dirs or None,
++            keyframe_weight=args.keyframe_weight,
++            history_window_max=args.history_window_max,
++            history_window_prob=args.history_window_prob,
++            history_window_seed=int(args.seed) + 1009 * int(os.environ.get("RANK", "0")),
+         )
+         dataset_scenes = sorted({ep["scene"] for ep in dataset.episodes})
+ 
+@@ -1444,25 +1556,60 @@
+                 s_stop_flags = list(flags)
+             else:
+                 s_stop_flags = [float(dataset[i]["stop_target"]) > 0.5 for i in range(len(dataset))]
++        onp_flags = list(getattr(dataset, "sample_is_onpolicy", []) or [])
++        n_onp = int(sum(onp_flags))
++        if args.onpolicy_shard_dirs.strip() and n_onp == 0:
++            raise RuntimeError("--onpolicy-shard-dirs given but no usable on-policy state was loaded")
++        if n_onp:
++            # nav_v5: on-policy samples form the dataset tail; the v4 quota sampler sees only the demonstration prefix.
++            n_demo = len(dataset) - n_onp
++            if len(onp_flags) != len(dataset) or any(onp_flags[:n_demo]) or not all(onp_flags[n_demo:]):
++                raise RuntimeError("on-policy samples must form the tail of the dataset")
++            s_actions, s_rec = list(s_actions)[:n_demo], list(s_rec)[:n_demo]
++            if s_stop_flags is not None:
++                s_stop_flags = s_stop_flags[:n_demo]
++            demo_per_step = args.batch_size * args.grad_accum - int(round(args.batch_size * args.onpolicy_batch_frac)) * args.grad_accum
++            q_sum = sum(quota)
++            base_steps = (args.steps + 2) * demo_per_step // q_sum + 2
+         sampler = BalancedQuotaStepSampler(
+             sample_actions=s_actions,
+             sample_is_recovery=s_rec,
+             quota=quota,
+-            num_steps=args.steps + 2,
++            num_steps=(base_steps if n_onp else args.steps + 2),
+             step_samples_per_rank=args.batch_size * args.grad_accum,
+             recovery_mix_frac=args.recovery_mix_frac if args.recovery_shard_dir else 0.0,
+             seed=args.seed,
+             rank=rank,
+             sample_stop_flags=s_stop_flags,
+         )
++        quota_sampler = sampler
++        onpolicy_info = None
++        if n_onp:
++            sampler = OnPolicyMixStepSampler(
++                quota_sampler, list(range(n_demo, len(dataset))), num_steps=args.steps + 2,
++                batch_size=args.batch_size, grad_accum=args.grad_accum, frac=args.onpolicy_batch_frac,
++                seed=args.seed, rank=rank,
++            )
++            onp_stop = int(sum(1 for i in range(n_demo, len(dataset)) if dataset.sample_stop_flags[i]))
++            onp_acts = np.bincount(np.asarray(dataset.sample_actions[n_demo:], dtype=np.int64), minlength=NUM_ACTIONS)
++            onpolicy_info = {
++                "onpolicy_shard_dirs": [d for d in args.onpolicy_shard_dirs.split(",") if d.strip()],
++                "onpolicy_states": n_onp, "demo_samples": n_demo,
++                "onpolicy_episodes": int(sum(1 for e in dataset.episodes if e.get("_is_onpolicy"))),
++                "onpolicy_stop_target_states": onp_stop,
++                "onpolicy_follower_actions": {ACTION_NAMES[i]: int(onp_acts[i]) for i in range(NUM_ACTIONS)},
++                "onpolicy_batch_frac": float(args.onpolicy_batch_frac),
++                "per_microbatch": {"demo": sampler.n_demo, "onpolicy": sampler.n_onp},
++            }
+         balanced_quota_info = {
+             "stop_bucket": "soft_stop_target" if s_stop_flags is not None else "terminal_action_0",
+             "stop_radius_m": float(args.stop_radius_m),
+             "quota": {ACTION_NAMES[i]: int(quota[i]) for i in range(NUM_ACTIONS)},
+             "recovery_shard_dir": args.recovery_shard_dir or None,
+             "recovery_mix_frac": float(args.recovery_mix_frac) if args.recovery_shard_dir else 0.0,
+-            "main_bucket_sizes": {ACTION_NAMES[i]: int(len(sampler.main_buckets[i])) for i in range(NUM_ACTIONS)},
+-            "recovery_bucket_sizes": {ACTION_NAMES[i]: int(len(sampler.rec_buckets[i])) for i in range(NUM_ACTIONS)},
++            "main_bucket_sizes": {ACTION_NAMES[i]: int(len(quota_sampler.main_buckets[i])) for i in range(NUM_ACTIONS)},
++            "recovery_bucket_sizes": {ACTION_NAMES[i]: int(len(quota_sampler.rec_buckets[i])) for i in range(NUM_ACTIONS)},
++            "onpolicy": onpolicy_info,
+         }
+     elif args.stop_oversample_prob > 0.0:
+         p_target = float(args.stop_oversample_prob)
+@@ -1496,6 +1643,8 @@
+             sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed) if world_size > 1 else None
+     else:
+         sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, seed=args.seed) if world_size > 1 else None
++    if any(getattr(dataset, "sample_is_onpolicy", []) or []) and not args.balanced_batch_quota:
++        raise ValueError("--onpolicy-shard-dirs needs --balanced-batch-quota (the on-policy mix sampler wraps it)")
+ 
+     loader = DataLoader(
+         dataset,
+@@ -1631,6 +1780,11 @@
+             param_dtype=param_dtype,
+             gradient_checkpointing=args.gradient_checkpointing,
+         )
++        if args.init_nav_bundle:
++            policy.enforce_gated_deltanet_fp32()
++            init_bundle_info = load_init_nav_bundle(policy, args.init_nav_bundle)
++            if is_main:
++                print(json.dumps({"event": "init_nav_bundle", **init_bundle_info}), flush=True)
+         param_counts = policy.set_trainable_scope(args.trainable_scope)
+         if args.freeze_qwen_vision:
+             policy.lm.model.visual.requires_grad_(False)
+@@ -1892,6 +2046,7 @@
+                         stop_target=batch["stop_target"],
+                         rem_dist_gt=batch["rem_dist_gt"],
+                         rem_dist_valid=batch["rem_dist_valid"],
++                        move_sample_weight=(batch.get("move_weight") if float(args.keyframe_weight) != 1.0 else None),
+                     )
+                     loss = out["loss"]
+                 (loss / float(args.grad_accum)).backward()
+@@ -2456,6 +2611,9 @@
+             "balanced_quota": balanced_quota_info,
+             "stop_oversample": stop_oversample_info,
+             "action_class_weights": action_class_weights_info,
++            "nav_v6_recipe": {"keyframe_weight": float(args.keyframe_weight),
++                              "history_window_max": int(args.history_window_max),
++                              "history_window_prob": float(args.history_window_prob)},
+             "excluded_scenes": excluded_scenes_list,
+             "nav_recipe_v4": v4_recipe_info,
+             "val_every": int(args.val_every),

@@ -1,0 +1,37 @@
+JOB_ID=178629
+submitted_utc=2026-12-01T18:57:28Z
+submitted_et=2026-12-01 13:57:28 EST
+ssh_rc=0
+run_id=s3_v12b_cov
+expected_s2_bundle_sha256=4311adb481b5d8b7a870ac8a79cd708b638565901e537c7fe4ff79234cf5c17e
+expected_s2_bundle_sha256_source=gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v12_lm/consolidated_bundle/dtype_manifest.json weights_sha256 (= .sha256 sidecar = cold_reload_receipt.json = run_summary.json consolidated_bundle.weights_sha256); Stage-2 job 178405 accepted (reports/receipt_orchard_s2_v12_lm.md)
+gcs_s2_bundle_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/s2_v12_lm/consolidated_bundle
+gcs_e05_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/e05_v3n_r2_all_verified.jsonl sha256=fdeba5199e9ae49932ecb43c1ed8e77d1841471f5c213f019fe637248e4c656a rows=7991 (7289 after the dev_twins exclusion) gcs_generation=1796124577173973 md5=W0+G+JkToTGL2mJCIW8Blg== (generation re-checked 13:57 ET, just before submission)
+gcs_out_uri=gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v12b_cov   (empty at submit)
+gcs_live_log_uri=gs://cmu-gpucloud-jjyeung/orchard_live_logs/s3_v12b_cov   (empty at submit)
+code_tar=gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst sha256=159e269ea92bfb5940f50d97210cb3a9f966d334e0dfffce0a9dd7912324ef0b (helper default; GCS sidecar unchanged since 2026-11-29; verified by the job payload)
+submit_script=stage/s3_v12b_launch/submit_s3_v12b_cov_filled.sh (copy of stage/s2_v12_prep/submit_s3_v12b_cov.sh; diff = the two placeholder lines, stage/s3_v12b_launch/filled_vs_prepared.diff), sent with MODE=submit by stage/s3_v12b_launch/submit_once_s3_v12b.sh
+dry_run=stage/s3_v12b_launch/fill_and_dry_s3_v12b.sh -> SELFCHECK_PASS (first line "DRY RUN (not submitted):", no new job, payload byte-identical to 178221's, sbatch prefix identical to 178221's)
+sbatch=sbatch --parsable --job-name=a15_s3_v11 --partition=advanced --qos=adv_4gpu_qos --nodes=1 --ntasks=1 --mem=512G --gpus-per-node=4 --cpus-per-task=32 --time=18:00:00 --output=/tmp/a15_s3_v11_%j.out --error=/tmp/a15_s3_v11_%j.err --export=ALL -J a15_s3_final --time=06:00:00 --wrap <3586-byte wrap>   (identical to 178221; the later -J and --time win)
+scontrol_at_submit=PENDING/Priority, Priority 7938, TimeLimit 06:00:00, advanced/adv_4gpu_qos, account mt01, ReqTRES cpu=32,mem=512G,node=1,billing=164,gres/gpu=4, Requeue=1 (as 178221: no --hold, no --no-requeue)
+submitted_by=spatial_v2_v11/s3_v12b_launch (trinity-2-18)
+
+# Exported settings: 178221 (s3_v11_final) vs 178629 (s3_v12b_cov)
+# Both submitted through orchard_submit_gcs.sh (helper sha256 fd431f55...) stage3 -> orchard_stage3_launch.sh from code tar 159e269e.
+| setting | 178221 | 178629 | diff |
+|---|---|---|---|
+| RUN_ID | s3_v11_final | s3_v12b_cov | CHANGED (run id) |
+| STEPS | 600 | 1000 | CHANGED |
+| WARMUP_STEPS | 30 | 30 | same |
+| FREEZE_QWEN_VISION | 1 | 1 | same |
+| EXCLUDE_DEV_TWINS | 1 | 1 | same |
+| GCS_E05_URI | not exported -> launcher default .../e05_v2_all_verified.jsonl (5,476 rows) | .../e05_v3n_r2_all_verified.jsonl (7,991 rows, fdeba519...) | CHANGED (rows file) |
+| EXPECT_E05_ROWS | not exported -> launcher default 4641 | 7289 | CHANGED |
+| GCS_S2_BUNDLE_URI | .../s2_v11_final/consolidated_bundle | .../s2_v12_lm/consolidated_bundle | CHANGED (parent) |
+| EXPECTED_S2_BUNDLE_SHA256 | 5529a5a3...7385 | 4311adb4...c17e | CHANGED (parent hash) |
+| GCS_OUT_URI | gs://.../spatial_v2/s3_v11_final | gs://.../spatial_v2/s3_v12b_cov | CHANGED (output, empty) |
+| GCS_LIVE_LOG_URI | gs://.../orchard_live_logs/s3_v11_final | gs://.../orchard_live_logs/s3_v12b_cov | CHANGED (live log, empty) |
+| SBATCH_EXTRA | -J a15_s3_final --time=06:00:00 | -J a15_s3_final --time=06:00:00 | same (the 06:00:00 limit is unchanged from 178221) |
+| every other launcher variable | launcher default (not exported) | launcher default (explicitly unset before export) | same |
+| sbatch resources | advanced, adv_4gpu_qos, 4 GPU, 32 CPU, 512G, --export=ALL | same | same |
+| job payload (wrap) | base64 from sacct SubmitLine (stage/s3_v12b_launch/payload_178221.txt) | dry-run payload | byte-identical |

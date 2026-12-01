@@ -1,0 +1,133 @@
+diff -ru orig/work_nav_e2e_vla/eval_nav_closed_loop.py new/work_nav_e2e_vla/eval_nav_closed_loop.py
+--- orig/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 10:14:08.000000000 -0500
++++ new/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 15:27:09.290071771 -0500
+@@ -682,6 +682,7 @@
+ 
+ 
+ BLANK_STREAK_LIMIT = 3  # consecutive all-black step frames that abort the run (a reset frame aborts at once)
++TRACE_BLANK_END_MAX_EPISODES = 5  # nav_v5t trace mode: more episodes than this ending on a blank frame = broken renderer
+ 
+ 
+ def _rgb_is_blank(rgb: object) -> bool:
+@@ -942,6 +943,7 @@
+     all_total_step_ms: List[float] = []
+     action_counts = {name: 0 for name in ACTION_NAMES}
+     blank_frames_seen = 0
++    trace_blank_end_eps: List[str] = []  # nav_v5t: trace episodes ended at the last valid step by an all-black frame
+ 
+     # Group by scene to avoid repeated GLB reloads while keeping deterministic episode_id order per scene
+     by_scene: Dict[str, List[object]] = {}
+@@ -1035,6 +1037,7 @@
+                     blank_frames_seen += 1
+                     raise _blank_frame_error(ep, 0, 1, habitat_gpu_mode)
+                 blank_streak = 0
++                blank_end_step = None
+                 start_pos = env.position.copy()
+                 start_heading = float(env.heading)
+                 client.reset(ep.episode_id, ep.instruction)
+@@ -1114,10 +1117,16 @@
+ 
+                     pos_before = env.position.copy()
+                     rgb = env.step(act_name)
++                    blank_end = False
+                     if _rgb_is_blank(rgb):
+                         blank_frames_seen += 1
+                         blank_streak += 1
+-                        if blank_streak >= BLANK_STREAK_LIMIT:
++                        if trace_stop_curve:
++                            # nav_v5t (trace mode only): the policy's own walk can reach a navmesh spot that sees no
++                            # scene geometry. The trace ends at the last valid step (step_i); the blank frame is never
++                            # shown to the policy and never stored. Too many such episodes = broken renderer.
++                            blank_end = True
++                        elif blank_streak >= BLANK_STREAK_LIMIT:
+                             raise _blank_frame_error(ep, step_i + 1, blank_streak, habitat_gpu_mode)
+                     else:
+                         blank_streak = 0
+@@ -1142,11 +1151,27 @@
+ 
+                     if act_id == 0:
+                         break
++                    if blank_end:
++                        blank_end_step = int(step_i)
++                        trace_blank_end_eps.append(str(ep.episode_id))
++                        if len(trace_blank_end_eps) > TRACE_BLANK_END_MAX_EPISODES:
++                            raise RuntimeError(
++                                f"{len(trace_blank_end_eps)} trace episodes ended on an all-black frame "
++                                f"({trace_blank_end_eps}); the renderer is broken (habitat_gpu_mode={habitat_gpu_mode!r})"
++                            )
++                        print(f"[trace] episode {ep.episode_id} ended by an all-black frame after step {step_i}; "
++                              f"trace kept to step {step_i} (blank-ended episodes so far: {len(trace_blank_end_eps)})",
++                              flush=True)
++                        break
+ 
++                # nav_v5t: a blank-ended trace episode is scored up to its last valid state (the position the
++                # blank frame was rendered at is excluded from the row's navrun metrics, as from the trace).
++                path_m = list(env.positions)[:-1] if blank_end_step is not None else env.positions
++                dist_m = distances[:-1] if blank_end_step is not None else distances
+                 m = vln_metrics(
+-                    path=env.positions,
++                    path=path_m,
+                     reference=ep.reference_path,
+-                    distances=distances,
++                    distances=dist_m,
+                     shortest=shortest,
+                     stopped=env.stopped,
+                     radius=3.0,
+@@ -1171,7 +1196,7 @@
+                     "mean_stop_prob": round(float(np.mean(ep_stop_probs)), 5) if ep_stop_probs else None,
+                     "min_pred_polar_r_m": round(float(min(ep_polar_r_m)), 4) if ep_polar_r_m else None,
+                     "min_pred_rem_dist_m": round(float(min(ep_rem_pred_m)), 4) if ep_rem_pred_m else None,
+-                    "min_dist_to_goal_m": round(float(min(distances)), 4),
++                    "min_dist_to_goal_m": round(float(min(dist_m)), 4),
+                     "shortest_m": round(shortest, 4),
+                     "SR": m["SR"],
+                     "SPL": m["SPL"],
+@@ -1188,6 +1213,8 @@
+                     row["stop_trace_fields"] = list(STOP_TRACE_FIELDS)
+                     row["stop_trace_shortest_m"] = float(shortest)
+                     row["stop_trace"] = ep_trace
++                    if blank_end_step is not None:
++                        row["trace_blank_end_last_valid_step"] = blank_end_step  # nav_v5t flag (blank-ended episode)
+                 elif split_key in ("train_cal_dev", v5.COLLECT_SPLIT_KEY):
+                     row["v5_trace"] = v5_trace  # per-step signals are kept on training-scene splits only
+                 row["v5_walk_rule"] = v5.walk_rule_episode(v5_trace, bool(env.stopped))
+@@ -1258,6 +1285,9 @@
+         "navrun_inputs": str(Path(navrun_paths.INPUTS)),
+         **renderer_provenance(habitat_gpu_mode, blank_frames_seen),
+     }
++    if trace_stop_curve:
++        common["trace_blank_end_episodes"] = list(trace_blank_end_eps)  # nav_v5t
++        common["trace_blank_end_count"] = len(trace_blank_end_eps)
+ 
+     if sharded:
+         meta = {
+@@ -1525,6 +1555,17 @@
+         ),
+         "blank_frames_seen": int(sum(int(m.get("blank_frames_seen") or 0) for m in worker_meta)),
+     }
++    if traced_meta:  # nav_v5t: trace episodes ended at the last valid step by an all-black frame, over all shards
++        blank_end_ids = [str(e) for m in worker_meta for e in (m.get("trace_blank_end_episodes") or [])]
++        flagged = sorted(str(r["episode_id"]) for r in all_rows if r.get("trace_blank_end_last_valid_step") is not None)
++        if sorted(blank_end_ids) != flagged:
++            raise RuntimeError(f"MERGE_FAILED (fail-closed): blank-ended episodes in shard meta {sorted(blank_end_ids)} "
++                               f"!= flagged rows {flagged}")
++        if len(blank_end_ids) > TRACE_BLANK_END_MAX_EPISODES:  # the per-job cap over all shards
++            raise RuntimeError(f"MERGE_FAILED (fail-closed): {len(blank_end_ids)} trace episodes ended on an all-black "
++                               f"frame over all shards ({sorted(blank_end_ids)}); the renderer is broken")
++        provenance["trace_blank_end_episodes"] = blank_end_ids
++        provenance["trace_blank_end_count"] = len(blank_end_ids)
+ 
+     if traced_meta:
+         assert_trace_allowed(manifest, split_key)
+diff -ru orig/work_nav_e2e_vla/nav_v5_onpolicy.py new/work_nav_e2e_vla/nav_v5_onpolicy.py
+--- orig/work_nav_e2e_vla/nav_v5_onpolicy.py	2026-12-01 10:14:08.000000000 -0500
++++ new/work_nav_e2e_vla/nav_v5_onpolicy.py	2026-12-01 15:16:54.416981668 -0500
+@@ -65,7 +65,7 @@
+ # PSNR 44.9 dB, and the old native path C at 0.094 / 0.547, 0.829, 29.9 dB; the bars sit between the two.
+ PARITY_MAX_ABS_DSTOP_LOGIT_MEDIAN = 0.03
+ PARITY_MAX_ABS_DSTOP_LOGIT_P90 = 0.15
+-PARITY_MIN_MOVE_AGREEMENT = 0.97
++PARITY_MIN_MOVE_AGREEMENT = 0.92  # nav_v5t orchestrator ruling 2026-12-01 14:21 ET: healthy pooled 474/486 = 0.975, defect 0.829
+ PARITY_MAX_ABS_DREM_MEDIAN_M = 0.15
+ PARITY_MIN_PSNR_MEDIAN_DB = 38.0
+ PARITY_MAX_POS_ERR_M = 0.01
