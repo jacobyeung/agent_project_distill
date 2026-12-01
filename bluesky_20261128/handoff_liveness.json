@@ -1,11 +1,11 @@
 {
-  "written_utc": "2026-12-01T20:46Z",
-  "written_et": "2026-12-01 15:46 EST",
+  "written_utc": "2026-12-01T21:45Z",
+  "written_et": "2026-12-01 16:45 EST",
   "role": "distill_orch (Spatial-V2 v1.1 single-checkpoint distillation + VLA orchestrator; Claude Code session in /scratch/jjyeung/orch_home_distill on trinity-2-18; peer of the CVPR main orchestrator, not its lane)",
   "checkpoint_kind": "Mid-session checkpoint (Checkpoint #73). The session stays alive. The chain actions listed under next_actions are decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). The user decisions under open_user_decisions have defaults that apply unless the author says otherwise.",
   "intent": "ONE single-checkpoint, end-to-end Spatial-V2 (Qwen3.5-9B backbone, no external perception at inference) that beats plain Qwen3.5-9B (B0/N0) and the naive spatial-QA fine-tune m544 (B1/N1) on six zero-tool spatial QA benchmarks, LIBERO-Spatial + LIBERO-Plus +Cam, and R2R-CE val_unseen closed-loop navigation. The first sealed checkpoint v1.1 missed the QA goal (results_banked_today); a redone Stage-2 and Stage-3 replaces it, and every fine-tune waits for the redone, sealed checkpoint.",
   "head": {
-    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #72 bb4eaaa; Checkpoint #73 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
+    "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #73 291507e; Checkpoint #74 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
     "workspace": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/ (briefs, reports, logs, stage, watch)",
     "findings_ledger": "/data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md",
     "prior_handoff_doc": "/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/HANDOFF_DISTILL_ORCH_20261130_1521EST.md (its GCS asset list and campaign order still hold; its 'zero running workers' state does not)"
@@ -212,7 +212,7 @@
   ],
   "active_runs": [
     {
-      "name": "Stage-3 redo s3_v12b_cov (job name a15_s3_final)",
+      "name": "Stage-3 redo s3_v12b_cov (job name a15_s3_final) | UPDATE 16:37 EST: step 497 of 1,000, rate 16.9 to 17.6 s a step, projected job end 19:07 to 19:13 EST, margin about 46 minutes (projection file line starts MARGIN_OK); no alarms.",
       "job": "Orchard 178629, advanced, 4 GPUs: RUNNING since 13:59:50 EST; step 280 of 1,000 at 15:41 EST; start-up verified (parent hash 4311adb4... checked by the job, 7,289 QA rows, 0 rejected, replay fraction 0.25, base vision frozen); the design's early-loss check passed. TIME-LIMIT RISK: the limit is 6 hours (Slurm ends the job at 19:59:50 EST; a request to raise it was refused); at 18.2 s a step training ends about 19:15 EST and the export takes about 8 minutes, so the margin is about 36 minutes; break-even is 21.0 s a step. If killed, NOTHING survives (no saves during training, no resume, no export-only mode): bluesky_20261128/reports/receipt_s3_v12b_timelimit_guard.md.",
       "watchdog": "Watchdog pid 2761248, status file bluesky_20261128/logs/s3_v12b_cov_watch_status.txt. Projection monitor pid 2855990, file bluesky_20261128/logs/s3_v12b_cov_projection.txt (lines start MARGIN_OK, MARGIN_TIGHT or MARGIN_GONE).",
       "health_check": "tail -2 bluesky_20261128/logs/s3_v12b_cov_projection.txt; grep -a -v ALARM bluesky_20261128/logs/s3_v12b_cov_watch_status.txt | tail -1; ps -p 2761248,2855990",
@@ -245,10 +245,17 @@
       "watchdog": "pid 1837793 (178246; script bluesky_20261128/watch/nav_n1_v4_full2500_watchdog.py; status file bluesky_20261128/logs/nav_n1_v4_full2500_watch_status.txt) and pid 1945985 (178327; status file bluesky_20261128/logs/nav_s2_v11_v4_full2500_w125_watch_status.txt), both on trinity-2-18",
       "health_check": "ps -p 1837793,1945985; tail -2 of each status file",
       "next_action_on_completion": "Cancel both once a new navigation recipe is decided. Briefs: bluesky_20261128/briefs/brief_orchard_nav_n1_v4_full2500_gcs_m544.md and brief_orchard_nav_s2_full2500.md."
+    },
+    {
+      "name": "Step-1250 navigation baseline traced with the new evaluator build (session lane nav_v5_trace_s1250_baseline, Opus high; dies with the session; started 16:40 EST): three 1-GPU jobs on general, job directories WS/logs/nav_v5_trace/nav5t_s1250_p{0,1,2}_gen/, tracing the existing step-1250 checkpoint on all 84 held-out episodes with evaluator tar nav_e2e_code_v5t2_trace.tar.zst. Purpose: the paired baseline for tonight's fine-tuned-policy read-out through the identical evaluator, and the first real GPU run of that evaluator build. WS = /scratch/jjyeung/orch_home_distill/bluesky_20261128.",
+      "job": "job ids in WS/logs/nav_v5_trace/s1250_watch_status.txt and the lane receipt WS/reports/receipt_nav_v5_trace_s1250_baseline.md once written",
+      "watchdog": "WS/logs/nav_v5_trace/s1250_watch_status.txt (ends WATCH_EXIT)",
+      "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/s1250_watch_status.txt",
+      "next_action_on_completion": "Read the receipt: if the new evaluator build needed a fix, repoint tonight's t300 trace job directories to the fixed tar before submitting them (the lane writes the exact change); use WS/stage/nav_v5_trace/RUNBOOK_ADDENDUM_s1250.md for the paired-reference argument of the read-out. The jobs must be off the general slot by about 19:15 EST, when the gate jobs for the Stage-3 candidate need it. Restart recipe: the lane brief is in the session transcript; a successor makes step-1250 copies of WS/logs/nav_v5_trace/nav5t_t300_p{0,1,2}_gen/ (step-1250 best bundle, new output prefix) and reads out with WS/stage/nav_v5_trace/readout_v5t.py."
     }
   ],
   "next_actions": [
-    "1. Watch the Stage-3 margin; on export run AFTER_EXPORT.md (active_runs item 1); seal only on gate outcome 1; then the six-benchmark evaluation once.",
+    "1. Watch the Stage-3 margin; on export run AFTER_EXPORT.md (active_runs item 1); seal only on gate outcome 1; then the six-benchmark evaluation once. Before the gate jobs are submitted, make sure the step-1250 baseline trace jobs have left the general slot.",
     "2. When 178487 starts: release 178638. When 178487 ends: traces and read-out (active_runs item 2).",
     "3. When the gate verdict is in: decide the fourth turn on the 4-GPU slot (LIBERO fine-tune on the sealed checkpoint if the gate passes, otherwise X3, then X2).",
     "4. B1' export (overnight): its development-set evaluation first, then benchmarks, per the comparison rule.",
@@ -374,7 +381,8 @@
     "NV Astra-6.2 read-only audits take about 4 min; Neon via gemini-agent --read-only --model gemini-4-neon works when the Gemini API is up (503 'high demand' on 2026-12-01 morning); Codex gpt-6.2-astra is the fallback cross-check.",
     "Use `ssh -o BatchMode=yes -o ConnectTimeout=45` under `timeout 90` for Orchard; 20 seconds is too short.",
     "The Orchard general partition counts held jobs toward the five-submitted limit.",
-    "The project memory directory records the user's navigation ruling (navigation-keep-exploring-20261201.md)."
+    "The project memory directory records the user's navigation ruling (navigation-keep-exploring-20261201.md).",
+    "16:38 EST: the preempt partition now estimates tomorrow 18:05 EST for our pending 1-GPU jobs 178633 (step-1250 reference, positions 56 to 83) and 178634 (head probe); treat preempt as unavailable for GPU work tonight and use the single general slot. CPU-only work that needs the navigation simulator runs on a Trinity CPU node (trinity-2-28, environment nav_habitat024), as the recovery-data collection did."
   ],
   "active_runs_removed_since_last_manifest": "Stage-2 redo 178405 (done), the navigation collection lane (done), the two LIBERO re-run jobs 178265 and 178266 (CANCELLED by the orchestrator at 13:58 EST while held, never started, to free submission slots on general; resubmit under the three-pass LIBERO protocol with /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/libero_env_parity/orchard_submit_parity_v3.sh (the v3r2 parity code; watchdog template watch_parity_v3.sh beside it))."
 }
