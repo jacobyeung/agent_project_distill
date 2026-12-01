@@ -1,0 +1,178 @@
+diff -ruN v5_base_1035/nav_dataset.py code_v6/work_nav_e2e_vla/nav_dataset.py
+--- v5_base_1035/nav_dataset.py	2026-12-01 10:14:08.904052215 -0500
++++ code_v6/work_nav_e2e_vla/nav_dataset.py	2026-12-01 10:23:37.112232186 -0500
+@@ -461,12 +461,29 @@
+             load_action_labels: bool = False,
+             stop_radius_m: float = 0.0,
+             onpolicy_shard_dirs: Optional[Sequence[str | Path]] = None,
++            keyframe_weight: float = 1.0,
++            history_window_max: int = 0,
++            history_window_prob: float = 0.0,
++            history_window_seed: int = 0,
+         ) -> None:
+             self.shard_dir = Path(shard_dir)
+             self.index_path = self.shard_dir / "index.json"
+             if not self.index_path.is_file():
+                 raise FileNotFoundError(f"Missing shard index: {self.index_path}")
+             self.index = json.loads(self.index_path.read_text(encoding="utf-8"))
++            # nav_v6 (lane nav_explore_1201), every default reproduces v5 exactly:
++            #   keyframe_weight > 1: demonstration frames whose action differs from the previous demonstrated action
++            #     (and is not STOP) carry move-loss weight keyframe_weight (the move head copies the previous action).
++            #   history_window_max > 0: with probability history_window_prob the history is built over the random window
++            #     [max(0, t - L), t], L ~ Uniform{1..history_window_max} (bounds the distance-walked cue).
++            self.keyframe_weight = float(keyframe_weight)
++            self.history_window_max = int(history_window_max)
++            self.history_window_prob = float(history_window_prob)
++            if self.keyframe_weight < 1.0 or not math.isfinite(self.keyframe_weight):
++                raise ValueError(f"keyframe_weight must be >= 1, got {keyframe_weight}")
++            if self.history_window_max < 0 or not (0.0 <= self.history_window_prob <= 1.0):
++                raise ValueError("history_window_max must be >= 0 and history_window_prob in [0, 1]")
++            self._window_rng = np.random.default_rng(int(history_window_seed))
+             self.history_frames = int(history_frames)
+             self.image_size = int(image_size)
+             self.history_mode = str(history_mode)
+@@ -602,9 +619,15 @@
+             ep = self.episodes[ep_local_idx]
+             data = self._get_ep_data(ep_local_idx)
+ 
+-            hist_idxs = select_causal_history_indices(step_t, self.history_frames, mode=self.history_mode)
++            win_start = 0
++            if self.history_window_max > 0 and self.history_window_prob > 0.0 and step_t > 0:
++                if float(self._window_rng.random()) < self.history_window_prob:
++                    win_len = int(self._window_rng.integers(1, self.history_window_max + 1))
++                    win_start = max(0, step_t - win_len)
++            hist_idxs = [win_start + i for i in
++                         select_causal_history_indices(step_t - win_start, self.history_frames, mode=self.history_mode)]
+             # Hard causality assertion: NO index > step_t may ever be touched
+-            assert max(hist_idxs) == step_t, f"Causality breach: {hist_idxs} vs step_t={step_t}"
++            assert max(hist_idxs) == step_t and min(hist_idxs) >= 0, f"Causality breach: {hist_idxs} vs step_t={step_t}"
+ 
+             jpeg_bytes = data["jpeg_bytes"]
+             offsets = data["jpeg_offsets"]
+@@ -639,12 +662,18 @@
+                 proprio_hist[slot_i] = data["proprio"][t_idx]
+                 frame_mask[slot_i] = True
+ 
++            move_weight = 1.0
++            if (self.keyframe_weight != 1.0 and step_t > 0 and not is_rec and not bool(ep.get("_is_onpolicy", False))
++                    and int(acts_all[step_t]) != 0 and int(acts_all[step_t]) != int(acts_all[step_t - 1])):
++                move_weight = self.keyframe_weight
++
+             rgb_tensor = torch.from_numpy(rgb_hist).permute(0, 3, 1, 2).contiguous()  # [K, 3, H, W] uint8
+             return {
+                 "rgb_history": rgb_tensor,
+                 "frame_mask": torch.from_numpy(frame_mask),
+                 "proprio": torch.from_numpy(proprio_hist),
+                 "instruction": str(ep["instruction"]),
++                "move_weight": torch.tensor(move_weight, dtype=torch.float32),
+                 "action_gt": torch.tensor(int(data["actions"][step_t]), dtype=torch.long),
+                 "aux_polar_gt": torch.from_numpy(data["aux_polar"][step_t].astype(np.float32)),
+                 "polar_valid": torch.tensor(float(data["polar_valid"][step_t]), dtype=torch.float32),
+@@ -728,6 +757,10 @@
+             "episode_ids": [str(b["episode_id"]) for b in batch],
+             "scenes": [str(b["scene"]) for b in batch],
+             "step_indices": [int(b["step_idx"]) for b in batch],
++            # nav_v6: per-sample move-loss weight (1.0 when the item carries none)
++            "move_weight": torch.stack(
++                [b["move_weight"] if "move_weight" in b else torch.tensor(1.0, dtype=torch.float32) for b in batch], dim=0
++            ),
+         }
+ 
+     return R2RCETrajectoryDataset, SyntheticCausalNavDataset, nav_collate_fn
+diff -ruN v5_base_1035/nav_policy.py code_v6/work_nav_e2e_vla/nav_policy.py
+--- v5_base_1035/nav_policy.py	2026-11-30 08:01:02.000000000 -0500
++++ code_v6/work_nav_e2e_vla/nav_policy.py	2026-12-01 10:23:47.721198204 -0500
+@@ -946,9 +946,13 @@
+         stop_target: Optional[torch.Tensor] = None,
+         rem_dist_gt: Optional[torch.Tensor] = None,
+         rem_dist_valid: Optional[torch.Tensor] = None,
++        move_sample_weight: Optional[torch.Tensor] = None,
+     ) -> Dict[str, object]:
+         """Forward pass with strict temporal causality over `[B, K, 3, H, W]` RGB history.
+ 
++        nav_v6: `move_sample_weight` [B] (factorized head only) turns the move cross-entropy into a weighted mean over
++        non-STOP samples; None (default) or all-ones reproduces v4/v5 exactly.
++
+         Masked-out slots (`frame_mask == False`) are excluded BEFORE vision encoding,
+         LM attention, and action head cross-attention so future frames can never leak.
+         """
+@@ -1074,7 +1078,11 @@
+                     stop_logit, is_stop_gt, float(getattr(self.cfg, "stop_label_smoothing", 0.0))
+                 )
+                 non_stop = action_gt_dev != 0
+-                if bool(non_stop.any().item()):
++                if bool(non_stop.any().item()) and move_sample_weight is not None:
++                    w_ns = move_sample_weight.to(device=device, dtype=torch.float32)[non_stop]
++                    ce_ns = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1, reduction="none")
++                    move_loss = (ce_ns * w_ns).sum() / w_ns.sum().clamp(min=1e-6)
++                elif bool(non_stop.any().item()):
+                     move_loss = F.cross_entropy(move_logits[non_stop].float(), action_gt_dev[non_stop] - 1)
+                 else:
+                     move_loss = torch.zeros((), device=device, dtype=torch.float32)
+diff -ruN v5_base_1035/orchard_train_nav_vla.sh code_v6/work_nav_e2e_vla/orchard_train_nav_vla.sh
+--- v5_base_1035/orchard_train_nav_vla.sh	2026-12-01 10:15:47.044737864 -0500
++++ code_v6/work_nav_e2e_vla/orchard_train_nav_vla.sh	2026-12-01 10:24:29.922063031 -0500
+@@ -469,6 +469,18 @@
+   NAV5_FLAGS+=(--onpolicy-shard-dirs "${ONP_DIRS}" --onpolicy-batch-frac "${ONPOLICY_BATCH_FRAC}")
+ fi
+ echo "[$(date -u +%FT%TZ)] nav_v5 flags=[${NAV5_FLAGS[*]:-}]"
++# nav_v6 (lane nav_explore_1201): history-shortcut knobs; defaults reproduce v5 exactly.
++#   KEYFRAME_WEIGHT     move-loss weight on demonstration frames whose action differs from the previous one (1 = off)
++#   HISTORY_WINDOW_MAX  random history window cap in steps (0 = off); HISTORY_WINDOW_PROB its per-item probability
++KEYFRAME_WEIGHT="${KEYFRAME_WEIGHT:-1}"
++HISTORY_WINDOW_MAX="${HISTORY_WINDOW_MAX:-0}"
++HISTORY_WINDOW_PROB="${HISTORY_WINDOW_PROB:-0}"
++is_nonneg_num() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
++is_nonneg_num "${KEYFRAME_WEIGHT}" || { echo "FATAL: KEYFRAME_WEIGHT must be a number >= 1" >&2; exit 2; }
++case "${HISTORY_WINDOW_MAX}" in ''|*[!0-9]*) echo "FATAL: HISTORY_WINDOW_MAX must be a non-negative integer" >&2; exit 2 ;; esac
++is_nonneg_num "${HISTORY_WINDOW_PROB}" || { echo "FATAL: HISTORY_WINDOW_PROB must be in [0, 1]" >&2; exit 2; }
++NAV5_FLAGS+=(--keyframe-weight "${KEYFRAME_WEIGHT}" --history-window-max "${HISTORY_WINDOW_MAX}" --history-window-prob "${HISTORY_WINDOW_PROB}")
++echo "[$(date -u +%FT%TZ)] nav_v6 flags: keyframe_weight=${KEYFRAME_WEIGHT} history_window_max=${HISTORY_WINDOW_MAX} history_window_prob=${HISTORY_WINDOW_PROB}"
+ 
+ # 5. Launch 4x H100 training (default: PyTorch FSDP2 FP32-master/BF16-compute; legacy opt-in: SHARDING=deepspeed)
+ EXTRA_FLAGS=()
+diff -ruN v5_base_1035/train_nav_vla.py code_v6/work_nav_e2e_vla/train_nav_vla.py
+--- v5_base_1035/train_nav_vla.py	2026-12-01 10:14:14.109035543 -0500
++++ code_v6/work_nav_e2e_vla/train_nav_vla.py	2026-12-01 10:24:08.968130149 -0500
+@@ -1276,6 +1276,12 @@
+                     help="nav_v5: share of every micro-batch drawn from the on-policy states (needs --balanced-batch-quota)")
+     ap.add_argument("--init-nav-bundle", type=str, default="",
+                     help="nav_v5: start from an exported NavPolicy bundle (all weights incl. heads; N0/N1 only)")
++    ap.add_argument("--keyframe-weight", type=float, default=1.0,
++                    help="nav_v6: move-loss weight on demonstration frames whose action differs from the previous one (1 = v5)")
++    ap.add_argument("--history-window-max", type=int, default=0,
++                    help="nav_v6: random history window length cap in steps for training items (0 = off, v5)")
++    ap.add_argument("--history-window-prob", type=float, default=0.0,
++                    help="nav_v6: probability that a training item's history is built over a random window")
+     ap.add_argument("--exclude-scenes", type=str, default="", help="Optional comma-separated train scenes held out for calibration dev")
+     # ---- Nav VLA v4 STOP recipe (every default reproduces v3)
+     ap.add_argument("--stop-radius-m", type=float, default=0.0, help="Soft STOP targets on clean GT frames with remaining path <= this (v4: 1.0)")
+@@ -1488,6 +1494,10 @@
+             load_action_labels=need_action_labels,
+             stop_radius_m=args.stop_radius_m,
+             onpolicy_shard_dirs=onpolicy_dirs or None,
++            keyframe_weight=args.keyframe_weight,
++            history_window_max=args.history_window_max,
++            history_window_prob=args.history_window_prob,
++            history_window_seed=int(args.seed) + 1009 * int(os.environ.get("RANK", "0")),
+         )
+         dataset_scenes = sorted({ep["scene"] for ep in dataset.episodes})
+ 
+@@ -2036,6 +2046,7 @@
+                         stop_target=batch["stop_target"],
+                         rem_dist_gt=batch["rem_dist_gt"],
+                         rem_dist_valid=batch["rem_dist_valid"],
++                        move_sample_weight=(batch.get("move_weight") if float(args.keyframe_weight) != 1.0 else None),
+                     )
+                     loss = out["loss"]
+                 (loss / float(args.grad_accum)).backward()
+@@ -2600,6 +2611,9 @@
+             "balanced_quota": balanced_quota_info,
+             "stop_oversample": stop_oversample_info,
+             "action_class_weights": action_class_weights_info,
++            "nav_v6_recipe": {"keyframe_weight": float(args.keyframe_weight),
++                              "history_window_max": int(args.history_window_max),
++                              "history_window_prob": float(args.history_window_prob)},
+             "excluded_scenes": excluded_scenes_list,
+             "nav_recipe_v4": v4_recipe_info,
+             "val_every": int(args.val_every),

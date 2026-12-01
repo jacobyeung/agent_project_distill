@@ -1,63 +1,59 @@
-# Receipt: Orchard N0_v4 full run (`NAV_RECIPE=v4`, 2,500 steps), job 177653: FAILED (SIGBUS at step ~1902)
+# Receipt: Orchard job 177944, N0_v4 (Qwen3.5-9B, R2R-CE, recipe v4, 2,500 steps)
 
-**Status: FAILED, no retry (zero-retry rule).** Slurm job `177653` (`a15_nav_n0v4`, `advanced`, orchard-community-1, 4× H100) ran 10:36:00Z–13:27:43Z (`02:51:44`), `FAILED 1:0`. Rank 0 (PID 32405) received **Signal 7 (SIGBUS)** after step 1902 of 2500. torchrun sent SIGTERM to ranks 1–3. No Python traceback.
+Lane `spatial_v2_v11/orchard_nav_n0_v4_accept`. Open-loop numbers only; no closed-loop claim. Local copies: `logs/nav_n0_v4_full2500/`.
 
-**No artifacts survived.** `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500/` is empty (`ls` matches no objects). The launcher uploads to GCS only at the end. The step-1500 `best_bundle/` (18.8 GB `policy_weights.safetensors` + config + `best_val.json`, confirmed on job-local `/tmp` at the step-250 export) was lost with the job's private `/tmp`. No `TRAIN_COMPLETE`, `run_summary.json`, `final_bundle/` or cold-reload parity exists.
+GCS prefix: `gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v4_10pct_s17_k2500/`
 
-## Submission
-- Preflight: `squeue` showed only `174491`/`174492` (preempt, untouched); `nav_e2e_code_v4_fsdp2.tar.zst.sha256 = b15a1108…` on GCS; dry run showed `--mem=512G`, `GCS_CODE_TAR` taken from env. Submitted once at 10:21:53Z; job id in `logs/nav_n0_v4_full2500_submit.txt`.
+## Run facts
+- sacct: COMPLETED 0:0, elapsed 07:12:48. Training elapsed_s 25,826 (mean_step_s 9.599), so 5.81 steps/min overall (watchdog spm 6.32 during training steps).
+- Steps: 2,500 of 2,500 (`run_summary.json` status TRAIN_COMPLETE, `nonfinite_steps` 0). `metrics.jsonl`: 2,514 rows, 0 non-finite floats; first loss 2.616, final 0.389, last-quarter mean 0.426 (action 0.409, rem_dist 0.0121, polar 0.0443).
+- Watchdog: peak VRAM 35.5 GiB (summary 35.502), max RSS 164.3 GiB.
+- Recipe: NAV_RECIPE v4; 72 of 72 FP32 GDN tensors (cold reload verified 72); 59,111 samples; 56 scenes, 5 excluded (1LXtFkjw3qL, 5q7pvUzZiYa, 7y3sRwLe3Va, VFuaQ6m2Qom, VLzqgDo317F); 5,701 soft-stop frames; quota stop:forward:left:right = 1,9,3,3 (stop bucket soft_stop_target, radius 1.0 m); num_workers 0; FSDP2, world size 4, global batch 64, seed 17; lm_lr 1.5e-5, head_lr 2e-4; rem_dist weight 0.5, label smoothing 0.05; recovery mix 0.18.
+- Cold-reload parity: passed; max abs diff 0.0 for logits, polar, stop, move and rem_dist; export dtype bfloat16.
+- Final-bundle hash (summary): sha256 `ffd036692bdc2f5d09f58172d6e2a5d79535e9fd7918267f143eceb018b1da57`, 18,839,973,728 bytes.
 
-## Step-30 checks (all pass)
-| Check | Value |
-|---|---|
-| Recipe | `NAV_RECIPE=v4`, flags `--stop-radius-m 1.0 --use-rem-dist-head --rem-dist-weight 0.5 --stop-label-smoothing 0.05 --val-every 250`; `stop_uses_polar_cond=false` |
-| FP32 GDN | `gated_deltanet_fp32_count=72` |
-| Data | 59,111 samples / 56 scenes; 5/5 `EXCLUDE_SCENES`; val 4,840 samples (84 terminal STOP, 463 near-1 m) |
-| Soft STOP | `main_bucket_sizes.stop=5701` (`soft_stop_target`, radius 1.0 m) |
-| Quota | stop/forward/left/right = 1/9/3/3; recovery mix 0.18 |
-| Losses | finite every logged step (0 non-finite over 1,902 steps) |
-| Peak VRAM | 35.50 GiB (< 50) |
-| RSS | batch `MaxRSS` 173,841,836K = 165.8 GiB (< 250/512) |
-| Speed | median 4.81 s/step (v3: 4.77) |
+## Validation history (train_cal_dev held-out, 4,840 samples, 84 terminal-stop, 463 within-1m)
+| step | terminal-stop AUROC | within-1m stop AUROC | rem-dist MAE (m) | move3 acc | composite | is_best |
+|---|---|---|---|---|---|---|
+| 250 | 0.8820 | 0.8977 | 2.0974 | 0.7307 | 0.7841 | yes |
+| 500 | 0.8875 | 0.9053 | 2.2045 | 0.7359 | 0.7853 | yes |
+| 750 | 0.8853 | 0.9006 | 2.0449 | 0.7477 | 0.7928 | yes |
+| 1000 | 0.8931 | 0.9194 | 2.0515 | 0.7096 | 0.7905 | no |
+| 1250 | 0.9015 | 0.9214 | 1.9518 | 0.7565 | 0.8096 | yes (best) |
+| 1500 | 0.8987 | 0.9086 | 1.9295 | 0.7323 | 0.7968 | no |
+| 1750 | 0.8990 | 0.9233 | 1.8989 | 0.7412 | 0.8081 | no |
+| 2000 | 0.8903 | 0.9040 | 1.8887 | 0.7363 | 0.7973 | no |
+| 2250 | 0.8967 | 0.9159 | 1.8580 | 0.7447 | 0.8070 | no |
+| 2500 | 0.8719 | 0.8818 | 1.8581 | 0.7401 | 0.7886 | no |
 
-## Step-250 check (pass)
-First FSDP2 in-loop `train_cal_dev` validation finished in 130 s with no deadlock; it logged all four metrics as finite and exported `best_bundle/` (verified on node via `srun --overlap`).
+All validations finite. `best_val_step` = 1250 (composite 0.8096). Final step 2500 composite 0.7886.
+Training per-class (last quarter, 10,000 samples): overall acc 0.888, stop recall 0.974, stop precision 0.186.
 
-## Validation history (steps 250–1750; the run died before 2000)
-| Step | term STOP AUROC | near-1 m STOP AUROC | rem-dist MAE (m) | move3 acc | composite | best | best_val_step | val_s |
-|---|---|---|---|---|---|---|---|---|
-| 250 | 0.8986 | 0.9074 | 2.040 | 0.7178 | 0.7874 | ✓ | 250 | 130 |
-| 500 | 0.8830 | 0.9069 | 2.018 | 0.7336 | 0.7928 | ✓ | 500 | 126 |
-| 750 | 0.8901 | 0.9042 | 1.906 | 0.7525 | 0.8016 | ✓ | 750 | 124 |
-| 1000 | 0.8926 | 0.9135 | 1.879 | 0.7174 | 0.7968 | | 750 | 77 |
-| 1250 | 0.9039 | 0.9107 | 1.969 | 0.7412 | 0.7989 | | 750 | 77 |
-| 1500 | 0.9076 | 0.9302 | 2.017 | 0.7456 | **0.8081** | ✓ | 1500 | 124 |
-| 1750 | 0.9051 | 0.9212 | 1.904 | 0.7424 | 0.8072 | | 1500 | 77 |
+## Bundles on GCS
+| path | contents | weights size (listing) |
+|---|---|---|
+| `TRAIN_COMPLETE` (top level) | content `ok`, 3 bytes | n/a |
+| `best_bundle/` | BEST_BUNDLE_READY.json, best_val.json, dtype_manifest.json, nav_policy_config.json, policy_weights.safetensors, lm_config/, tokenizer/ | 18,839,973,728 |
+| `final_bundle/` | dtype_manifest.json, nav_policy_config.json, policy_weights.safetensors, lm_config/, tokenizer/ | 18,839,973,728 |
 
-Terminal-STOP probability median rose from 0.42 (step 250) to 0.86 (step 1750), while the non-terminal median held at 0.05. Training-window STOP recall was 0.86–1.0 at precision 0.12–0.30 (prediction fraction about 6% against a GT fraction of about 1%).
+- Best bundle READY: step 1250, weights sha256 `7bf83fe6458b7e542e0155075b8049f25c57f746b81fcc25aa1e1ef6d39af0cb`, weights_bytes 18,839,973,728 (equals the GCS object size), 8 files, composite 0.8096.
+- `best_bundle_pointer.json`: step 1250, attempt_uid 5b316adea2d1, same weights sha256, status READY; agrees with the best-bundle READY. The best-bundle weights sha256 and bytes also equal the step-1250 snapshot READY, so `best_bundle/` is the step-1250 snapshot.
+- `final_bundle/` has no READY file and no `TRAIN_COMPLETE` inside it; its only hash record is `run_summary.json` `bundle_sha256` (above), which I did not recompute (no weights downloaded). Its object size equals the best bundle's size.
 
-## Training convergence (100-step window means)
-| Steps | loss | rem_dist_loss | train_acc |
+## Snapshots (`best_snapshots/`, each with READY)
+| step | dir | weights sha256 | composite |
 |---|---|---|---|
-| 1–100 | 1.338 | 0.2228 | 0.631 |
-| 401–500 | 0.941 | 0.0860 | 0.724 |
-| 901–1000 | 0.762 | 0.0515 | 0.779 |
-| 1401–1500 | 0.636 | 0.0236 | 0.810 |
-| 1801–1902 | 0.507 | 0.0146 | 0.862 |
+| 250 | step_250_8816ce6027b6 | 1239a6561de2e9b04e41016591147059f9253b836b5d0e73ca68fbfd89e463ba | 0.7841 |
+| 500 | step_500_db7a2de612d2 | 118a54423ae8148a64653220db2d49ab7a71fe57e617243979701ca17ed87694 | 0.7853 |
+| 750 | step_750_68b1fcb91afb | a3998c2dda3e7fa373b1d9df53d64de7998cd195897f7aada3aa867ff0143fd8 | 0.7928 |
+| 1250 | step_1250_5b316adea2d1 | 7bf83fe6458b7e542e0155075b8049f25c57f746b81fcc25aa1e1ef6d39af0cb | 0.8096 |
 
-## Root-cause diagnosis
-- **Signal:** SIGBUS in the rank-0 main trainer process, not a Python exception or OOM. RSS (165.8 GiB) and VRAM (35.5 GiB) stayed flat, and the failure came 152 steps after the last validation (1750) and 1,598 steps after the last `best_bundle` write. The bundle export and the validation loop are therefore unlikely triggers.
-- **Shared-memory path:** `train_nav_vla.py:1007-1015` builds a `DataLoader` with `num_workers=2` (default, `:789`) and `pin_memory=True`, using PyTorch's default `file_descriptor` sharing strategy, which carries batches through `/dev/shm`. A main process gets SIGBUS when it touches a shm-backed page that the kernel cannot supply (exhausted `/dev/shm`/tmpfs) or after a host memory fault.
-- **Shared node:** orchard-community-1 was shared with another user's vLLM job, and `/dev/shm` is node-wide.
-- **Most likely cause (not provable after the fact):** `/dev/shm` exhaustion or a host memory error on orchard-community-1. The job allocation is gone, so neither `df /dev/shm` nor `dmesg` can be checked. The v3 recipe ran the same loader for 2,500 steps without error (job 177444).
-- **Code/recipe:** nothing in the v4 recipe points to a deterministic bug. Every v4-specific path (soft STOP, `rem_dist_head`, in-loop val, `best_bundle` export) ran cleanly for 1,900 steps.
+All weights objects are 18,839,973,728 bytes. Step 250 sync: snapshot_ok and pointer_ok true.
 
-## Recommendations for the orchestrator (not executed)
-1. Rerun as-is (cluster-killed rerun → needs approval per rules). Optionally pin away from orchard-community-1 (`--exclude=orchard-community-1`) and add `df -h /dev/shm` to the launcher heartbeat.
-2. Upload `best_bundle/` to `GCS_DST` at each export, so a mid-run death keeps the best checkpoint. This is a code change and needs a new build and cross-check.
-3. Optional hardening: `torch.multiprocessing.set_sharing_strategy("file_system")` or `num_workers=0`.
+## Acceptance
+- Passed: 2,500/2,500 steps; finite losses and validations; best and final bundles present with weights; best READY, pointer and snapshot hashes agree; size matches; 72/72 FP32; recipe counts; cold-reload parity 0.0; peak VRAM under 50 GiB; RSS under 250 GiB.
+- Not checkable here: final_bundle weights hash against GCS (no READY file; no weights downloaded); `TRAIN_COMPLETE` exists only at the top level, not inside either bundle (the brief's "both bundles plus TRAIN_COMPLETE" is met by the top-level marker).
+- Not downloaded by design: all weights. `final_bundle/nav_policy_config.json` also not downloaded (not on the task's list); best_bundle config is identical in size (1,036 bytes) and in recorded sha256 across snapshots.
 
-## Files
-- `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n0_v4_full2500/job_177653.out`, `job_177653.err` (full GCS live logs), `sacct_final.txt`, `poll_events.log`
-- `/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_n0_v4_full2500_submit.txt`
-- Read-only code copy used for diagnosis: `logs/nav_n0_v4_full2500/code_v4_readonly/` (sha `b15a1108…`)
+## Closed-loop status
+The step-750 snapshot scored 1 of 84 on the held-out training scenes (`reports/receipt_diag_nav_n0_v4_midrun_caldev.md`). The final bundle has not been evaluated closed-loop yet. A diagnosis is in progress (`reports/debug_nav_v4_closed_loop.md`).

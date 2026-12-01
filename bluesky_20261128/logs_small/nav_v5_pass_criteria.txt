@@ -1,0 +1,5 @@
+Pass criteria for lane spatial_v2_v11/nav_v5_onpolicy_test
+Written: 2026-12-01 09:46 EST (2026-12-01T14:46Z), before any collection job was built or submitted.
+Copied verbatim from reports/debug_nav_v4_closed_loop.md, section "Proposed fix, decisive short experiment, pass criterion", line 198. Not to be changed afterwards.
+
+**Pass criterion (fixed now, on `train_cal_dev`, corrected evaluator, versus step 1250 under the same evaluator):** SR at the bundle's own rule (p_stop >= 0.5) >= 10/84; closed-loop AUROC(p_stop, goal < 1 m) >= 0.80; Spearman(predicted remaining distance, true goal distance) >= 0.5 (now about 0); median goal distance at STOP < 3 m (now 9.2 m for step 750 and 7.1 m for step 1250); blocked share of forward actions <= 25% (now 61%); and SR beats the model-free "walk 8.76 m, then STOP" rule on the same trajectories by >= 5 episodes (the final bundle now ties it, 6/28 vs 6/28). **Fail:** SR <= 5/84 or AUROC < 0.70. Then this recipe does not reach non-trivial success at 10% data scale, and the next lever is more data (`train_full`, 10,819 episodes, not rendered).

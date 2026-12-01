@@ -1,0 +1,720 @@
+diff -ruN ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/debug_replay_gt.py code_x1/work_nav_e2e_vla/debug_replay_gt.py
+--- ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/debug_replay_gt.py	2026-12-01 07:20:24.973590955 -0500
++++ code_x1/work_nav_e2e_vla/debug_replay_gt.py	2026-12-01 10:07:41.061294740 -0500
+@@ -26,7 +26,8 @@
+ import numpy as np
+ from PIL import Image
+ 
+-ALLOWED_PREFIX = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/debug_nav_v4/"
++ALLOWED_PREFIX = ("gs://cmu-gpucloud-jjyeung/nav_e2e_vla/debug_nav_v4/",
++                  "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/")  # nav_explore_1201 staged copy: own prefix
+ SHARDS_URI = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_train_10pct_s0.tar.zst"
+ CAL_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
+ T_START = time.time()
+diff -ruN ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/eval_nav_closed_loop.py code_x1/work_nav_e2e_vla/eval_nav_closed_loop.py
+--- ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 07:20:24.973590955 -0500
++++ code_x1/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 10:11:31.914555069 -0500
+@@ -86,6 +86,7 @@
+ from nav_dataset import ACTION_NAMES, DEFAULT_SPLIT_MANIFEST as _NAV_DATASET_SPLIT_MANIFEST  # noqa: E402
+ from nav_dataset import compute_causal_proprio  # noqa: E402
+ import debug_replay_gt as _debug_replay  # noqa: E402  (debug_nav_v4 staged copy; inert unless NAV_DEBUG_REPLAY_GT is set)
++import navx_hooks as _navx  # noqa: E402  (nav_explore_1201 staged copy; inert unless a NAVX_* variable is set)
+ 
+ # Prefer the manifest shipped next to this file (portable code tar) over the absolute trinity path.
+ _LOCAL_SPLIT_MANIFEST = WORK_DIR / "manifests" / "r2rce_g4_split_manifest.json"
+@@ -930,6 +931,11 @@
+                 str(spatial_v2_bundle or bundle_dir), worker_python, worker_pythonpath, worker_cuda_visible_devices,
+                 out_dir, [str(ep.episode_id) for ep in episodes],
+             )
++        _navx.check_mode(split_key, bool(trace_stop_curve))  # nav_explore_1201: refuses NAVX_* outside train_cal_dev traces
++        if _navx.headprobe_enabled():  # nav_explore_1201: frozen-backbone head probe before the policy worker loads
++            _navx.run_headprobe(
++                str(spatial_v2_bundle or bundle_dir), worker_python, worker_pythonpath, worker_cuda_visible_devices, out_dir,
++            )
+         client = PolicyIPCClient(
+             bundle_dir=bundle_dir,
+             shm_path=shm_path,
+@@ -1004,6 +1010,9 @@
+                 distances = [float(env.distance())]
+                 shortest = float(distances[0])
+                 prev_act = -1
++                navx_escape = _navx.escape_enabled()  # nav_explore_1201
++                navx_blocked_prev = False
++                navx_escapes = 0
+                 forward_steps = 0
+                 collisions = 0
+                 ep_actions: List[int] = []
+@@ -1047,6 +1056,11 @@
+                         # Optional diagnostic guard (default 0 = pure greedy policy)
+                         logits = resp["action_logits"]
+                         act_id = 1 + int(np.argmax(logits[1:]))
++                    if navx_escape and navx_blocked_prev and act_id == 1:
++                        # nav_explore_1201 (NAVX_ESCAPE=1): the previous FORWARD was blocked; take the better turn instead
++                        logits = resp["action_logits"]
++                        act_id = 2 if float(logits[2]) >= float(logits[3]) else 3
++                        navx_escapes += 1
+ 
+                     act_name = ACTION_NAMES[act_id]
+                     action_counts[act_name] += 1
+@@ -1070,6 +1084,7 @@
+                         forward_steps += 1
+                         if step_disp < 0.125:
+                             collisions += 1
++                    navx_blocked_prev = bool(act_id == 1 and step_disp < 0.125)  # nav_explore_1201 (NAVX_ESCAPE)
+ 
+                     # Metric-only distance query AFTER action execution (never seen by policy)
+                     distances.append(float(env.distance()))
+@@ -1122,6 +1137,8 @@
+                     "p95_policy_ms": round(float(np.percentile(ep_policy_ms, 95)), 3) if ep_policy_ms else None,
+                     "elapsed_s": round(time.time() - t_ep, 2),
+                 }
++                if navx_escape:
++                    row["navx_escapes"] = int(navx_escapes)
+                 if trace_stop_curve:
+                     row["stop_trace_fields"] = list(STOP_TRACE_FIELDS)
+                     row["stop_trace_shortest_m"] = float(shortest)
+diff -ruN ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/nav_policy.py code_x1/work_nav_e2e_vla/nav_policy.py
+--- ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/nav_policy.py	2026-12-01 07:14:27.475773339 -0500
++++ code_x1/work_nav_e2e_vla/nav_policy.py	2026-12-01 10:08:07.324210547 -0500
+@@ -377,6 +377,19 @@
+     raise ValueError(f"Unknown stop_decision_mode {mode!r}")
+ 
+ 
++def _navx_polar_move_threshold_rad() -> Optional[float]:
++    """nav_explore_1201 staged copy: NAVX_MOVE_RULE=polar:<deg> -> threshold in radians; unset -> None (v4 argmax)."""
++    rule = os.environ.get("NAVX_MOVE_RULE", "").strip()
++    if not rule:
++        return None
++    if not rule.startswith("polar:"):
++        raise ValueError(f"NAVX_MOVE_RULE must be polar:<deg>, got {rule!r}")
++    deg = float(rule.split(":", 1)[1])
++    if not (0.0 < deg < 90.0):
++        raise ValueError(f"NAVX_MOVE_RULE threshold must be in (0, 90) deg, got {deg}")
++    return math.radians(deg)
++
++
+ def uses_stop_threshold_rule(cfg: Any) -> bool:
+     """True when greedy STOP is `decide_stop(p_stop >= stop_threshold, ...)`, the rule the offline curve models.
+ 
+@@ -930,6 +943,42 @@
+                 taps[lid] = hidden_states
+         return taps
+ 
++    def forward_taps(
++        self,
++        rgb_history: torch.Tensor,
++        frame_mask: torch.Tensor,
++        instructions: Sequence[str],
++    ) -> Tuple[Dict[int, torch.Tensor], torch.Tensor]:
++        """nav_explore_1201 staged copy: steps 1-4 of `forward` (ViT on valid frames, instruction tokens, causal LM up to
++        the max tap) for a qwen35 backbone; returns `(taps, seq_mask)`, the exact inputs `nav_head` receives. Used only by
++        navx_headprobe.py (frozen-backbone head probes); `forward` itself is unchanged."""
++        if self.spatial_v2_frontend is not None:
++            raise ValueError("forward_taps supports the qwen35 backbone only")
++        device = next(self.parameters()).device
++        lm_dtype = self.lm.model.language_model.embed_tokens.weight.dtype
++        frame_mask_b = frame_mask.to(device=device, dtype=torch.bool)
++        bsz, k_frames = frame_mask_b.shape
++        rgb_dev = rgb_history.to(device=device)
++        flat_mask = frame_mask_b.reshape(-1)
++        flat_rgb = rgb_dev.reshape(bsz * k_frames, *rgb_dev.shape[2:])
++        valid_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
++        if valid_idx.numel() == 0:
++            raise ValueError("Every sample must have at least one valid frame in frame_mask.")
++        valid_vis = self.encode_frames_visual(flat_rgb.index_select(0, valid_idx)).to(lm_dtype)
++        tok_per_frame = valid_vis.shape[1]
++        vis_flat = torch.zeros((bsz * k_frames, tok_per_frame, self.cfg.lm_hidden_size), device=device, dtype=lm_dtype)
++        vis_flat.index_copy_(0, valid_idx, valid_vis)
++        vis_embeds = vis_flat.view(bsz, k_frames, tok_per_frame, self.cfg.lm_hidden_size)
++        text_ids, text_mask = self.tokenize_instructions(instructions, device=device)
++        text_embeds = self.lm.model.language_model.embed_tokens(text_ids).to(lm_dtype)
++        text_embeds = text_embeds * text_mask.unsqueeze(-1).to(lm_dtype)
++        vis_seq = vis_embeds.view(bsz, k_frames * tok_per_frame, self.cfg.lm_hidden_size)
++        vis_seq_mask = frame_mask_b.unsqueeze(-1).expand(bsz, k_frames, tok_per_frame).reshape(bsz, -1)
++        inputs_embeds = torch.cat([text_embeds, vis_seq], dim=1)
++        seq_mask = torch.cat([text_mask, vis_seq_mask], dim=1)
++        taps = self._run_lm_taps(inputs_embeds=inputs_embeds, attention_mask=seq_mask, geo_slots=None)
++        return taps, seq_mask
++
+     def forward(
+         self,
+         rgb_history: torch.Tensor,
+@@ -1200,6 +1249,13 @@
+                     action_id = 0
+                 else:
+                     action_id = 1 + int(torch.argmax(move_logits_0).item())
++                    _navx_th = _navx_polar_move_threshold_rad()
++                    if _navx_th is not None and out.get("aux_polar") is not None:
++                        # nav_explore_1201 staged copy (NAVX_MOVE_RULE=polar:<deg>): the move comes from the policy's own
++                        # predicted subgoal direction, turn toward it when |yaw| > deg, else forward. STOP rule unchanged.
++                        _p = out["aux_polar"].float()[0]
++                        _yaw = math.atan2(float(_p[1].item()), float(_p[2].item()))
++                        action_id = 2 if _yaw > _navx_th else (3 if _yaw < -_navx_th else 1)
+         else:
+             probs = F.softmax(logits, dim=-1)
+             stop_prob = float(probs[0].item())
+diff -ruN ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/navx_headprobe.py code_x1/work_nav_e2e_vla/navx_headprobe.py
+--- ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/navx_headprobe.py	1969-12-31 19:00:00.000000000 -0500
++++ code_x1/work_nav_e2e_vla/navx_headprobe.py	2026-12-01 10:14:39.404954518 -0500
+@@ -0,0 +1,489 @@
++"""nav_explore_1201 (lane spatial_v2_v11/nav_explore_1201): frozen-backbone head probe.
++
++Question: with the backbone frozen at a trained bundle, which no-new-data recipe changes make the action heads
++(a) initiate turns where the demonstration turns instead of copying the previous action, (b) depend on the
++instruction, and (c) recognise the goal rather than distance walked?
++
++Runs in the PyTorch worker env, launched by the evaluator hook (navx_hooks.run_headprobe) BEFORE the policy worker
++loads. Loads the bundle as nav_policy_worker.py does (bf16 params), freezes it, and trains copies of the bundle's own
++head (warm start) for a fixed number of steps per input stream on TRAINING-scene demonstration frames only (the 5
++train_cal_dev scenes are excluded by construction; no val_unseen data exists in the shards). Each stream feeds one
++history construction; every head on a stream sees the same frozen taps:
++  hybrid  the v4 history (4 global anchors over [0, t-4] + 4 most recent frames)
++  uniform 8 frames uniformly over [0, t] (no consecutive recent frames once t >= 15)
++  window  the v4 history over a random window [max(0, t - L), t], L ~ Uniform{1..60} (bounds distance walked)
++Heads: ctl = continue the v4 loss; kf = the same loss with the move cross-entropy weighted x KF_WEIGHT on frames whose
++demonstrated action differs from the previous one (keyframes).
++Evaluation on the 84 train_cal_dev ground-truth trajectories (held-out training scenes; the only place this lane
++measures): true instruction, swapped instruction, and truncated history windows. The bundle's original head is
++evaluated on the hybrid stream as the reference. Writes per-frame rows (gzip JSONL) and a metrics JSON.
++"""
++from __future__ import annotations
++
++import argparse
++import copy
++import gzip
++import json
++import math
++import time
++from collections import defaultdict
++from pathlib import Path
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++from torch.utils.data import DataLoader, Dataset
++
++from nav_dataset import (
++    PROPRIO_DIM,
++    R2RCETrajectoryDataset,
++    decode_rgb_jpeg,
++    nav_collate_fn,
++    select_causal_history_indices,
++)
++from nav_policy import load_nav_policy_bundle
++
++CAL_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
++QUOTA = (1, 9, 3, 3)  # v4 stop:forward:left:right
++WINDOW_MAX = 60
++T0 = time.time()
++
++
++def log(msg: str) -> None:
++    print(f"[navx_headprobe +{time.time() - T0:.0f}s] {msg}", flush=True)
++
++
++def hist_indices(mode: str, t: int, k: int, win_len: int) -> list:
++    if mode == "hybrid":
++        return select_causal_history_indices(t, k, mode="hybrid_4g4r")
++    if mode == "uniform":
++        return select_causal_history_indices(t, k, mode="uniform")
++    if mode == "window":
++        s = max(0, t - int(win_len))
++        return [s + i for i in select_causal_history_indices(t - s, k, mode="hybrid_4g4r")]
++    if mode == "uniform_window":
++        s = max(0, t - int(win_len))
++        return [s + i for i in select_causal_history_indices(t - s, k, mode="uniform")]
++    raise ValueError(mode)
++
++
++class SpecDataset(Dataset):
++    """Items for (sample index, history mode, window length, instruction override) specs; labels from the real
++    R2RCETrajectoryDataset.__getitem__ (only the history frames and, optionally, the instruction are replaced)."""
++
++    def __init__(self, ds, specs, cum_walk):
++        self.ds, self.specs, self.cum_walk = ds, specs, cum_walk
++
++    def __len__(self):
++        return len(self.specs)
++
++    def __getitem__(self, j):
++        idx, mode, win_len, instr = self.specs[j]
++        ds = self.ds
++        ep_local_idx, t = ds.samples[idx]
++        data = ds._get_ep_data(ep_local_idx)
++        item = ds[idx]
++        hist = hist_indices(mode, t, ds.history_frames, win_len)
++        assert max(hist) == t and min(hist) >= 0
++        if mode != "hybrid":
++            k, s = ds.history_frames, ds.image_size
++            rgb = np.zeros((k, s, s, 3), dtype=np.uint8)
++            mask = np.zeros((k,), dtype=np.bool_)
++            jb, offs = data["jpeg_bytes"], data["jpeg_offsets"]
++            for slot, ti in enumerate(hist):
++                b0, b1 = int(offs[ti]), int(offs[ti + 1])
++                rgb[slot] = decode_rgb_jpeg(jb[b0:b1].tobytes(), image_size=s)
++                mask[slot] = True
++            item["rgb_history"] = torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous()
++            item["frame_mask"] = torch.from_numpy(mask)
++        item["proprio"] = torch.zeros((ds.history_frames, PROPRIO_DIM), dtype=torch.float32)  # v4: proprio_mode none
++        if instr is not None:
++            item["instruction"] = instr
++        acts = data["actions"]
++        item["prev_action"] = int(acts[t - 1]) if t > 0 else -1
++        cw = self.cum_walk[ep_local_idx]
++        item["walked_window_m"] = float(cw[t] - cw[min(hist)])
++        item["walked_total_m"] = float(cw[t])
++        item["spec"] = j
++        return item
++
++
++def collate(items):
++    b = nav_collate_fn(items)
++    b["prev_action"] = torch.tensor([it["prev_action"] for it in items], dtype=torch.long)
++    b["walked_window_m"] = [it["walked_window_m"] for it in items]
++    b["walked_total_m"] = [it["walked_total_m"] for it in items]
++    b["spec"] = [it["spec"] for it in items]
++    return b
++
++
++def head_loss(out, b, kf_weight: float, device):
++    act = b["action_gt"].to(device)
++    stop_t = b["stop_target"].to(device).float()
++    eps = 0.05
++    stop_loss = F.binary_cross_entropy_with_logits(out["stop_logit"].float(), stop_t * (1 - 2 * eps) + eps)
++    non_stop = act != 0
++    ml = out["move_logits"].float()[non_stop]
++    ce = F.cross_entropy(ml, act[non_stop] - 1, reduction="none")
++    prev = b["prev_action"].to(device)[non_stop]
++    w = torch.ones_like(ce)
++    if kf_weight != 1.0:
++        key = (prev >= 0) & (prev != act[non_stop])
++        w = torch.where(key, torch.full_like(ce, kf_weight), w)
++    move_loss = (ce * w).sum() / w.sum().clamp(min=1.0)
++    pol = out["aux_polar"].float()
++    pv = b["polar_valid"].to(device).float()
++    pl = F.smooth_l1_loss(pol, b["aux_polar_gt"].to(device).float(), reduction="none", beta=0.25).mean(-1)
++    polar_loss = (pl * pv).sum() / pv.sum().clamp(min=1.0)
++    rv = b["rem_dist_valid"].to(device).float()
++    rl = F.smooth_l1_loss(out["rem_dist_log"].float(), b["rem_dist_gt"].to(device).float(), reduction="none", beta=1.0)
++    rem_loss = (rl * rv).sum() / rv.sum().clamp(min=1.0)
++    total = stop_loss + move_loss + 0.25 * polar_loss + 0.5 * rem_loss
++    return total, {"stop": float(stop_loss.detach()), "move": float(move_loss.detach()), "polar": float(polar_loss.detach()),
++                   "rem": float(rem_loss.detach())}
++
++
++def quota_specs(ds, train_idx, n_steps, bsz, mode, rng):
++    stop = [i for i in train_idx if ds.sample_stop_flags[i]]
++    by_a = {a: [i for i in train_idx if (not ds.sample_stop_flags[i]) and ds.sample_actions[i] == a] for a in (1, 2, 3)}
++    pools = [stop, by_a[1], by_a[2], by_a[3]]
++    reps = bsz // sum(QUOTA)
++    specs = []
++    for _ in range(n_steps):
++        blk = []
++        for c, q in enumerate(QUOTA):
++            for _k in range(q * reps):
++                blk.append(int(pools[c][int(rng.integers(0, len(pools[c])))]))
++        rng.shuffle(blk)
++        for i in blk:
++            specs.append((i, mode, int(rng.integers(1, WINDOW_MAX + 1)), None))
++    return specs
++
++
++def taps_of(policy, b, device):
++    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
++        taps, seq_mask = policy.forward_taps(b["rgb_history"], b["frame_mask"], b["instructions"])
++    return taps, seq_mask
++
++
++def run_head(head, taps, seq_mask, device):
++    bsz = seq_mask.shape[0]
++    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
++        return head(backbone_taps=taps, proprio_cur=torch.zeros((bsz, PROPRIO_DIM), device=device), token_mask=seq_mask)
++
++
++def auroc(scores, labels):
++    sc = np.asarray(scores, np.float64)
++    lb = np.asarray(labels, bool)
++    npos, nneg = int(lb.sum()), int((~lb).sum())
++    if npos == 0 or nneg == 0:
++        return None
++    order = np.argsort(sc, kind="mergesort")
++    s = sc[order]
++    r = np.empty(len(sc))
++    i = 0
++    while i < len(s):
++        j = i
++        while j + 1 < len(s) and s[j + 1] == s[i]:
++            j += 1
++        r[order[i:j + 1]] = 0.5 * (i + j) + 1
++        i = j + 1
++    return float((r[lb].sum() - npos * (npos + 1) / 2) / (npos * nneg))
++
++
++def spearman(x, y):
++    x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
++    if len(x) < 3:
++        return None
++    rx, ry = x.argsort().argsort(), y.argsort().argsort()
++    return float(np.corrcoef(rx, ry)[0, 1])
++
++
++def frame_kind(acts, t):
++    a = int(acts[t])
++    if a == 0:
++        return "stop"
++    if t == 0:
++        return "t0"
++    p = int(acts[t - 1])
++    if a == p:
++        return "cont"
++    if p == 1:
++        return "init"
++    if a == 1:
++        return "term"
++    return "flip"
++
++
++def metrics(rows_true, rows_swap, rows_trunc, kinds):
++    """rows_*: dict spec_key -> row (stop_logit, move_logits, rem, labels)."""
++    m = {}
++    acc = defaultdict(lambda: [0, 0])
++    turn_pos, turn_neg, side_ok, side_n, turn_pred_prevF = [], [], 0, 0, [0, 0]
++    for key, r in rows_true.items():
++        k = kinds[key]
++        gt = r["action_gt"]
++        if gt == 0:
++            continue
++        pm = 1 + int(np.argmax(r["move_logits"]))
++        for kk in (k, "all"):
++            acc[kk][0] += int(pm == gt)
++            acc[kk][1] += 1
++        if r["prev_action"] == 1:
++            ml = np.asarray(r["move_logits"], np.float64)
++            p = np.exp(ml - ml.max())
++            p /= p.sum()
++            s = float(p[1] + p[2])
++            (turn_pos if gt in (2, 3) else turn_neg).append(s)
++            turn_pred_prevF[0] += int(pm in (2, 3))
++            turn_pred_prevF[1] += 1
++            if gt in (2, 3):
++                side_n += 1
++                side_ok += int((2 if p[1] >= p[2] else 3) == gt)
++    m["move_acc"] = {k: round(v[0] / v[1], 4) for k, v in acc.items() if v[1]}
++    m["move_n"] = {k: v[1] for k, v in acc.items()}
++    m["prevF_turn_auroc"] = auroc(turn_pos + turn_neg, [True] * len(turn_pos) + [False] * len(turn_neg))
++    m["prevF_pred_turn_rate"] = round(turn_pred_prevF[0] / max(turn_pred_prevF[1], 1), 4)
++    m["prevF_expert_turn_rate"] = round(len(turn_pos) / max(len(turn_pos) + len(turn_neg), 1), 4)
++    m["init_side_acc"] = round(side_ok / max(side_n, 1), 4)
++    same = defaultdict(lambda: [0, 0])
++    acc_sw = defaultdict(lambda: [0, 0])
++    dstop = []
++    for key, rs in rows_swap.items():
++        rt = rows_true.get(key)
++        if rt is None:
++            continue
++        k = kinds[key]
++        if rt["action_gt"] != 0:
++            a1, a2 = int(np.argmax(rt["move_logits"])), int(np.argmax(rs["move_logits"]))
++            for kk in (k, "all"):
++                same[kk][0] += int(a1 == a2)
++                same[kk][1] += 1
++                acc_sw[kk][0] += int(1 + a2 == rt["action_gt"])
++                acc_sw[kk][1] += 1
++        if rt["stop_target"] > 0.5:
++            dstop.append(abs(rt["stop_logit"] - rs["stop_logit"]))
++    m["swap_same_move"] = {k: round(v[0] / v[1], 4) for k, v in same.items() if v[1]}
++    m["swap_move_acc"] = {k: round(v[0] / v[1], 4) for k, v in acc_sw.items() if v[1]}
++    m["swap_abs_dstop_logit_stopframes_median"] = float(np.median(dstop)) if dstop else None
++
++    def stop_block(rows):
++        p = [1 / (1 + math.exp(-r["stop_logit"])) for r in rows.values()]
++        lab_term = [r["action_gt"] == 0 for r in rows.values()]
++        lab_near = [r["stop_target"] > 0.5 for r in rows.values()]
++        walk = [r["walked_window_m"] for r in rows.values()]
++        neg = [i for i, r in enumerate(rows.values()) if r["stop_target"] <= 0.5]
++        return {
++            "n": len(p),
++            "auroc_terminal": auroc(p, lab_term),
++            "auroc_near1m": auroc(p, lab_near),
++            "walked_only_auroc_near1m": auroc(walk, lab_near),
++            "spearman_pstop_walked_nonstop": spearman([p[i] for i in neg], [walk[i] for i in neg]),
++            "median_p_near": float(np.median([p[i] for i in range(len(p)) if lab_near[i]])) if any(lab_near) else None,
++            "median_p_far": float(np.median([p[i] for i in neg])) if neg else None,
++        }
++
++    m["stop_true"] = stop_block(rows_true)
++    m["stop_trunc"] = stop_block(rows_trunc)
++    return m
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bundle-dir", required=True)
++    ap.add_argument("--shard-dir", required=True)
++    ap.add_argument("--out-dir", required=True)
++    ap.add_argument("--streams", default="hybrid:ctl+kf,uniform:ctl+kf,window:ctl+kf")
++    ap.add_argument("--train-steps", type=int, default=350)
++    ap.add_argument("--batch-size", type=int, default=16)
++    ap.add_argument("--head-lr", type=float, default=2e-4)
++    ap.add_argument("--kf-weight", type=float, default=4.0)
++    ap.add_argument("--train-budget-s", type=float, default=420.0, help="per-stream training time cap")
++    ap.add_argument("--eval-stride", type=int, default=6)
++    ap.add_argument("--num-workers", type=int, default=8)
++    ap.add_argument("--seed", type=int, default=17)
++    ap.add_argument("--max-train-episodes", type=int, default=0, help="local tests only")
++    ap.add_argument("--device", default="cuda")
++    args = ap.parse_args()
++    out_dir = Path(args.out_dir)
++    out_dir.mkdir(parents=True, exist_ok=True)
++    device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
++    pdt = torch.bfloat16 if device.type == "cuda" else torch.float32
++    policy, _meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=pdt)
++    policy.eval()
++    for p in policy.parameters():
++        p.requires_grad_(False)
++    cfg = policy.cfg
++    if str(cfg.history_mode) != "hybrid_4g4r" or int(cfg.history_frames) != 8:
++        raise SystemExit(f"expected a v4 bundle (hybrid_4g4r, 8 frames), got {cfg.history_mode}/{cfg.history_frames}")
++    log(f"loaded bundle on {device}")
++
++    idx_json = json.loads((Path(args.shard_dir) / "index.json").read_text())
++    all_scenes = sorted({str(e["scene"]) for e in idx_json["episodes"]})
++    train_scenes = [s for s in all_scenes if s not in CAL_SCENES]
++    common = dict(shard_dir=args.shard_dir, history_frames=8, image_size=int(cfg.image_size), history_mode="hybrid_4g4r",
++                  extra_shard_dirs=None, load_action_labels=True, stop_radius_m=1.0, blocked_scenes=None)
++    ds_tr = R2RCETrajectoryDataset(allowed_scenes=train_scenes, **common)
++    ds_ev = R2RCETrajectoryDataset(allowed_scenes=list(CAL_SCENES), **common)
++    if any(str(e["scene"]) in CAL_SCENES for e in ds_tr.episodes):
++        raise SystemExit("refusing: a train_cal_dev scene reached the training set")
++    if any(str(e["scene"]) not in CAL_SCENES for e in ds_ev.episodes):
++        raise SystemExit("refusing: evaluation set outside the 5 train_cal_dev scenes")
++    log(f"train eps {len(ds_tr.episodes)} frames {len(ds_tr)} | eval eps {len(ds_ev.episodes)} frames {len(ds_ev)}")
++
++    def cum_walk(ds):
++        out = []
++        for e in range(len(ds.episodes)):
++            pos = np.asarray(ds._get_ep_data(e)["positions"], np.float64)
++            seg = np.r_[0.0, np.linalg.norm(np.diff(pos, axis=0), axis=1)] if len(pos) > 1 else np.zeros(1)
++            out.append(np.cumsum(seg))
++        return out
++
++    cw_tr, cw_ev = cum_walk(ds_tr), cum_walk(ds_ev)
++    train_idx = list(range(len(ds_tr)))
++    if args.max_train_episodes > 0:
++        keep = set(range(min(args.max_train_episodes, len(ds_tr.episodes))))
++        train_idx = [i for i in train_idx if ds_tr.samples[i][0] in keep]
++
++    # ---- evaluation specs (identical for every stream except the history mode) ----
++    acts_ev = {e: np.asarray(ds_ev._get_ep_data(e)["actions"]) for e in range(len(ds_ev.episodes))}
++    kinds = {}
++    ev_true, ev_swap, ev_trunc = [], [], []
++    rng_e = np.random.default_rng(args.seed + 1)
++    all_eps = sorted(range(len(ds_ev.episodes)), key=lambda e: str(ds_ev.episodes[e]["episode_id"]))
++    traj = {e: str(ds_ev.episodes[e].get("trajectory_id")) for e in all_eps}
++    swap = {}
++    for k, e in enumerate(all_eps):
++        for d in range(len(all_eps) // 2, len(all_eps) // 2 + len(all_eps)):
++            o = all_eps[(k + d) % len(all_eps)]
++            if traj[o] != traj[e]:
++                swap[e] = o
++                break
++    for i in range(len(ds_ev)):
++        e, t = ds_ev.samples[i]
++        k = frame_kind(acts_ev[e], t)
++        kinds[i] = k
++        stopf = bool(ds_ev.sample_stop_flags[i])
++        if k in ("init", "term") or stopf or (t % args.eval_stride == 0):
++            ev_true.append(i)
++        if k == "init" or int(acts_ev[e][t]) == 0:
++            ev_swap.append(i)
++        if stopf or (t % args.eval_stride == 0):
++            ev_trunc.append((i, int(rng_e.integers(1, WINDOW_MAX + 1))))
++    log(f"eval frames: true {len(ev_true)} swap {len(ev_swap)} trunc {len(ev_trunc)}")
++
++    def eval_rows(heads, mode, which):
++        if which == "true":
++            specs = [(i, mode, WINDOW_MAX, None) for i in ev_true]
++        elif which == "swap":
++            specs = [(i, mode, WINDOW_MAX, str(ds_ev.episodes[swap[ds_ev.samples[i][0]]]["instruction"])) for i in ev_swap]
++        else:
++            tmode = {"hybrid": "window", "window": "window", "uniform": "uniform_window"}[mode]
++            specs = [(i, tmode, L, None) for i, L in ev_trunc]
++        if mode == "window" and which == "true":
++            specs = [(i, "hybrid", WINDOW_MAX, None) for i in ev_true]  # full history at evaluation
++        sds = SpecDataset(ds_ev, specs, cw_ev)
++        dl = DataLoader(sds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate)
++        res = {name: {} for name in heads}
++        with torch.no_grad():
++            for b in dl:
++                taps, sm = taps_of(policy, b, device)
++                for name, h in heads.items():
++                    o = run_head(h, taps, sm, device)
++                    sl = o["stop_logit"].float().cpu().numpy()
++                    ml = o["move_logits"].float().cpu().numpy()
++                    rm = o["rem_dist_log"].float().cpu().numpy() if o.get("rem_dist_log") is not None else None
++                    for j, sp in enumerate(b["spec"]):
++                        i = specs[sp][0]
++                        res[name][i] = {
++                            "stop_logit": float(sl[j]), "move_logits": [float(x) for x in ml[j]],
++                            "rem_log": None if rm is None else float(rm[j]),
++                            "action_gt": int(b["action_gt"][j]), "stop_target": float(b["stop_target"][j]),
++                            "prev_action": int(b["prev_action"][j]), "walked_window_m": float(b["walked_window_m"][j]),
++                            "walked_total_m": float(b["walked_total_m"][j]),
++                        }
++        return res
++
++    streams = []
++    for part in args.streams.split(","):
++        mode, hs = part.split(":")
++        streams.append((mode, hs.split("+")))
++    all_metrics = {"args": vars(args), "streams": {}}
++    rows_f = gzip.open(out_dir / "navx_headprobe_rows.jsonl.gz", "wt", encoding="utf-8")
++    base_head = policy.nav_head
++    for si, (mode, head_names) in enumerate(streams):
++        torch.manual_seed(args.seed)
++        rng = np.random.default_rng(args.seed + 100 * si)
++        heads, opts = {}, {}
++        for hn in head_names:
++            h = copy.deepcopy(base_head).float()
++            for p in h.parameters():
++                p.requires_grad_(True)
++            h.train()
++            heads[hn] = h
++            opts[hn] = torch.optim.AdamW(h.parameters(), lr=args.head_lr, weight_decay=0.01)
++        specs = quota_specs(ds_tr, train_idx, args.train_steps, args.batch_size, mode, rng)
++        sds = SpecDataset(ds_tr, specs, cw_tr)
++        dl = DataLoader(sds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate,
++                        drop_last=True)
++        t_s = time.time()
++        steps_done = 0
++        hist = defaultdict(list)
++        for step, b in enumerate(dl):
++            if time.time() - t_s > args.train_budget_s:
++                log(f"stream {mode}: training time cap reached at step {step}")
++                break
++            lr_mult = min(1.0, (step + 1) / 25.0)
++            taps, sm = taps_of(policy, b, device)
++            for hn, h in heads.items():
++                for g in opts[hn].param_groups:
++                    g["lr"] = args.head_lr * lr_mult
++                o = run_head(h, taps, sm, device)
++                loss, parts = head_loss(o, b, args.kf_weight if hn == "kf" else 1.0, device)
++                opts[hn].zero_grad(set_to_none=True)
++                loss.backward()
++                torch.nn.utils.clip_grad_norm_(h.parameters(), 1.0)
++                opts[hn].step()
++                hist[hn].append(parts)
++            steps_done = step + 1
++            if step % 50 == 0:
++                log(f"stream {mode} step {step} " + " ".join(f"{hn}:{np.mean([x['move'] for x in hist[hn][-50:]]):.3f}/"
++                                                             f"{np.mean([x['stop'] for x in hist[hn][-50:]]):.3f}" for hn in heads))
++        log(f"stream {mode}: trained {steps_done} steps in {time.time() - t_s:.0f}s")
++        for h in heads.values():
++            h.eval()
++        eval_heads = dict(heads)
++        if mode == "hybrid":
++            eval_heads["v4orig"] = base_head
++        t_e = time.time()
++        r_true = eval_rows(eval_heads, mode, "true")
++        r_swap = eval_rows(eval_heads, mode, "swap")
++        r_trunc = eval_rows(eval_heads, mode, "trunc")
++        log(f"stream {mode}: evaluated in {time.time() - t_e:.0f}s")
++        st = {"train_steps_done": steps_done,
++              "train_loss_last50": {hn: {k: float(np.mean([x[k] for x in hist[hn][-50:]])) for k in ("stop", "move", "polar", "rem")}
++                                    for hn in heads}}
++        for hn in eval_heads:
++            st[hn] = metrics(r_true[hn], r_swap[hn], r_trunc[hn], kinds)
++            for which, rr in (("true", r_true[hn]), ("swap", r_swap[hn]), ("trunc", r_trunc[hn])):
++                for i, r in rr.items():
++                    e, t = ds_ev.samples[i]
++                    rows_f.write(json.dumps({"stream": mode, "head": hn, "set": which,
++                                             "episode_id": str(ds_ev.episodes[e]["episode_id"]), "step": int(t), **r}) + "\n")
++        all_metrics["streams"][mode] = st
++        (out_dir / "navx_headprobe_metrics.json").write_text(json.dumps(all_metrics, indent=1))
++        log(f"stream {mode}: " + json.dumps({hn: {"init": st[hn]["move_acc"].get("init"), "cont": st[hn]["move_acc"].get("cont"),
++                                                  "turnAUC": st[hn]["prevF_turn_auroc"], "swap_init": st[hn]["swap_same_move"].get("init"),
++                                                  "near1m": st[hn]["stop_true"]["auroc_near1m"], "near1m_trunc": st[hn]["stop_trunc"]["auroc_near1m"]}
++                                             for hn in eval_heads}))
++        del heads, opts
++        if device.type == "cuda":
++            torch.cuda.empty_cache()
++    rows_f.close()
++    all_metrics["elapsed_s"] = round(time.time() - T0, 1)
++    (out_dir / "navx_headprobe_metrics.json").write_text(json.dumps(all_metrics, indent=1))
++    log("DONE")
++
++
++if __name__ == "__main__":
++    main()
+diff -ruN ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/navx_hooks.py code_x1/work_nav_e2e_vla/navx_hooks.py
+--- ../debug_nav_v4/code_dbg3/work_nav_e2e_vla/navx_hooks.py	1969-12-31 19:00:00.000000000 -0500
++++ code_x1/work_nav_e2e_vla/navx_hooks.py	2026-12-01 10:11:01.994650905 -0500
+@@ -0,0 +1,68 @@
++"""nav_explore_1201 (lane spatial_v2_v11/nav_explore_1201) evaluator hooks. Every hook is inert unless its NAVX_*
++variable is set, and each refuses to run outside train_cal_dev STOP-trace mode.
++
++NAVX_HEADPROBE=1        run navx_headprobe.py (frozen-backbone head probe) in the worker env before the policy worker
++                        loads; outputs uploaded under NAV_DEBUG_UPLOAD_PREFIX (must be .../nav_explore/...).
++NAVX_ESCAPE=1           closed-loop reflex: after a FORWARD that moved < 0.125 m (the evaluator's own collision test), the
++                        next FORWARD is replaced by the better turn by the policy's move logits.
++NAVX_MOVE_RULE=polar:D  (worker side, nav_policy.act_step_cached) move = turn toward the predicted subgoal if |yaw| > D.
++"""
++from __future__ import annotations
++
++import os
++import subprocess
++import time
++from pathlib import Path
++
++import debug_replay_gt as _dbg
++
++NAVX_PREFIX = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/"
++
++
++def _log(msg: str) -> None:
++    print(f"[navx {time.strftime('%H:%M:%SZ', time.gmtime())}] {msg}", flush=True)
++
++
++def headprobe_enabled() -> bool:
++    return os.environ.get("NAVX_HEADPROBE", "") == "1"
++
++
++def escape_enabled() -> bool:
++    return os.environ.get("NAVX_ESCAPE", "") == "1"
++
++
++def check_mode(split_key: str, trace_stop_curve: bool) -> None:
++    active = [v for v in ("NAVX_HEADPROBE", "NAVX_ESCAPE", "NAVX_MOVE_RULE") if os.environ.get(v, "").strip()]
++    if active and (split_key != "train_cal_dev" or not trace_stop_curve):
++        raise ValueError(f"{active} are only allowed in train_cal_dev STOP-trace mode")
++    if headprobe_enabled():
++        pre = os.environ.get("NAV_DEBUG_UPLOAD_PREFIX", "").strip()
++        if not pre.startswith(NAVX_PREFIX):
++            raise ValueError(f"NAVX_HEADPROBE needs NAV_DEBUG_UPLOAD_PREFIX under {NAVX_PREFIX}, got {pre!r}")
++    if active:
++        _log("active: " + " ".join(f"{v}={os.environ.get(v)}" for v in active))
++
++
++def run_headprobe(bundle_dir: str, worker_python: str, worker_pythonpath: str, cuda_visible_devices, out_dir: Path) -> None:
++    shard_dir = _dbg.stage_shards()
++    env = os.environ.copy()
++    env["PYTHONPATH"] = worker_pythonpath
++    env["PYTHONNOUSERSITE"] = "1"
++    env["TOKENIZERS_PARALLELISM"] = "false"
++    if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
++        env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
++    if cuda_visible_devices is not None:
++        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
++    timeout = float(os.environ.get("NAVX_HEADPROBE_TIMEOUT_S", "2400"))
++    extra = os.environ.get("NAVX_HEADPROBE_ARGS", "").split()
++    cmd = [worker_python, "-B", str(Path(__file__).resolve().parent / "navx_headprobe.py"),
++           "--bundle-dir", str(bundle_dir), "--shard-dir", str(shard_dir), "--out-dir", str(out_dir)] + extra
++    _log("headprobe start: " + " ".join(cmd))
++    t0 = time.time()
++    with (out_dir / "navx_headprobe.log").open("w") as lf:
++        try:
++            rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout).returncode
++        except subprocess.TimeoutExpired:
++            rc = "timeout"
++    _log(f"headprobe done rc={rc} in {time.time() - t0:.1f}s")
++    _dbg._upload(out_dir, ["navx_headprobe_metrics.json", "navx_headprobe_rows.jsonl.gz", "navx_headprobe.log"])

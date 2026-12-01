@@ -1,0 +1,1427 @@
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/debug_replay_gt.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/debug_replay_gt.py	2026-12-01 10:07:41.061294740 -0500
+@@ -0,0 +1,399 @@
++"""debug_nav_v4 (lane spatial_v2_v11/debug_nav_v4_closed_loop): teacher-forced ground-truth replay.
++
++Active ONLY when NAV_DEBUG_REPLAY_GT=<gs://cmu-gpucloud-jjyeung/nav_e2e_vla/debug_nav_v4/...> is set, and only for the
++train_cal_dev STOP-trace mode (the evaluator refuses everything else first). Runs inside the evaluator process
++(nav_habitat024 env, Python 3.9) and drives the SAME PolicyIPCClient / nav_policy_worker.py / act_step_cached path as a
++closed-loop rollout, but executes the ground-truth action sequence from the training shards instead of the policy's
++actions. Per-frame outputs go to <out_dir>/debug_replay_frames.jsonl (uploaded to the prefix above).
++
++Paths:
++  C  native 256 px Habitat render (the evaluator's renderer) -> worker      (all episodes; writes the merge rows)
++  B  training shard frames (512 px GPU render, PIL bilinear 256, JPEG q90) -> worker   (subset, time permitting)
++  D  Habitat 512 px render -> PIL bilinear 256 -> JPEG q90 -> worker        (same subset, time permitting)
++  A  (before the worker loads) debug_replay_trainpath.py: training validation code path on the shard frames.
++"""
++from __future__ import annotations
++
++import io
++import json
++import math
++import os
++import subprocess
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++from PIL import Image
++
++ALLOWED_PREFIX = ("gs://cmu-gpucloud-jjyeung/nav_e2e_vla/debug_nav_v4/",
++                  "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/")  # nav_explore_1201 staged copy: own prefix
++SHARDS_URI = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/datasets/r2rce_train_10pct_s0.tar.zst"
++CAL_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
++T_START = time.time()
++
++
++def enabled() -> bool:
++    return bool(os.environ.get("NAV_DEBUG_REPLAY_GT", "").strip())
++
++
++def _prefix(out_dir: Path) -> str:
++    p = (os.environ.get("NAV_DEBUG_REPLAY_GT", "").strip() or os.environ.get("NAV_DEBUG_UPLOAD_PREFIX", "").strip()).rstrip("/")
++    if not (p + "/").startswith(ALLOWED_PREFIX) or ".." in p:
++        raise ValueError(f"NAV_DEBUG_REPLAY_GT must be under {ALLOWED_PREFIX}, got {p!r}")
++    return p + "/" + out_dir.name
++
++
++def _elapsed() -> float:
++    return time.time() - T_START
++
++
++def _budget_s() -> float:
++    return float(os.environ.get("NAV_DEBUG_REPLAY_BUDGET_S", "2160"))
++
++
++def _log(msg: str) -> None:
++    print(f"[debug_replay {time.strftime('%H:%M:%SZ', time.gmtime())} +{_elapsed():.0f}s] {msg}", flush=True)
++
++
++def _upload(out_dir: Path, names) -> None:
++    pre = _prefix(out_dir)
++    for n in names:
++        src = out_dir / n
++        if not src.exists():
++            continue
++        cmd = ["gcloud", "storage", "cp"] + (["-r"] if src.is_dir() else []) + [str(src), f"{pre}/{n}" if src.is_file() else f"{pre}/"]
++        rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
++        _log(f"upload {n} -> {pre} rc={rc.returncode} {rc.stderr.strip()[-200:] if rc.returncode else ''}")
++
++
++def stage_shards() -> Path:
++    """Training shards on node-local disk (the same object the trainer stages); returns the shard dir."""
++    root = Path(os.environ.get("TMPDIR", "/tmp")) / "debug_nav_v4_stage"
++    d = root / "r2rce_train_10pct_s0"
++    if (d / "index.json").is_file() and (d / "DONE.json").is_file():
++        return d
++    d.mkdir(parents=True, exist_ok=True)
++    tarp = root / "shards.tar.zst"
++    t0 = time.time()
++    subprocess.run(["gcloud", "storage", "cp", SHARDS_URI, str(tarp)], check=True, stdout=subprocess.DEVNULL)
++    subprocess.run(f"zstd -dc '{tarp}' | tar -xf - -C '{d}'", shell=True, check=True)
++    if not ((d / "index.json").is_file() and (d / "DONE.json").is_file()):
++        raise RuntimeError(f"incomplete shard dir {d}")
++    ls = subprocess.run(["gcloud", "storage", "ls", "-L", SHARDS_URI], stdout=subprocess.PIPE, text=True)
++    (root / "shards_object.txt").write_text(ls.stdout)
++    _log(f"staged shards in {time.time()-t0:.1f}s at {d}")
++    return d
++
++
++def run_trainpath(bundle_dir: str, worker_python: str, worker_pythonpath: str, cuda_visible_devices, out_dir: Path,
++                  episode_ids) -> None:
++    """Path A in a separate PyTorch process BEFORE the policy worker loads (one model on the GPU at a time)."""
++    shard_dir = stage_shards()
++    env = os.environ.copy()
++    env["PYTHONPATH"] = worker_pythonpath
++    env["PYTHONNOUSERSITE"] = "1"
++    env["TOKENIZERS_PARALLELISM"] = "false"
++    if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
++        env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
++    if cuda_visible_devices is not None:
++        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
++    out = out_dir / "debug_trainpath.jsonl"
++    timeout = float(os.environ.get("NAV_DEBUG_TRAINPATH_TIMEOUT_S", "780"))
++    cmd = [worker_python, "-B", str(Path(__file__).resolve().parent / "debug_replay_trainpath.py"),
++           "--bundle-dir", str(bundle_dir), "--shard-dir", str(shard_dir), "--out", str(out),
++           "--budget-s", str(max(timeout - 120.0, 60.0)), "--episode-ids", ",".join(episode_ids)]
++    _log("trainpath start: " + " ".join(cmd))
++    t0 = time.time()
++    with (out_dir / "debug_trainpath.log").open("w") as lf:
++        try:
++            rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout).returncode
++        except subprocess.TimeoutExpired:
++            rc = "timeout"
++    _log(f"trainpath done rc={rc} in {time.time()-t0:.1f}s")
++    _upload(out_dir, ["debug_trainpath.jsonl", "debug_trainpath.log"])
++
++
++def _load_shard_episode(shard_dir: Path, rel: str) -> dict:
++    with np.load(shard_dir / rel, allow_pickle=False) as z:
++        return {k: z[k] for k in ("jpeg_bytes", "jpeg_offsets", "actions", "positions", "headings", "proprio")}
++
++
++def _shard_frame(ep: dict, t: int) -> np.ndarray:
++    b0, b1 = int(ep["jpeg_offsets"][t]), int(ep["jpeg_offsets"][t + 1])
++    img = Image.open(io.BytesIO(ep["jpeg_bytes"][b0:b1].tobytes())).convert("RGB")
++    if img.size != (256, 256):
++        img = img.resize((256, 256), resample=Image.BILINEAR)
++    return np.asarray(img, dtype=np.uint8)
++
++
++def _train_pipeline_256(rgb512: np.ndarray) -> np.ndarray:
++    """nav_dataset.encode_rgb_jpeg (PIL bilinear to 256, JPEG q90) followed by decode_rgb_jpeg."""
++    from nav_dataset import decode_rgb_jpeg, encode_rgb_jpeg
++
++    return decode_rgb_jpeg(encode_rgb_jpeg(rgb512, image_size=256, quality=90), image_size=256)
++
++
++def _pix(a: np.ndarray, b: np.ndarray) -> dict:
++    d = a.astype(np.float32) - b.astype(np.float32)
++    mse = float(np.mean(d * d))
++    return {"mad": round(float(np.mean(np.abs(d))), 3), "psnr": round(10 * math.log10(255.0 ** 2 / max(mse, 1e-6)), 2),
++            "mean_rgb": [round(float(x), 2) for x in a.reshape(-1, 3).mean(0)],
++            "mean_rgb_ref": [round(float(x), 2) for x in b.reshape(-1, 3).mean(0)]}
++
++
++def _rec(path, ep_id, t, a, resp, extra) -> dict:
++    r = {"path": path, "episode_id": str(ep_id), "step": int(t), "gt_action": int(a),
++         "stop_prob": resp.get("stop_prob"), "action_logits": resp.get("action_logits"),
++         "pred_rem_m": resp.get("pred_rem_dist_m"), "aux_polar": resp.get("aux_polar"),
++         "history_len": resp.get("history_len"), "policy_ms": resp.get("policy_ms")}
++    r.update(extra)
++    return r
++
++
++def run_replay(env, client, episodes, out_dir: Path, jf, episode_rows, action_counts, all_policy_ms, all_total_step_ms,
++               env_factory, compute_causal_proprio, action_names, vln_metrics, split_key: str, trace_stop_curve: bool,
++               stop_trace_fields) -> int:
++    """Replays ground-truth actions; writes evaluator-schema rows (path C) and per-frame debug records."""
++    if split_key != "train_cal_dev" or not trace_stop_curve:
++        raise ValueError("debug replay is only allowed in train_cal_dev STOP-trace mode")
++    bad = sorted({str(ep.scene) for ep in episodes if str(ep.scene) not in CAL_SCENES})
++    if bad:
++        raise ValueError(f"debug replay refuses scenes outside train_cal_dev: {bad}")
++    shard_dir = stage_shards()
++    index = json.loads((shard_dir / "index.json").read_text(encoding="utf-8"))
++    by_id = {str(e["episode_id"]): e for e in index["episodes"]}
++    frames_f = (out_dir / "debug_replay_frames.jsonl").open("w", encoding="utf-8")
++    ex_dir = out_dir / "debug_frames"
++    ex_dir.mkdir(parents=True, exist_ok=True)
++    summary = {"episodes": {}, "instruction_mismatch": [], "phases": {}}
++    blank = 0
++    t_c = time.time()
++    # ---------------- Path C: native 256 px render through the evaluator's worker ----------------
++    for n_ep, ep in enumerate(episodes):
++        meta = by_id[str(ep.episode_id)]
++        sh = _load_shard_episode(shard_dir, meta["shard_relpath"])
++        acts = [int(a) for a in sh["actions"]]
++        same_instr = str(meta["instruction"]).strip() == str(ep.instruction).strip()
++        if not same_instr:
++            summary["instruction_mismatch"].append({"episode_id": str(ep.episode_id), "shard": meta["instruction"],
++                                                    "eval": ep.instruction})
++        rgb = env.reset(ep)
++        if int(np.max(rgb)) == 0:
++            blank += 1
++        start_pos = env.position.copy()
++        start_heading = float(env.heading)
++        client.reset(ep.episode_id, ep.instruction)
++        distances = [float(env.distance())]
++        shortest = float(distances[0])
++        prev_act = -1
++        trace, ep_pms = [], []
++        pos_err_max = 0.0
++        for t, a in enumerate(acts):
++            t_step = time.perf_counter()
++            cur_pos = env.position.copy()
++            cur_heading = float(env.heading)
++            pos_err = float(np.linalg.norm(cur_pos - sh["positions"][t].astype(np.float64)))
++            hd_err = abs(math.atan2(math.sin(cur_heading - float(sh["headings"][t])), math.cos(cur_heading - float(sh["headings"][t]))))
++            pos_err_max = max(pos_err_max, pos_err)
++            proprio = compute_causal_proprio(start_pos, start_heading, cur_pos, cur_heading, prev_act)
++            resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=0.0)
++            ref = _shard_frame(sh, t)
++            extra = {"dist_m": distances[t], "pos_err_m": round(pos_err, 4), "heading_err_rad": round(hd_err, 5)}
++            extra.update(_pix(rgb, ref))
++            frames_f.write(json.dumps(_rec("C", ep.episode_id, t, a, resp, extra)) + "\n")
++            pms = float(resp["policy_ms"])
++            ep_pms.append(pms)
++            all_policy_ms.append(pms)
++            path_len = float(np.linalg.norm(np.diff(np.asarray(env.positions, dtype=np.float64), axis=0), axis=1).sum()) if len(env.positions) > 1 else 0.0
++            sp = resp.get("stop_prob")
++            trace.append([int(t), float(sp) if sp is not None else 0.0, resp.get("pred_rem_dist_m"), float(distances[t]), path_len])
++            action_counts[action_names[a]] += 1
++            if n_ep < 3 and t in (0, len(acts) - 1):
++                Image.fromarray(rgb).save(ex_dir / f"C_{ep.episode_id}_t{t}.png")
++                Image.fromarray(ref).save(ex_dir / f"shard_{ep.episode_id}_t{t}.png")
++            if a == 0:
++                all_total_step_ms.append((time.perf_counter() - t_step) * 1000.0)
++                break
++            rgb = env.step(action_names[a])
++            if int(np.max(rgb)) == 0:
++                blank += 1
++            distances.append(float(env.distance()))
++            prev_act = a
++            all_total_step_ms.append((time.perf_counter() - t_step) * 1000.0)
++        m = vln_metrics(path=env.positions, reference=ep.reference_path, distances=distances, shortest=shortest,
++                        stopped=False, radius=3.0, dtw="fast")
++        n_fwd = sum(1 for a in acts if a == 1)
++        row = {
++            "episode_id": str(ep.episode_id), "trajectory_id": str(ep.trajectory_id), "scene": str(ep.scene),
++            "steps": len(trace), "stopped": False, "forward_steps": int(n_fwd), "collisions": 0, "collision_rate": 0.0,
++            "action_counts": {action_names[i]: int(sum(1 for x in acts[: len(trace)] if x == i)) for i in range(len(action_names))},
++            "max_stop_prob": round(max(x[1] for x in trace), 5), "mean_stop_prob": round(float(np.mean([x[1] for x in trace])), 5),
++            "min_pred_polar_r_m": None,
++            "min_pred_rem_dist_m": round(min(x[2] for x in trace if x[2] is not None), 4) if any(x[2] is not None for x in trace) else None,
++            "min_dist_to_goal_m": round(float(min(distances)), 4), "shortest_m": round(shortest, 4),
++            "SR": m["SR"], "SPL": m["SPL"], "OSR": m["OSR"], "NE": m["NE"], "TL": m["TL"], "nDTW": m["nDTW"], "SDTW": m["SDTW"],
++            "p50_policy_ms": round(float(np.percentile(ep_pms, 50)), 3), "p95_policy_ms": round(float(np.percentile(ep_pms, 95)), 3),
++            "elapsed_s": 0.0, "stop_trace_fields": list(stop_trace_fields), "stop_trace_shortest_m": float(shortest),
++            "stop_trace": trace, "debug_replay": "gt_actions_teacher_forced", "debug_pos_err_max_m": round(pos_err_max, 4),
++            "debug_instruction_equal": bool(same_instr),
++        }
++        episode_rows.append(row)
++        jf.write(json.dumps(row) + "\n")
++        jf.flush()
++        summary["episodes"][str(ep.episode_id)] = {"frames": len(trace), "pos_err_max_m": round(pos_err_max, 4),
++                                                    "instruction_equal": bool(same_instr)}
++        _log(f"C {n_ep+1}/{len(episodes)} ep={ep.episode_id} scene={ep.scene} frames={len(trace)} pos_err_max={pos_err_max:.4f} "
++             f"instr_equal={same_instr} p_stop_last={trace[-1][1]:.3f}")
++    frames_f.flush()
++    summary["phases"]["C"] = {"episodes": len(episodes), "seconds": round(time.time() - t_c, 1)}
++    (out_dir / "debug_replay_summary.json").write_text(json.dumps(summary, indent=1))
++    _upload(out_dir, ["debug_replay_frames.jsonl", "debug_replay_summary.json", "debug_frames"])
++
++    # ---------------- Paths B and D on a per-scene subset, until the budget ----------------
++    k_per_scene = int(os.environ.get("NAV_DEBUG_BD_PER_SCENE", "4"))
++    subset, seen = [], {}
++    for ep in episodes:
++        if seen.get(ep.scene, 0) < k_per_scene:
++            subset.append(ep)
++            seen[ep.scene] = seen.get(ep.scene, 0) + 1
++    t_bd = time.time()
++    env.close()
++    env512 = None
++    done_bd = 0
++    try:
++        env512 = env_factory(512)
++        for n_ep, ep in enumerate(subset):
++            if _elapsed() > _budget_s():
++                _log(f"budget reached before B/D episode {n_ep+1}/{len(subset)}")
++                break
++            meta = by_id[str(ep.episode_id)]
++            sh = _load_shard_episode(shard_dir, meta["shard_relpath"])
++            acts = [int(a) for a in sh["actions"]]
++            # B: shard frames through the same worker
++            client.reset(ep.episode_id, ep.instruction)
++            for t, a in enumerate(acts):
++                ref = _shard_frame(sh, t)
++                resp = client.step(rgb_hwc=ref, proprio=sh["proprio"][t].astype(np.float32), temperature=0.0)
++                frames_f.write(json.dumps(_rec("B", ep.episode_id, t, a, resp, {})) + "\n")
++            # D: Habitat 512 px -> training resize + JPEG -> worker
++            rgb512 = env512.reset(ep)
++            start_pos = env512.position.copy()
++            start_heading = float(env512.heading)
++            client.reset(ep.episode_id, ep.instruction)
++            prev_act = -1
++            for t, a in enumerate(acts):
++                cur_pos = env512.position.copy()
++                cur_heading = float(env512.heading)
++                rgb = _train_pipeline_256(rgb512)
++                proprio = compute_causal_proprio(start_pos, start_heading, cur_pos, cur_heading, prev_act)
++                resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=0.0)
++                ref = _shard_frame(sh, t)
++                extra = {"pos_err_m": round(float(np.linalg.norm(cur_pos - sh["positions"][t].astype(np.float64))), 4)}
++                extra.update(_pix(rgb, ref))
++                frames_f.write(json.dumps(_rec("D", ep.episode_id, t, a, resp, extra)) + "\n")
++                if n_ep < 2 and t in (0, len(acts) - 1):
++                    Image.fromarray(rgb).save(ex_dir / f"D_{ep.episode_id}_t{t}.png")
++                if a == 0:
++                    break
++                rgb512 = env512.step(action_names[a])
++                prev_act = a
++            frames_f.flush()
++            done_bd += 1
++            _log(f"B+D {n_ep+1}/{len(subset)} ep={ep.episode_id} scene={ep.scene} frames={len(acts)}")
++    except Exception as exc:  # B/D are optional; C rows are already written
++        _log(f"B/D phase stopped by {exc!r}")
++        summary["phases"]["BD_error"] = repr(exc)
++    finally:
++        if env512 is not None:
++            try:
++                env512.close()
++            except Exception:
++                pass
++    summary["phases"]["BD"] = {"episodes_done": done_bd, "subset": len(subset), "seconds": round(time.time() - t_bd, 1)}
++    frames_f.close()
++    (out_dir / "debug_replay_summary.json").write_text(json.dumps(summary, indent=1))
++    _upload(out_dir, ["debug_replay_frames.jsonl", "debug_replay_summary.json", "debug_frames"])
++    return blank
++
++
++# ---------------- dbgreplay2: episode slice + per-step head-input dump during normal closed-loop traces ----------------
++_HIDDEN = {"fh": None, "n": 0}
++
++
++def apply_episode_slice(ep_ids, split_key):
++    """NAV_DEBUG_EPISODE_SLICE="a:b" keeps ep_ids[a:b] (train_cal_dev only); unset = unchanged."""
++    sl = os.environ.get("NAV_DEBUG_EPISODE_SLICE", "").strip()
++    if not sl:
++        return ep_ids
++    if split_key != "train_cal_dev":
++        raise ValueError("NAV_DEBUG_EPISODE_SLICE is only allowed on train_cal_dev")
++    a, b = (int(x) for x in sl.split(":"))
++    return list(ep_ids)[a:b]
++
++
++def hidden_dump_enabled() -> bool:
++    return os.environ.get("NAV_DEBUG_DUMP_HIDDEN") == "1"
++
++
++def record_hidden(out_dir: Path, ep, step_i: int, resp: dict, dist_m: float) -> None:
++    """One gzip JSON line per policy step: head input h (the v4 STOP head reads h), p_stop, rem, goal distance."""
++    if not hidden_dump_enabled():
++        return
++    import gzip
++
++    h = resp.get("nav_hidden")
++    if h is None:
++        raise RuntimeError("NAV_DEBUG_DUMP_HIDDEN=1 but the policy worker returned no nav_hidden")
++    if _HIDDEN["fh"] is None:
++        _HIDDEN["fh"] = gzip.open(out_dir / "debug_hidden.jsonl.gz", "wt", encoding="utf-8")
++    _HIDDEN["fh"].write(json.dumps({"episode_id": str(ep.episode_id), "scene": str(ep.scene), "step": int(step_i),
++                                    "d": float(dist_m), "p": resp.get("stop_prob"), "rem": resp.get("pred_rem_dist_m"),
++                                    "al": resp.get("action_logits"), "h": h}) + "\n")
++    _HIDDEN["n"] += 1
++
++
++def finish_hidden(out_dir: Path) -> None:
++    if not hidden_dump_enabled() or _HIDDEN["fh"] is None:
++        return
++    _HIDDEN["fh"].close()
++    _HIDDEN["fh"] = None
++    _log(f"hidden dump closed: {_HIDDEN['n']} steps")
++    _upload(out_dir, ["debug_hidden.jsonl.gz"])
++
++
++# ---------------- dbgreplay3: corrected evaluator image pipeline (training shards' render + resize + JPEG) ----------------
++def train_pipeline_render_px() -> int:
++    """512 when NAV_DEBUG_TRAIN_PIPELINE=1 (the render size of nav_dataset.render_r2rce_shards), else 0."""
++    if os.environ.get("NAV_DEBUG_TRAIN_PIPELINE", "") != "1":
++        return 0
++    _log("NAV_DEBUG_TRAIN_PIPELINE=1: rendering at 512 px, frames -> PIL bilinear 256 + JPEG q90 (training pipeline)")
++    return 512
++
++
++class TrainPipelineEnv:
++    """Wraps navrun.sim.Environment: every frame from reset()/step() goes through nav_dataset.encode_rgb_jpeg(256, q90)
++    and decode_rgb_jpeg, exactly as the training shards were written and read. Everything else is delegated."""
++
++    def __init__(self, inner, image_size: int) -> None:
++        object.__setattr__(self, "_inner", inner)
++        object.__setattr__(self, "_size", int(image_size))
++
++    def _conv(self, rgb):
++        if rgb is None:
++            return rgb
++        from nav_dataset import decode_rgb_jpeg, encode_rgb_jpeg
++
++        return decode_rgb_jpeg(encode_rgb_jpeg(rgb, image_size=self._size, quality=90), image_size=self._size)
++
++    def reset(self, episode):
++        return self._conv(self._inner.reset(episode))
++
++    def step(self, action):
++        return self._conv(self._inner.step(action))
++
++    def __getattr__(self, name):
++        return getattr(object.__getattribute__(self, "_inner"), name)
++
++    def __setattr__(self, name, value):
++        setattr(object.__getattribute__(self, "_inner"), name, value)
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/debug_replay_trainpath.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/debug_replay_trainpath.py	2026-12-01 07:02:48.132044309 -0500
+@@ -0,0 +1,233 @@
++"""debug_nav_v4 (lane spatial_v2_v11/debug_nav_v4_closed_loop), path A: the TRAINING validation input path.
++
++Runs in the PyTorch worker env. Loads the bundle exactly as `nav_policy_worker.py` does (bf16 params), builds the
++held-out `train_cal_dev` validation set exactly as `train_nav_vla.main` does (`R2RCETrajectoryDataset`, hybrid
++history, stop_radius 1.0, the 5 calibration scenes only) and runs `policy(...)` under bf16 autocast in the same
++batches `run_open_loop_validation` used (4 ranks x batch 4, indices[rank::4]). Writes one JSON line per frame.
++
++Ablations (H-f, progress shortcut), on a frame subset (every STOP-positive frame + every Nth other frame), each with
++all frames of one episode batched together so no instruction padding occurs:
++  base_ep     unchanged inputs (no padding)          -> reference for the ablations
++  recent4     global anchors removed: history = the most recent min(4, t+1) frames
++  cur1        current frame only
++  instr_swap  instruction replaced by another calibration episode's instruction (different trajectory)
++Never touches val_unseen: the dataset is restricted to the 5 frozen train_cal_dev scenes and refuses anything else.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import math
++import sys
++import time
++from pathlib import Path
++
++import numpy as np
++import torch
++
++from nav_dataset import (
++    PROPRIO_DIM,
++    R2RCETrajectoryDataset,
++    decode_rgb_jpeg,
++    nav_collate_fn,
++    select_causal_history_indices,
++)
++from nav_policy import load_nav_policy_bundle
++
++CAL_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
++
++
++def outputs_to_rows(out, n_real):
++    sl = out["stop_logit"].detach().float().cpu()
++    ml = out["move_logits"].detach().float().cpu()
++    rem = out["pred_rem_dist_m"].detach().float().cpu() if out.get("pred_rem_dist_m") is not None else None
++    pol = out["aux_polar"].detach().float().cpu() if out.get("aux_polar") is not None else None
++    rows = []
++    for j in range(n_real):
++        rows.append(
++            {
++                "stop_logit": float(sl[j]),
++                "p_stop": float(torch.sigmoid(sl[j])),
++                "move_logits": [float(x) for x in ml[j]],
++                "pred_rem_m": float(rem[j]) if rem is not None else None,
++                "aux_polar": [float(x) for x in pol[j]] if pol is not None else None,
++            }
++        )
++    return rows
++
++
++def custom_item(ds, idx, hist_mode, instr_override=None):
++    """Same as R2RCETrajectoryDataset.__getitem__ except the history indices / instruction."""
++    ep_local_idx, step_t = ds.samples[idx]
++    ep = ds.episodes[ep_local_idx]
++    data = ds._get_ep_data(ep_local_idx)
++    if hist_mode == "recent4":
++        hist = list(range(max(0, step_t - 3), step_t + 1))
++    elif hist_mode == "cur1":
++        hist = [step_t]
++    else:
++        hist = select_causal_history_indices(step_t, ds.history_frames, mode=ds.history_mode)
++    item = ds[idx]  # labels, rem targets, stop target from the real dataset code
++    K, S = ds.history_frames, ds.image_size
++    rgb = np.zeros((K, S, S, 3), dtype=np.uint8)
++    prop = np.zeros((K, PROPRIO_DIM), dtype=np.float32)
++    mask = np.zeros((K,), dtype=np.bool_)
++    jb, offs = data["jpeg_bytes"], data["jpeg_offsets"]
++    for slot, t_idx in enumerate(hist):
++        b0, b1 = int(offs[t_idx]), int(offs[t_idx + 1])
++        rgb[slot] = decode_rgb_jpeg(jb[b0:b1].tobytes(), image_size=S)
++        prop[slot] = data["proprio"][t_idx]
++        mask[slot] = True
++    item["rgb_history"] = torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous()
++    item["frame_mask"] = torch.from_numpy(mask)
++    item["proprio"] = torch.from_numpy(prop)
++    if instr_override is not None:
++        item["instruction"] = instr_override
++    return item
++
++
++def run_batches(policy, batches, device):
++    rows = []
++    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
++        for items, n_real in batches:
++            batch = nav_collate_fn(items)
++            out = policy(
++                rgb_history=batch["rgb_history"],
++                frame_mask=batch["frame_mask"],
++                instructions=batch["instructions"],
++                proprio=batch["proprio"],
++            )
++            rows.extend(outputs_to_rows(out, n_real))
++    return rows
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bundle-dir", required=True)
++    ap.add_argument("--shard-dir", required=True)
++    ap.add_argument("--out", required=True)
++    ap.add_argument("--episode-ids", default="", help="comma list restricting the frames (smoke tests); default all 84")
++    ap.add_argument("--budget-s", type=float, default=720.0, help="skip remaining ablations after this many seconds")
++    ap.add_argument("--neg-stride", type=int, default=8)
++    ap.add_argument("--device", default="cuda")
++    args = ap.parse_args()
++    t0 = time.time()
++    device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
++    param_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
++    policy, meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=param_dtype)
++    policy.eval()
++    cfg = policy.cfg
++    print(f"[trainpath] loaded bundle in {time.time()-t0:.1f}s history={cfg.history_frames}/{cfg.history_mode} "
++          f"proprio_mode={cfg.proprio_mode} device={device}", flush=True)
++    ds = R2RCETrajectoryDataset(
++        shard_dir=args.shard_dir,
++        history_frames=cfg.history_frames,
++        image_size=cfg.image_size,
++        history_mode=cfg.history_mode,
++        allowed_scenes=list(CAL_SCENES),
++        blocked_scenes=None,
++        extra_shard_dirs=None,
++        load_action_labels=True,
++        stop_radius_m=1.0,
++    )
++    scenes = sorted({str(e["scene"]) for e in ds.episodes})
++    if not scenes or any(s not in CAL_SCENES for s in scenes):
++        raise SystemExit(f"refusing: dataset scenes {scenes} outside the 5 calibration scenes")
++    keep = None
++    if args.episode_ids:
++        keep = {x.strip() for x in args.episode_ids.split(",") if x.strip()}
++    idx_all = [i for i in range(len(ds)) if keep is None or str(ds.episodes[ds.samples[i][0]]["episode_id"]) in keep]
++    print(f"[trainpath] episodes {len(ds.episodes)} frames {len(ds)} selected {len(idx_all)}", flush=True)
++
++    def label(i):
++        it_ep, t = ds.samples[i]
++        ep = ds.episodes[it_ep]
++        return str(ep["episode_id"]), int(t)
++
++    fout = open(args.out, "w", encoding="utf-8")
++
++    def emit(variant, idxs, rows):
++        for i, r in zip(idxs, rows):
++            eid, t = label(i)
++            it = ds[i] if variant == "val_b4" else None
++            rec = {"variant": variant, "episode_id": eid, "step": t, **r}
++            if it is not None:
++                rec.update(
++                    {
++                        "action_gt": int(it["action_gt"]),
++                        "rem_dist_m": float(it["rem_dist_m"]),
++                        "rem_valid": float(it["rem_dist_valid"]),
++                        "stop_target": float(it["stop_target"]),
++                        "instruction": str(it["instruction"]),
++                    }
++                )
++            fout.write(json.dumps(rec) + "\n")
++        fout.flush()
++
++    # 1. Validation-identical batches: 4 ranks x batch 4 over indices[rank::4] (padding with a masked repeat).
++    t1 = time.time()
++    world, bs = 4, 4
++    order, batches = [], []
++    for rank in range(world):
++        my = idx_all[rank::world]
++        for b in range(0, len(my), bs):
++            chunk = my[b : b + bs]
++            full = chunk + [idx_all[0]] * (bs - len(chunk))
++            batches.append(([ds[i] for i in full], len(chunk)))
++            order.extend(chunk)
++    rows = run_batches(policy, batches, device)
++    emit("val_b4", order, rows)
++    print(f"[trainpath] val_b4 {len(rows)} frames in {time.time()-t1:.1f}s", flush=True)
++
++    # 2. Ablations on a subset, batched within episode (no instruction padding).
++    sub = []
++    for i in idx_all:
++        it_ep, t = ds.samples[i]
++        if ds.sample_stop_flags[i] or (t % args.neg_stride == 0):
++            sub.append(i)
++    by_ep = {}
++    for i in sub:
++        by_ep.setdefault(ds.samples[i][0], []).append(i)
++    ep_order = sorted(by_ep.keys())
++    # deterministic instruction swap: the episode half-way around the sorted list with a different trajectory
++    instr = {e: str(ds.episodes[e]["instruction"]) for e in range(len(ds.episodes))}
++    traj = {e: str(ds.episodes[e].get("trajectory_id")) for e in range(len(ds.episodes))}
++    all_eps = sorted(range(len(ds.episodes)), key=lambda e: str(ds.episodes[e]["episode_id"]))
++    swap = {}
++    for k, e in enumerate(all_eps):
++        for d in range(len(all_eps) // 2, len(all_eps) // 2 + len(all_eps)):
++            o = all_eps[(k + d) % len(all_eps)]
++            if traj[o] != traj[e]:
++                swap[e] = o
++                break
++    print(f"[trainpath] ablation subset {len(sub)} frames over {len(ep_order)} episodes", flush=True)
++    for variant in ("base_ep", "instr_swap", "recent4", "cur1"):
++        if time.time() - t0 > args.budget_s:
++            print(f"[trainpath] budget reached, skipping {variant}", flush=True)
++            continue
++        t2 = time.time()
++        vb, vorder = [], []
++        for e in ep_order:
++            idxs = by_ep[e]
++            for b in range(0, len(idxs), 4):
++                chunk = idxs[b : b + 4]
++                if variant == "base_ep":
++                    items = [ds[i] for i in chunk]
++                elif variant == "instr_swap":
++                    items = [custom_item(ds, i, "hybrid", instr_override=instr[swap[e]]) for i in chunk]
++                else:
++                    items = [custom_item(ds, i, variant) for i in chunk]
++                vb.append((items, len(chunk)))
++                vorder.extend(chunk)
++        vrows = run_batches(policy, vb, device)
++        if variant == "instr_swap":
++            for i, r in zip(vorder, vrows):
++                r["swapped_from_episode"] = str(ds.episodes[swap[ds.samples[i][0]]]["episode_id"])
++        emit(variant, vorder, vrows)
++        print(f"[trainpath] {variant} {len(vrows)} frames in {time.time()-t2:.1f}s", flush=True)
++    fout.close()
++    print(f"[trainpath] DONE total {time.time()-t0:.1f}s", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/eval_nav_closed_loop.py	2026-11-30 10:32:57.293814986 -0500
++++ work_nav_e2e_vla/eval_nav_closed_loop.py	2026-12-01 10:11:31.914555069 -0500
+@@ -85,6 +85,8 @@
+ 
+ from nav_dataset import ACTION_NAMES, DEFAULT_SPLIT_MANIFEST as _NAV_DATASET_SPLIT_MANIFEST  # noqa: E402
+ from nav_dataset import compute_causal_proprio  # noqa: E402
++import debug_replay_gt as _debug_replay  # noqa: E402  (debug_nav_v4 staged copy; inert unless NAV_DEBUG_REPLAY_GT is set)
++import navx_hooks as _navx  # noqa: E402  (nav_explore_1201 staged copy; inert unless a NAVX_* variable is set)
+ 
+ # Prefer the manifest shipped next to this file (portable code tar) over the absolute trinity path.
+ _LOCAL_SPLIT_MANIFEST = WORK_DIR / "manifests" / "r2rce_g4_split_manifest.json"
+@@ -756,6 +758,7 @@
+ 
+ def selected_manifest_episode_ids(manifest: dict, split_key: str, max_episodes: int = 0) -> List[str]:
+     ep_ids = [str(eid) for eid in manifest["splits"][split_key]["episode_ids"]]
++    ep_ids = _debug_replay.apply_episode_slice(ep_ids, split_key)  # debug_nav_v4: NAV_DEBUG_EPISODE_SLICE, train_cal_dev only
+     if max_episodes > 0:
+         ep_ids = ep_ids[:max_episodes]
+     return ep_ids
+@@ -921,6 +924,18 @@
+ 
+     t_eval_start = time.time()
+     try:
++        if _debug_replay.enabled():  # debug_nav_v4 staged copy: training-path pass (A) before the policy worker loads
++            if not trace_stop_curve or split_key != "train_cal_dev":
++                raise ValueError("NAV_DEBUG_REPLAY_GT is only allowed with --trace-stop-curve on train_cal_dev")
++            _debug_replay.run_trainpath(
++                str(spatial_v2_bundle or bundle_dir), worker_python, worker_pythonpath, worker_cuda_visible_devices,
++                out_dir, [str(ep.episode_id) for ep in episodes],
++            )
++        _navx.check_mode(split_key, bool(trace_stop_curve))  # nav_explore_1201: refuses NAVX_* outside train_cal_dev traces
++        if _navx.headprobe_enabled():  # nav_explore_1201: frozen-backbone head probe before the policy worker loads
++            _navx.run_headprobe(
++                str(spatial_v2_bundle or bundle_dir), worker_python, worker_pythonpath, worker_cuda_visible_devices, out_dir,
++            )
+         client = PolicyIPCClient(
+             bundle_dir=bundle_dir,
+             shm_path=shm_path,
+@@ -956,12 +971,31 @@
+                 + "\n",
+             )
+ 
+-        cfg = Config(render=True, rgb_px=image_size, hfov_deg=hfov_deg, step_cap=max_steps)
++        # debug_nav_v4: NAV_DEBUG_TRAIN_PIPELINE=1 renders at the training shards' 512 px and feeds the policy the
++        # training pipeline's frames (PIL bilinear to 256 + JPEG q90 + decode); unset = unchanged native image_size render.
++        _train_px = _debug_replay.train_pipeline_render_px()
++        cfg = Config(render=True, rgb_px=_train_px or image_size, hfov_deg=hfov_deg, step_cap=max_steps)
+         env = Environment(config=cfg)
+         if habitat_gpu_device_id is not None:  # None = navrun default; -1 = Magnum default EGL device
+             env.hs = _HabitatGpuProxy(env.hs, int(habitat_gpu_device_id))
++        if _train_px:
++            env = _debug_replay.TrainPipelineEnv(env, image_size)
+ 
+         with episodes_jsonl.open("w", encoding="utf-8") as jf:
++            if _debug_replay.enabled():  # debug_nav_v4 staged copy: ground-truth actions replace policy rollouts
++
++                def _dbg_env_factory(px: int):
++                    e = Environment(config=Config(render=True, rgb_px=int(px), hfov_deg=hfov_deg, step_cap=500))
++                    if habitat_gpu_device_id is not None:
++                        e.hs = _HabitatGpuProxy(e.hs, int(habitat_gpu_device_id))
++                    return e
++
++                blank_frames_seen += _debug_replay.run_replay(
++                    env, client, ordered_eps, out_dir, jf, episode_rows, action_counts, all_policy_ms,
++                    all_total_step_ms, _dbg_env_factory, compute_causal_proprio, ACTION_NAMES, vln_metrics,
++                    split_key, bool(trace_stop_curve), STOP_TRACE_FIELDS,
++                )
++                ordered_eps = []
+             for idx, ep in enumerate(ordered_eps, start=1):
+                 t_ep = time.time()
+                 rgb = env.reset(ep)
+@@ -976,6 +1010,9 @@
+                 distances = [float(env.distance())]
+                 shortest = float(distances[0])
+                 prev_act = -1
++                navx_escape = _navx.escape_enabled()  # nav_explore_1201
++                navx_blocked_prev = False
++                navx_escapes = 0
+                 forward_steps = 0
+                 collisions = 0
+                 ep_actions: List[int] = []
+@@ -993,6 +1030,7 @@
+                     proprio = compute_causal_proprio(start_pos, start_heading, cur_pos, cur_heading, prev_act)
+ 
+                     resp = client.step(rgb_hwc=rgb, proprio=proprio, temperature=temperature)
++                    _debug_replay.record_hidden(out_dir, ep, step_i, resp, distances[step_i])  # debug_nav_v4: no-op by default
+                     act_probs = resp.get("action_probs")
+                     if act_probs is not None and len(act_probs) > 0:
+                         ep_stop_probs.append(float(act_probs[0]))
+@@ -1018,6 +1056,11 @@
+                         # Optional diagnostic guard (default 0 = pure greedy policy)
+                         logits = resp["action_logits"]
+                         act_id = 1 + int(np.argmax(logits[1:]))
++                    if navx_escape and navx_blocked_prev and act_id == 1:
++                        # nav_explore_1201 (NAVX_ESCAPE=1): the previous FORWARD was blocked; take the better turn instead
++                        logits = resp["action_logits"]
++                        act_id = 2 if float(logits[2]) >= float(logits[3]) else 3
++                        navx_escapes += 1
+ 
+                     act_name = ACTION_NAMES[act_id]
+                     action_counts[act_name] += 1
+@@ -1041,6 +1084,7 @@
+                         forward_steps += 1
+                         if step_disp < 0.125:
+                             collisions += 1
++                    navx_blocked_prev = bool(act_id == 1 and step_disp < 0.125)  # nav_explore_1201 (NAVX_ESCAPE)
+ 
+                     # Metric-only distance query AFTER action execution (never seen by policy)
+                     distances.append(float(env.distance()))
+@@ -1093,6 +1137,8 @@
+                     "p95_policy_ms": round(float(np.percentile(ep_policy_ms, 95)), 3) if ep_policy_ms else None,
+                     "elapsed_s": round(time.time() - t_ep, 2),
+                 }
++                if navx_escape:
++                    row["navx_escapes"] = int(navx_escapes)
+                 if trace_stop_curve:
+                     row["stop_trace_fields"] = list(STOP_TRACE_FIELDS)
+                     row["stop_trace_shortest_m"] = float(shortest)
+@@ -1110,6 +1156,7 @@
+                     f"p50={row['p50_policy_ms']}ms",
+                     flush=True,
+                 )
++        _debug_replay.finish_hidden(out_dir)  # debug_nav_v4: closes and uploads the hidden dump (no-op by default)
+     finally:
+         interrupted = isinstance(sys.exc_info()[1], (SystemExit, KeyboardInterrupt))
+         if env is not None:
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/nav_policy.py	2026-11-30 08:01:02.166286174 -0500
++++ work_nav_e2e_vla/nav_policy.py	2026-12-01 10:08:07.324210547 -0500
+@@ -377,6 +377,19 @@
+     raise ValueError(f"Unknown stop_decision_mode {mode!r}")
+ 
+ 
++def _navx_polar_move_threshold_rad() -> Optional[float]:
++    """nav_explore_1201 staged copy: NAVX_MOVE_RULE=polar:<deg> -> threshold in radians; unset -> None (v4 argmax)."""
++    rule = os.environ.get("NAVX_MOVE_RULE", "").strip()
++    if not rule:
++        return None
++    if not rule.startswith("polar:"):
++        raise ValueError(f"NAVX_MOVE_RULE must be polar:<deg>, got {rule!r}")
++    deg = float(rule.split(":", 1)[1])
++    if not (0.0 < deg < 90.0):
++        raise ValueError(f"NAVX_MOVE_RULE threshold must be in (0, 90) deg, got {deg}")
++    return math.radians(deg)
++
++
+ def uses_stop_threshold_rule(cfg: Any) -> bool:
+     """True when greedy STOP is `decide_stop(p_stop >= stop_threshold, ...)`, the rule the offline curve models.
+ 
+@@ -930,6 +943,42 @@
+                 taps[lid] = hidden_states
+         return taps
+ 
++    def forward_taps(
++        self,
++        rgb_history: torch.Tensor,
++        frame_mask: torch.Tensor,
++        instructions: Sequence[str],
++    ) -> Tuple[Dict[int, torch.Tensor], torch.Tensor]:
++        """nav_explore_1201 staged copy: steps 1-4 of `forward` (ViT on valid frames, instruction tokens, causal LM up to
++        the max tap) for a qwen35 backbone; returns `(taps, seq_mask)`, the exact inputs `nav_head` receives. Used only by
++        navx_headprobe.py (frozen-backbone head probes); `forward` itself is unchanged."""
++        if self.spatial_v2_frontend is not None:
++            raise ValueError("forward_taps supports the qwen35 backbone only")
++        device = next(self.parameters()).device
++        lm_dtype = self.lm.model.language_model.embed_tokens.weight.dtype
++        frame_mask_b = frame_mask.to(device=device, dtype=torch.bool)
++        bsz, k_frames = frame_mask_b.shape
++        rgb_dev = rgb_history.to(device=device)
++        flat_mask = frame_mask_b.reshape(-1)
++        flat_rgb = rgb_dev.reshape(bsz * k_frames, *rgb_dev.shape[2:])
++        valid_idx = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
++        if valid_idx.numel() == 0:
++            raise ValueError("Every sample must have at least one valid frame in frame_mask.")
++        valid_vis = self.encode_frames_visual(flat_rgb.index_select(0, valid_idx)).to(lm_dtype)
++        tok_per_frame = valid_vis.shape[1]
++        vis_flat = torch.zeros((bsz * k_frames, tok_per_frame, self.cfg.lm_hidden_size), device=device, dtype=lm_dtype)
++        vis_flat.index_copy_(0, valid_idx, valid_vis)
++        vis_embeds = vis_flat.view(bsz, k_frames, tok_per_frame, self.cfg.lm_hidden_size)
++        text_ids, text_mask = self.tokenize_instructions(instructions, device=device)
++        text_embeds = self.lm.model.language_model.embed_tokens(text_ids).to(lm_dtype)
++        text_embeds = text_embeds * text_mask.unsqueeze(-1).to(lm_dtype)
++        vis_seq = vis_embeds.view(bsz, k_frames * tok_per_frame, self.cfg.lm_hidden_size)
++        vis_seq_mask = frame_mask_b.unsqueeze(-1).expand(bsz, k_frames, tok_per_frame).reshape(bsz, -1)
++        inputs_embeds = torch.cat([text_embeds, vis_seq], dim=1)
++        seq_mask = torch.cat([text_mask, vis_seq_mask], dim=1)
++        taps = self._run_lm_taps(inputs_embeds=inputs_embeds, attention_mask=seq_mask, geo_slots=None)
++        return taps, seq_mask
++
+     def forward(
+         self,
+         rgb_history: torch.Tensor,
+@@ -1058,6 +1107,8 @@
+             "text_len": int(text_ids.shape[1]),
+             "tok_per_frame": int(tok_per_frame),
+         }
++        if os.environ.get("NAV_DEBUG_DUMP_HIDDEN") == "1":  # debug_nav_v4 staged copy: head input h (STOP head reads h in v4)
++            result["nav_hidden"] = head_out.get("nav_hidden")
+         if return_taps:
+             result["taps"] = taps
+ 
+@@ -1198,6 +1249,13 @@
+                     action_id = 0
+                 else:
+                     action_id = 1 + int(torch.argmax(move_logits_0).item())
++                    _navx_th = _navx_polar_move_threshold_rad()
++                    if _navx_th is not None and out.get("aux_polar") is not None:
++                        # nav_explore_1201 staged copy (NAVX_MOVE_RULE=polar:<deg>): the move comes from the policy's own
++                        # predicted subgoal direction, turn toward it when |yaw| > deg, else forward. STOP rule unchanged.
++                        _p = out["aux_polar"].float()[0]
++                        _yaw = math.atan2(float(_p[1].item()), float(_p[2].item()))
++                        action_id = 2 if _yaw > _navx_th else (3 if _yaw < -_navx_th else 1)
+         else:
+             probs = F.softmax(logits, dim=-1)
+             stop_prob = float(probs[0].item())
+@@ -1221,6 +1279,11 @@
+             "aux_polar": polar_list,
+             "pred_rem_dist_m": pred_rem_dist_m,
+             "history_len": k_valid,
++            **(
++                {"nav_hidden": [round(float(x), 5) for x in out["nav_hidden"].float()[0].cpu().tolist()]}  # type: ignore[union-attr]
++                if out.get("nav_hidden") is not None
++                else {}
++            ),
+         }
+ 
+ 
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/navx_headprobe.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/navx_headprobe.py	2026-12-01 10:15:26.677803099 -0500
+@@ -0,0 +1,489 @@
++"""nav_explore_1201 (lane spatial_v2_v11/nav_explore_1201): frozen-backbone head probe.
++
++Question: with the backbone frozen at a trained bundle, which no-new-data recipe changes make the action heads
++(a) initiate turns where the demonstration turns instead of copying the previous action, (b) depend on the
++instruction, and (c) recognise the goal rather than distance walked?
++
++Runs in the PyTorch worker env, launched by the evaluator hook (navx_hooks.run_headprobe) BEFORE the policy worker
++loads. Loads the bundle as nav_policy_worker.py does (bf16 params), freezes it, and trains copies of the bundle's own
++head (warm start) for a fixed number of steps per input stream on TRAINING-scene demonstration frames only (the 5
++train_cal_dev scenes are excluded by construction; no val_unseen data exists in the shards). Each stream feeds one
++history construction; every head on a stream sees the same frozen taps:
++  hybrid  the v4 history (4 global anchors over [0, t-4] + 4 most recent frames)
++  uniform 8 frames uniformly over [0, t] (no consecutive recent frames once t >= 15)
++  window  the v4 history over a random window [max(0, t - L), t], L ~ Uniform{1..60} (bounds distance walked)
++Heads: ctl = continue the v4 loss; kf = the same loss with the move cross-entropy weighted x KF_WEIGHT on frames whose
++demonstrated action differs from the previous one (keyframes).
++Evaluation on the 84 train_cal_dev ground-truth trajectories (held-out training scenes; the only place this lane
++measures): true instruction, swapped instruction, and truncated history windows. The bundle's original head is
++evaluated on the hybrid stream as the reference. Writes per-frame rows (gzip JSONL) and a metrics JSON.
++"""
++from __future__ import annotations
++
++import argparse
++import copy
++import gzip
++import json
++import math
++import time
++from collections import defaultdict
++from pathlib import Path
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++from torch.utils.data import DataLoader, Dataset
++
++from nav_dataset import (
++    PROPRIO_DIM,
++    R2RCETrajectoryDataset,
++    decode_rgb_jpeg,
++    nav_collate_fn,
++    select_causal_history_indices,
++)
++from nav_policy import load_nav_policy_bundle
++
++CAL_SCENES = ("1LXtFkjw3qL", "5q7pvUzZiYa", "7y3sRwLe3Va", "VFuaQ6m2Qom", "VLzqgDo317F")
++QUOTA = (1, 9, 3, 3)  # v4 stop:forward:left:right
++WINDOW_MAX = 60
++T0 = time.time()
++
++
++def log(msg: str) -> None:
++    print(f"[navx_headprobe +{time.time() - T0:.0f}s] {msg}", flush=True)
++
++
++def hist_indices(mode: str, t: int, k: int, win_len: int) -> list:
++    if mode == "hybrid":
++        return select_causal_history_indices(t, k, mode="hybrid_4g4r")
++    if mode == "uniform":
++        return select_causal_history_indices(t, k, mode="uniform")
++    if mode == "window":
++        s = max(0, t - int(win_len))
++        return [s + i for i in select_causal_history_indices(t - s, k, mode="hybrid_4g4r")]
++    if mode == "uniform_window":
++        s = max(0, t - int(win_len))
++        return [s + i for i in select_causal_history_indices(t - s, k, mode="uniform")]
++    raise ValueError(mode)
++
++
++class SpecDataset(Dataset):
++    """Items for (sample index, history mode, window length, instruction override) specs; labels from the real
++    R2RCETrajectoryDataset.__getitem__ (only the history frames and, optionally, the instruction are replaced)."""
++
++    def __init__(self, ds, specs, cum_walk):
++        self.ds, self.specs, self.cum_walk = ds, specs, cum_walk
++
++    def __len__(self):
++        return len(self.specs)
++
++    def __getitem__(self, j):
++        idx, mode, win_len, instr = self.specs[j]
++        ds = self.ds
++        ep_local_idx, t = ds.samples[idx]
++        data = ds._get_ep_data(ep_local_idx)
++        item = ds[idx]
++        hist = hist_indices(mode, t, ds.history_frames, win_len)
++        assert max(hist) == t and min(hist) >= 0
++        if mode != "hybrid":
++            k, s = ds.history_frames, ds.image_size
++            rgb = np.zeros((k, s, s, 3), dtype=np.uint8)
++            mask = np.zeros((k,), dtype=np.bool_)
++            jb, offs = data["jpeg_bytes"], data["jpeg_offsets"]
++            for slot, ti in enumerate(hist):
++                b0, b1 = int(offs[ti]), int(offs[ti + 1])
++                rgb[slot] = decode_rgb_jpeg(jb[b0:b1].tobytes(), image_size=s)
++                mask[slot] = True
++            item["rgb_history"] = torch.from_numpy(rgb).permute(0, 3, 1, 2).contiguous()
++            item["frame_mask"] = torch.from_numpy(mask)
++        item["proprio"] = torch.zeros((ds.history_frames, PROPRIO_DIM), dtype=torch.float32)  # v4: proprio_mode none
++        if instr is not None:
++            item["instruction"] = instr
++        acts = data["actions"]
++        item["prev_action"] = int(acts[t - 1]) if t > 0 else -1
++        cw = self.cum_walk[ep_local_idx]
++        item["walked_window_m"] = float(cw[t] - cw[min(hist)])
++        item["walked_total_m"] = float(cw[t])
++        item["spec"] = j
++        return item
++
++
++def collate(items):
++    b = nav_collate_fn(items)
++    b["prev_action"] = torch.tensor([it["prev_action"] for it in items], dtype=torch.long)
++    b["walked_window_m"] = [it["walked_window_m"] for it in items]
++    b["walked_total_m"] = [it["walked_total_m"] for it in items]
++    b["spec"] = [it["spec"] for it in items]
++    return b
++
++
++def head_loss(out, b, kf_weight: float, device):
++    act = b["action_gt"].to(device)
++    stop_t = b["stop_target"].to(device).float()
++    eps = 0.05
++    stop_loss = F.binary_cross_entropy_with_logits(out["stop_logit"].float(), stop_t * (1 - 2 * eps) + eps)
++    non_stop = act != 0
++    ml = out["move_logits"].float()[non_stop]
++    ce = F.cross_entropy(ml, act[non_stop] - 1, reduction="none")
++    prev = b["prev_action"].to(device)[non_stop]
++    w = torch.ones_like(ce)
++    if kf_weight != 1.0:
++        key = (prev >= 0) & (prev != act[non_stop])
++        w = torch.where(key, torch.full_like(ce, kf_weight), w)
++    move_loss = (ce * w).sum() / w.sum().clamp(min=1.0)
++    pol = out["aux_polar"].float()
++    pv = b["polar_valid"].to(device).float()
++    pl = F.smooth_l1_loss(pol, b["aux_polar_gt"].to(device).float(), reduction="none", beta=0.25).mean(-1)
++    polar_loss = (pl * pv).sum() / pv.sum().clamp(min=1.0)
++    rv = b["rem_dist_valid"].to(device).float()
++    rl = F.smooth_l1_loss(out["rem_dist_log"].float(), b["rem_dist_gt"].to(device).float(), reduction="none", beta=1.0)
++    rem_loss = (rl * rv).sum() / rv.sum().clamp(min=1.0)
++    total = stop_loss + move_loss + 0.25 * polar_loss + 0.5 * rem_loss
++    return total, {"stop": float(stop_loss.detach()), "move": float(move_loss.detach()), "polar": float(polar_loss.detach()),
++                   "rem": float(rem_loss.detach())}
++
++
++def quota_specs(ds, train_idx, n_steps, bsz, mode, rng):
++    stop = [i for i in train_idx if ds.sample_stop_flags[i]]
++    by_a = {a: [i for i in train_idx if (not ds.sample_stop_flags[i]) and ds.sample_actions[i] == a] for a in (1, 2, 3)}
++    pools = [stop, by_a[1], by_a[2], by_a[3]]
++    reps = bsz // sum(QUOTA)
++    specs = []
++    for _ in range(n_steps):
++        blk = []
++        for c, q in enumerate(QUOTA):
++            for _k in range(q * reps):
++                blk.append(int(pools[c][int(rng.integers(0, len(pools[c])))]))
++        rng.shuffle(blk)
++        for i in blk:
++            specs.append((i, mode, int(rng.integers(1, WINDOW_MAX + 1)), None))
++    return specs
++
++
++def taps_of(policy, b, device):
++    with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
++        taps, seq_mask = policy.forward_taps(b["rgb_history"], b["frame_mask"], b["instructions"])
++    return taps, seq_mask
++
++
++def run_head(head, taps, seq_mask, device):
++    bsz = seq_mask.shape[0]
++    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=(device.type == "cuda")):
++        return head(backbone_taps=taps, proprio_cur=torch.zeros((bsz, PROPRIO_DIM), device=device), token_mask=seq_mask)
++
++
++def auroc(scores, labels):
++    sc = np.asarray(scores, np.float64)
++    lb = np.asarray(labels, bool)
++    npos, nneg = int(lb.sum()), int((~lb).sum())
++    if npos == 0 or nneg == 0:
++        return None
++    order = np.argsort(sc, kind="mergesort")
++    s = sc[order]
++    r = np.empty(len(sc))
++    i = 0
++    while i < len(s):
++        j = i
++        while j + 1 < len(s) and s[j + 1] == s[i]:
++            j += 1
++        r[order[i:j + 1]] = 0.5 * (i + j) + 1
++        i = j + 1
++    return float((r[lb].sum() - npos * (npos + 1) / 2) / (npos * nneg))
++
++
++def spearman(x, y):
++    x, y = np.asarray(x, np.float64), np.asarray(y, np.float64)
++    if len(x) < 3:
++        return None
++    rx, ry = x.argsort().argsort(), y.argsort().argsort()
++    return float(np.corrcoef(rx, ry)[0, 1])
++
++
++def frame_kind(acts, t):
++    a = int(acts[t])
++    if a == 0:
++        return "stop"
++    if t == 0:
++        return "t0"
++    p = int(acts[t - 1])
++    if a == p:
++        return "cont"
++    if p == 1:
++        return "init"
++    if a == 1:
++        return "term"
++    return "flip"
++
++
++def metrics(rows_true, rows_swap, rows_trunc, kinds):
++    """rows_*: dict spec_key -> row (stop_logit, move_logits, rem, labels)."""
++    m = {}
++    acc = defaultdict(lambda: [0, 0])
++    turn_pos, turn_neg, side_ok, side_n, turn_pred_prevF = [], [], 0, 0, [0, 0]
++    for key, r in rows_true.items():
++        k = kinds[key]
++        gt = r["action_gt"]
++        if gt == 0:
++            continue
++        pm = 1 + int(np.argmax(r["move_logits"]))
++        for kk in (k, "all"):
++            acc[kk][0] += int(pm == gt)
++            acc[kk][1] += 1
++        if r["prev_action"] == 1:
++            ml = np.asarray(r["move_logits"], np.float64)
++            p = np.exp(ml - ml.max())
++            p /= p.sum()
++            s = float(p[1] + p[2])
++            (turn_pos if gt in (2, 3) else turn_neg).append(s)
++            turn_pred_prevF[0] += int(pm in (2, 3))
++            turn_pred_prevF[1] += 1
++            if gt in (2, 3):
++                side_n += 1
++                side_ok += int((2 if p[1] >= p[2] else 3) == gt)
++    m["move_acc"] = {k: round(v[0] / v[1], 4) for k, v in acc.items() if v[1]}
++    m["move_n"] = {k: v[1] for k, v in acc.items()}
++    m["prevF_turn_auroc"] = auroc(turn_pos + turn_neg, [True] * len(turn_pos) + [False] * len(turn_neg))
++    m["prevF_pred_turn_rate"] = round(turn_pred_prevF[0] / max(turn_pred_prevF[1], 1), 4)
++    m["prevF_expert_turn_rate"] = round(len(turn_pos) / max(len(turn_pos) + len(turn_neg), 1), 4)
++    m["init_side_acc"] = round(side_ok / max(side_n, 1), 4)
++    same = defaultdict(lambda: [0, 0])
++    acc_sw = defaultdict(lambda: [0, 0])
++    dstop = []
++    for key, rs in rows_swap.items():
++        rt = rows_true.get(key)
++        if rt is None:
++            continue
++        k = kinds[key]
++        if rt["action_gt"] != 0:
++            a1, a2 = int(np.argmax(rt["move_logits"])), int(np.argmax(rs["move_logits"]))
++            for kk in (k, "all"):
++                same[kk][0] += int(a1 == a2)
++                same[kk][1] += 1
++                acc_sw[kk][0] += int(1 + a2 == rt["action_gt"])
++                acc_sw[kk][1] += 1
++        if rt["stop_target"] > 0.5:
++            dstop.append(abs(rt["stop_logit"] - rs["stop_logit"]))
++    m["swap_same_move"] = {k: round(v[0] / v[1], 4) for k, v in same.items() if v[1]}
++    m["swap_move_acc"] = {k: round(v[0] / v[1], 4) for k, v in acc_sw.items() if v[1]}
++    m["swap_abs_dstop_logit_stopframes_median"] = float(np.median(dstop)) if dstop else None
++
++    def stop_block(rows):
++        p = [1 / (1 + math.exp(-r["stop_logit"])) for r in rows.values()]
++        lab_term = [r["action_gt"] == 0 for r in rows.values()]
++        lab_near = [r["stop_target"] > 0.5 for r in rows.values()]
++        walk = [r["walked_window_m"] for r in rows.values()]
++        neg = [i for i, r in enumerate(rows.values()) if r["stop_target"] <= 0.5]
++        return {
++            "n": len(p),
++            "auroc_terminal": auroc(p, lab_term),
++            "auroc_near1m": auroc(p, lab_near),
++            "walked_only_auroc_near1m": auroc(walk, lab_near),
++            "spearman_pstop_walked_nonstop": spearman([p[i] for i in neg], [walk[i] for i in neg]),
++            "median_p_near": float(np.median([p[i] for i in range(len(p)) if lab_near[i]])) if any(lab_near) else None,
++            "median_p_far": float(np.median([p[i] for i in neg])) if neg else None,
++        }
++
++    m["stop_true"] = stop_block(rows_true)
++    m["stop_trunc"] = stop_block(rows_trunc)
++    return m
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--bundle-dir", required=True)
++    ap.add_argument("--shard-dir", required=True)
++    ap.add_argument("--out-dir", required=True)
++    ap.add_argument("--streams", default="hybrid:ctl+kf,uniform:ctl+kf,window:ctl+kf")
++    ap.add_argument("--train-steps", type=int, default=350)
++    ap.add_argument("--batch-size", type=int, default=16)
++    ap.add_argument("--head-lr", type=float, default=2e-4)
++    ap.add_argument("--kf-weight", type=float, default=4.0)
++    ap.add_argument("--train-budget-s", type=float, default=420.0, help="per-stream training time cap")
++    ap.add_argument("--eval-stride", type=int, default=6)
++    ap.add_argument("--num-workers", type=int, default=8)
++    ap.add_argument("--seed", type=int, default=17)
++    ap.add_argument("--max-train-episodes", type=int, default=0, help="local tests only")
++    ap.add_argument("--device", default="cuda")
++    args = ap.parse_args()
++    out_dir = Path(args.out_dir)
++    out_dir.mkdir(parents=True, exist_ok=True)
++    device = torch.device(args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu")
++    pdt = torch.bfloat16 if device.type == "cuda" else torch.float32
++    policy, _meta = load_nav_policy_bundle(args.bundle_dir, device=device, param_dtype=pdt)
++    policy.eval()
++    for p in policy.parameters():
++        p.requires_grad_(False)
++    cfg = policy.cfg
++    if str(cfg.history_mode) != "hybrid_4g4r" or int(cfg.history_frames) != 8:
++        raise SystemExit(f"expected a v4 bundle (hybrid_4g4r, 8 frames), got {cfg.history_mode}/{cfg.history_frames}")
++    log(f"loaded bundle on {device}")
++
++    idx_json = json.loads((Path(args.shard_dir) / "index.json").read_text())
++    all_scenes = sorted({str(e["scene"]) for e in idx_json["episodes"]})
++    train_scenes = [s for s in all_scenes if s not in CAL_SCENES]
++    common = dict(shard_dir=args.shard_dir, history_frames=8, image_size=int(cfg.image_size), history_mode="hybrid_4g4r",
++                  extra_shard_dirs=None, load_action_labels=True, stop_radius_m=1.0, blocked_scenes=None)
++    ds_tr = R2RCETrajectoryDataset(allowed_scenes=train_scenes, **common)
++    ds_ev = R2RCETrajectoryDataset(allowed_scenes=list(CAL_SCENES), **common)
++    if any(str(e["scene"]) in CAL_SCENES for e in ds_tr.episodes):
++        raise SystemExit("refusing: a train_cal_dev scene reached the training set")
++    if any(str(e["scene"]) not in CAL_SCENES for e in ds_ev.episodes):
++        raise SystemExit("refusing: evaluation set outside the 5 train_cal_dev scenes")
++    log(f"train eps {len(ds_tr.episodes)} frames {len(ds_tr)} | eval eps {len(ds_ev.episodes)} frames {len(ds_ev)}")
++
++    def cum_walk(ds):
++        out = []
++        for e in range(len(ds.episodes)):
++            pos = np.asarray(ds._get_ep_data(e)["positions"], np.float64)
++            seg = np.r_[0.0, np.linalg.norm(np.diff(pos, axis=0), axis=1)] if len(pos) > 1 else np.zeros(1)
++            out.append(np.cumsum(seg))
++        return out
++
++    cw_tr, cw_ev = cum_walk(ds_tr), cum_walk(ds_ev)
++    train_idx = list(range(len(ds_tr)))
++    if args.max_train_episodes > 0:
++        keep = set(range(min(args.max_train_episodes, len(ds_tr.episodes))))
++        train_idx = [i for i in train_idx if ds_tr.samples[i][0] in keep]
++
++    # ---- evaluation specs (identical for every stream except the history mode) ----
++    acts_ev = {e: np.asarray(ds_ev._get_ep_data(e)["actions"]) for e in range(len(ds_ev.episodes))}
++    kinds = {}
++    ev_true, ev_swap, ev_trunc = [], [], []
++    rng_e = np.random.default_rng(args.seed + 1)
++    all_eps = sorted(range(len(ds_ev.episodes)), key=lambda e: str(ds_ev.episodes[e]["episode_id"]))
++    traj = {e: str(ds_ev.episodes[e].get("trajectory_id")) for e in all_eps}
++    swap = {}
++    for k, e in enumerate(all_eps):
++        for d in range(len(all_eps) // 2, len(all_eps) // 2 + len(all_eps)):
++            o = all_eps[(k + d) % len(all_eps)]
++            if traj[o] != traj[e]:
++                swap[e] = o
++                break
++    for i in range(len(ds_ev)):
++        e, t = ds_ev.samples[i]
++        k = frame_kind(acts_ev[e], t)
++        kinds[i] = k
++        stopf = bool(ds_ev.sample_stop_flags[i])
++        if k in ("init", "term") or stopf or (t % args.eval_stride == 0):
++            ev_true.append(i)
++        if k == "init" or int(acts_ev[e][t]) == 0:
++            ev_swap.append(i)
++        if stopf or (t % args.eval_stride == 0):
++            ev_trunc.append((i, int(rng_e.integers(1, WINDOW_MAX + 1))))
++    log(f"eval frames: true {len(ev_true)} swap {len(ev_swap)} trunc {len(ev_trunc)}")
++
++    def eval_rows(heads, mode, which):
++        if which == "true":
++            specs = [(i, mode, WINDOW_MAX, None) for i in ev_true]
++        elif which == "swap":
++            specs = [(i, mode, WINDOW_MAX, str(ds_ev.episodes[swap[ds_ev.samples[i][0]]]["instruction"])) for i in ev_swap]
++        else:
++            tmode = {"hybrid": "window", "window": "window", "uniform": "uniform_window"}[mode]
++            specs = [(i, tmode, L, None) for i, L in ev_trunc]
++        if mode == "window" and which == "true":
++            specs = [(i, "hybrid", WINDOW_MAX, None) for i in ev_true]  # full history at evaluation
++        sds = SpecDataset(ds_ev, specs, cw_ev)
++        dl = DataLoader(sds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate)
++        res = {name: {} for name in heads}
++        with torch.no_grad():
++            for b in dl:
++                taps, sm = taps_of(policy, b, device)
++                for name, h in heads.items():
++                    o = run_head(h, taps, sm, device)
++                    sl = o["stop_logit"].float().cpu().numpy()
++                    ml = o["move_logits"].float().cpu().numpy()
++                    remv = o["rem_dist_log"].float().cpu().numpy() if o.get("rem_dist_log") is not None else None
++                    for j, sp in enumerate(b["spec"]):
++                        i = specs[sp][0]
++                        res[name][i] = {
++                            "stop_logit": float(sl[j]), "move_logits": [float(x) for x in ml[j]],
++                            "rem_log": None if remv is None else float(remv[j]),
++                            "action_gt": int(b["action_gt"][j]), "stop_target": float(b["stop_target"][j]),
++                            "prev_action": int(b["prev_action"][j]), "walked_window_m": float(b["walked_window_m"][j]),
++                            "walked_total_m": float(b["walked_total_m"][j]),
++                        }
++        return res
++
++    streams = []
++    for part in args.streams.split(","):
++        mode, hs = part.split(":")
++        streams.append((mode, hs.split("+")))
++    all_metrics = {"args": vars(args), "streams": {}}
++    rows_f = gzip.open(out_dir / "navx_headprobe_rows.jsonl.gz", "wt", encoding="utf-8")
++    base_head = policy.nav_head
++    for si, (mode, head_names) in enumerate(streams):
++        torch.manual_seed(args.seed)
++        rng = np.random.default_rng(args.seed + 100 * si)
++        heads, opts = {}, {}
++        for hn in head_names:
++            h = copy.deepcopy(base_head).float()
++            for p in h.parameters():
++                p.requires_grad_(True)
++            h.train()
++            heads[hn] = h
++            opts[hn] = torch.optim.AdamW(h.parameters(), lr=args.head_lr, weight_decay=0.01)
++        specs = quota_specs(ds_tr, train_idx, args.train_steps, args.batch_size, mode, rng)
++        sds = SpecDataset(ds_tr, specs, cw_tr)
++        dl = DataLoader(sds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=collate,
++                        drop_last=True)
++        t_s = time.time()
++        steps_done = 0
++        hist = defaultdict(list)
++        for step, b in enumerate(dl):
++            if time.time() - t_s > args.train_budget_s:
++                log(f"stream {mode}: training time cap reached at step {step}")
++                break
++            lr_mult = min(1.0, (step + 1) / 25.0)
++            taps, sm = taps_of(policy, b, device)
++            for hn, h in heads.items():
++                for g in opts[hn].param_groups:
++                    g["lr"] = args.head_lr * lr_mult
++                o = run_head(h, taps, sm, device)
++                loss, parts = head_loss(o, b, args.kf_weight if hn == "kf" else 1.0, device)
++                opts[hn].zero_grad(set_to_none=True)
++                loss.backward()
++                torch.nn.utils.clip_grad_norm_(h.parameters(), 1.0)
++                opts[hn].step()
++                hist[hn].append(parts)
++            steps_done = step + 1
++            if step % 50 == 0:
++                log(f"stream {mode} step {step} " + " ".join(f"{hn}:{np.mean([x['move'] for x in hist[hn][-50:]]):.3f}/"
++                                                             f"{np.mean([x['stop'] for x in hist[hn][-50:]]):.3f}" for hn in heads))
++        log(f"stream {mode}: trained {steps_done} steps in {time.time() - t_s:.0f}s")
++        for h in heads.values():
++            h.eval()
++        eval_heads = dict(heads)
++        if mode == "hybrid":
++            eval_heads["v4orig"] = base_head
++        t_e = time.time()
++        r_true = eval_rows(eval_heads, mode, "true")
++        r_swap = eval_rows(eval_heads, mode, "swap")
++        r_trunc = eval_rows(eval_heads, mode, "trunc")
++        log(f"stream {mode}: evaluated in {time.time() - t_e:.0f}s")
++        st = {"train_steps_done": steps_done,
++              "train_loss_last50": {hn: {k: float(np.mean([x[k] for x in hist[hn][-50:]])) for k in ("stop", "move", "polar", "rem")}
++                                    for hn in heads}}
++        for hn in eval_heads:
++            st[hn] = metrics(r_true[hn], r_swap[hn], r_trunc[hn], kinds)
++            for which, rr in (("true", r_true[hn]), ("swap", r_swap[hn]), ("trunc", r_trunc[hn])):
++                for i, r in rr.items():
++                    e, t = ds_ev.samples[i]
++                    rows_f.write(json.dumps({"stream": mode, "head": hn, "set": which,
++                                             "episode_id": str(ds_ev.episodes[e]["episode_id"]), "step": int(t), **r}) + "\n")
++        all_metrics["streams"][mode] = st
++        (out_dir / "navx_headprobe_metrics.json").write_text(json.dumps(all_metrics, indent=1))
++        log(f"stream {mode}: " + json.dumps({hn: {"init": st[hn]["move_acc"].get("init"), "cont": st[hn]["move_acc"].get("cont"),
++                                                  "turnAUC": st[hn]["prevF_turn_auroc"], "swap_init": st[hn]["swap_same_move"].get("init"),
++                                                  "near1m": st[hn]["stop_true"]["auroc_near1m"], "near1m_trunc": st[hn]["stop_trunc"]["auroc_near1m"]}
++                                             for hn in eval_heads}))
++        del heads, opts
++        if device.type == "cuda":
++            torch.cuda.empty_cache()
++    rows_f.close()
++    all_metrics["elapsed_s"] = round(time.time() - T0, 1)
++    (out_dir / "navx_headprobe_metrics.json").write_text(json.dumps(all_metrics, indent=1))
++    log("DONE")
++
++
++if __name__ == "__main__":
++    main()
+--- /scratch/jjyeung/repo_distill_push/work_nav_e2e_vla/navx_hooks.py	1969-12-31 19:00:00.000000000 -0500
++++ work_nav_e2e_vla/navx_hooks.py	2026-12-01 10:11:01.994650905 -0500
+@@ -0,0 +1,68 @@
++"""nav_explore_1201 (lane spatial_v2_v11/nav_explore_1201) evaluator hooks. Every hook is inert unless its NAVX_*
++variable is set, and each refuses to run outside train_cal_dev STOP-trace mode.
++
++NAVX_HEADPROBE=1        run navx_headprobe.py (frozen-backbone head probe) in the worker env before the policy worker
++                        loads; outputs uploaded under NAV_DEBUG_UPLOAD_PREFIX (must be .../nav_explore/...).
++NAVX_ESCAPE=1           closed-loop reflex: after a FORWARD that moved < 0.125 m (the evaluator's own collision test), the
++                        next FORWARD is replaced by the better turn by the policy's move logits.
++NAVX_MOVE_RULE=polar:D  (worker side, nav_policy.act_step_cached) move = turn toward the predicted subgoal if |yaw| > D.
++"""
++from __future__ import annotations
++
++import os
++import subprocess
++import time
++from pathlib import Path
++
++import debug_replay_gt as _dbg
++
++NAVX_PREFIX = "gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_explore/"
++
++
++def _log(msg: str) -> None:
++    print(f"[navx {time.strftime('%H:%M:%SZ', time.gmtime())}] {msg}", flush=True)
++
++
++def headprobe_enabled() -> bool:
++    return os.environ.get("NAVX_HEADPROBE", "") == "1"
++
++
++def escape_enabled() -> bool:
++    return os.environ.get("NAVX_ESCAPE", "") == "1"
++
++
++def check_mode(split_key: str, trace_stop_curve: bool) -> None:
++    active = [v for v in ("NAVX_HEADPROBE", "NAVX_ESCAPE", "NAVX_MOVE_RULE") if os.environ.get(v, "").strip()]
++    if active and (split_key != "train_cal_dev" or not trace_stop_curve):
++        raise ValueError(f"{active} are only allowed in train_cal_dev STOP-trace mode")
++    if headprobe_enabled():
++        pre = os.environ.get("NAV_DEBUG_UPLOAD_PREFIX", "").strip()
++        if not pre.startswith(NAVX_PREFIX):
++            raise ValueError(f"NAVX_HEADPROBE needs NAV_DEBUG_UPLOAD_PREFIX under {NAVX_PREFIX}, got {pre!r}")
++    if active:
++        _log("active: " + " ".join(f"{v}={os.environ.get(v)}" for v in active))
++
++
++def run_headprobe(bundle_dir: str, worker_python: str, worker_pythonpath: str, cuda_visible_devices, out_dir: Path) -> None:
++    shard_dir = _dbg.stage_shards()
++    env = os.environ.copy()
++    env["PYTHONPATH"] = worker_pythonpath
++    env["PYTHONNOUSERSITE"] = "1"
++    env["TOKENIZERS_PARALLELISM"] = "false"
++    if "NAV_WORKER_LD_LIBRARY_PATH" in os.environ:
++        env["LD_LIBRARY_PATH"] = os.environ["NAV_WORKER_LD_LIBRARY_PATH"]
++    if cuda_visible_devices is not None:
++        env["CUDA_VISIBLE_DEVICES"] = str(cuda_visible_devices)
++    timeout = float(os.environ.get("NAVX_HEADPROBE_TIMEOUT_S", "2400"))
++    extra = os.environ.get("NAVX_HEADPROBE_ARGS", "").split()
++    cmd = [worker_python, "-B", str(Path(__file__).resolve().parent / "navx_headprobe.py"),
++           "--bundle-dir", str(bundle_dir), "--shard-dir", str(shard_dir), "--out-dir", str(out_dir)] + extra
++    _log("headprobe start: " + " ".join(cmd))
++    t0 = time.time()
++    with (out_dir / "navx_headprobe.log").open("w") as lf:
++        try:
++            rc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=timeout).returncode
++        except subprocess.TimeoutExpired:
++            rc = "timeout"
++    _log(f"headprobe done rc={rc} in {time.time() - t0:.1f}s")
++    _dbg._upload(out_dir, ["navx_headprobe_metrics.json", "navx_headprobe_rows.jsonl.gz", "navx_headprobe.log"])
