@@ -1,0 +1,71 @@
+bundle                                              s1250                                   t300                                    
+weights sha256                                      7bf83fe6458b                            6fa81586e683                            
+episodes done / frames                              84/84 / 4840                            84/84 / 4840                            
+gpu, sweep seconds                                  NVIDIA H100 80GB HBM3, 515.1            NVIDIA H100 80GB HBM3, 541.0            
+A. share of move decisions that change with another scene's instruction (95% CI over episodes)
+  all move frames                                   0.0471 [0.0393, 0.0554] (n=4756)        0.1672 [0.146, 0.1888] (n=4756)         
+  turn-initiation frames                            0.0708 [0.0524, 0.0899] (n=777)         0.2368 [0.1978, 0.2704] (n=777)         
+  all other move frames                             0.0425 [0.0354, 0.0503] (n=3979)        0.1536 [0.1337, 0.176] (n=3979)         
+  trajectory quarter 1                              0.0433 [0.0302, 0.0581] (n=1247)        0.0994 [0.0765, 0.123] (n=1247)         
+  quarter 2                                         0.0435 [0.0307, 0.0584] (n=1196)        0.1221 [0.0928, 0.1558] (n=1196)        
+  quarter 3                                         0.0394 [0.0286, 0.0502] (n=1219)        0.1887 [0.1491, 0.2335] (n=1219)        
+  quarter 4                                         0.064 [0.0477, 0.0829] (n=1094)         0.2697 [0.2221, 0.3209] (n=1094)        
+  continuation frames                               0.0377 [0.0308, 0.0451] (n=3048)        0.1591 [0.1349, 0.1846] (n=3048)        
+  turn-termination frames                           0.0484 [0.0332, 0.0652] (n=847)         0.1263 [0.1055, 0.1508] (n=847)         
+   move accuracy vs demonstration, own -> swapped instruction
+  all                                               0.7563 -> 0.7464                        0.7149 -> 0.6709                        
+  init                                              0.2278 -> 0.2136                        0.3462 -> 0.3719                        
+  cont                                              0.8724 -> 0.8645                        0.7894 -> 0.727                         
+B. stop logit with the swapped instruction
+  abs_dlogit_median_all                             0.125                                   0.1719                                  
+  abs_dlogit_median_near1m                          0.7812                                  1.1855                                  
+  abs_dlogit_median_far                             0.0938                                  0.1406                                  
+  mean_dlogit_near1m                                -0.7495                                 -1.36                                   
+  mean_dlogit_far                                   -0.0173                                 -0.042                                  
+  abs_dlogit_median_quarter_1                       0.0312                                  0.0625                                  
+  abs_dlogit_median_quarter_4                       0.6494                                  0.708                                   
+  abs_dlogit_median_terminal                        0.8233                                  1.2227                                  
+  stop_decision_flip_share                          0.0461                                  0.049                                   
+  near-1 m AUROC own -> swapped                     0.9212 -> 0.861                         0.9251 -> 0.8227                        
+  terminal AUROC own -> swapped                     0.9016 -> 0.8489                        0.8881 -> 0.7918                        
+  rem. distance Spearman own -> swapped             0.745 -> 0.6015                         0.7662 -> 0.5835                        
+  initiation ranking AUROC own -> swapped           0.6832 -> 0.6839                        0.6937 -> 0.6799                        
+C. decision points (frame nearest the node)
+  n                                                 46                                      46                                      
+  p_choice_own_branch_given_own_instruction         0.6957                                  0.6304                                  
+  p_choice_own_branch_given_swapped_instruction     0.587                                   0.4783                                  
+  p_choice_other_branch_given_swapped_instruction   0.3478                                  0.5                                     
+  follows_given_instruction                         0.5217                                  0.5652                                  
+  discordant_own_only                               5                                       10                                      
+  discordant_swap_only                              0                                       3                                       
+  discordant_sign_test_p                            0.0625                                  0.0923                                  
+  dpref_positive_share                              0.7174                                  0.7174                                  
+  dpref_sign_test_p                                 0.0045                                  0.0045                                  
+  dpref_median                                      0.1721                                  0.3242                                  
+  subgoal_moves_toward_other_branch                 0.8043                                  0.8478                                  
+  subgoal_moved                                     46                                      46                                      
+  subgoal_toward_sign_test_p                        0.0                                     0.0                                     
+C'. decision points, +-2 frames pooled
+  n                                                 224                                     224                                     
+  p_choice_own_branch_given_own_instruction         0.6696                                  0.692                                   
+  p_choice_own_branch_given_swapped_instruction     0.6339                                  0.5982                                  
+  p_choice_other_branch_given_swapped_instruction   0.2589                                  0.3482                                  
+  follows_given_instruction                         0.4643                                  0.5201                                  
+  discordant_own_only                               10                                      35                                      
+  discordant_swap_only                              2                                       14                                      
+  discordant_sign_test_p                            0.0386                                  0.0038                                  
+  dpref_positive_share                              0.7768                                  0.7009                                  
+  dpref_sign_test_p                                 0.0                                     0.0                                     
+  dpref_median                                      0.207                                   0.4017                                  
+  subgoal_moves_toward_other_branch                 0.8125                                  0.8125                                  
+  subgoal_moved                                     224                                     224                                     
+  subgoal_toward_sign_test_p                        0.0                                     0.0                                     
+D. the same swap through the evaluator's own input path (4 parity episodes)
+  s1250: pass=True frames=202 move_agreement=0.9901 |dstop| med/p90=0.0/0.0469 psnr=43.32 | changed share train/eval=0.0198/0.0347 flag agreement=0.9851 dstop paths r=0.9984
+  t300: pass=True frames=202 move_agreement=0.9851 |dstop| med/p90=0.0156/0.0469 psnr=43.32 | changed share train/eval=0.0545/0.0545 flag agreement=0.9802 dstop paths r=0.9967
+E. paired: change share t300 minus s1250 (same frames and partners; 95% CI over episodes)
+  all_move_frames                          0.0471 -> 0.1672  diff 0.1201 [0.0985, 0.1425] (n=4756)
+  turn_initiation                          0.0708 -> 0.2368  diff 0.166 [0.1274, 0.2049] (n=777)
+  rest_non_initiation                      0.0425 -> 0.1536  diff 0.1111 [0.0889, 0.1331] (n=3979)
+  quarter_1                                0.0433 -> 0.0994  diff 0.0561 [0.0315, 0.0835] (n=1247)
+  quarter_4                                0.064 -> 0.2697  diff 0.2057 [0.1548, 0.2614] (n=1094)
