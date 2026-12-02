@@ -32,7 +32,15 @@ while :; do
   if [ -n "${go}" ]; then
     out=$(sq "scontrol release ${nxt} && echo RELEASE_OK")
     if echo "${out}" | grep -q RELEASE_OK; then log "CHAIN_RELEASED ${nxt} (${go})"; i=$((i+1))
-    else log "CHAIN_RELEASE_FAILED ${nxt} (${go}); retry in 60 s"; fi
+    else
+      # a job that was cancelled or has otherwise left the queue cannot be released: skip it instead of stalling the chain
+      nfin=$(sq "sacct -n -X -j ${nxt} -o State" | head -1 | awk '{print $1}')
+      case "${nfin}" in
+        COMPLETED|FAILED|TIMEOUT|CANCELLED*|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED) log "CHAIN_SKIPPED ${nxt} (already ${nfin}; ${go})"; i=$((i+1));;
+        RUNNING) log "CHAIN_NOTE ${nxt} is already RUNNING (${go})"; i=$((i+1));;
+        *) log "CHAIN_RELEASE_FAILED ${nxt} (${go}; sacct state '${nfin}'); retry in 60 s";;
+      esac
+    fi
   fi
   sleep 60
 done

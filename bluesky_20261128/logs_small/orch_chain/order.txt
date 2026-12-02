@@ -1,5 +1,8 @@
 179203 R1-dev B0 reference (4 GPUs, about 1:30)
 179307 R1-dev matched-control reference (4 GPUs, about 1:15)
+179552 Stage 3 start smoke in production layout (4 GPUs, about 26 min, limit 0:45): proves the end-of-run path before N3 runs unattended
 179458 navigation X2b, second seed of X2 (about 1:10)
 179459 navigation FS1, X2 on the full training split (about 1:10)
 179488 navigation X8, X2 with a 2.5 m STOP label radius on on-policy states (about 1:10)
+179485 N2: Stage 2 on the native layout (limit 7:00, about 5:42); its waiter submits Stage 3 after it
+179550 placeholder (sleeps; 4 GPUs, limit 0:30): holds the node while the waiter checks Stage 2 and submits Stage 3; the bridge cancels it when Stage 3 is queued
