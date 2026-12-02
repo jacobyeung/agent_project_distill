@@ -1,0 +1,22 @@
+== nav_v5 read-out (criteria pass_criteria.txt, sha256 9819cc90f629...; numbers from nav_v5_readout.py)
+candidate: 3 trace file(s), 84 episodes (the full 84)
+  parity nav_x2t_p0_gen: pass=True frames=230 episodes=4 move agreement 0.9609 (bar 0.92) PSNR 45.05 dB
+  summary nav_x2t_p0_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179012/stage/bundle
+  parity nav_x2t_p1_gen: pass=True frames=252 episodes=4 move agreement 0.9762 (bar 0.92) PSNR 45.64 dB
+  summary nav_x2t_p1_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179014/stage/bundle
+  parity nav_x2t_p2_gen: pass=True frames=221 episodes=4 move agreement 0.9819 (bar 0.92) PSNR 44.86 dB
+  summary nav_x2t_p2_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179036/stage/bundle
+pass criteria:
+  PASS  SR >= 10/84                                  value 30/84
+  FAIL  AUROC(p_stop, goal < 1 m) >= 0.80            value 0.735
+  FAIL  Spearman(pred rem, goal dist) >= 0.5         value 0.182
+  FAIL  median goal distance at STOP < 3 m           value 3.16 m (n stops 61)
+  FAIL  blocked share of forwards <= 25%             value 0.295
+  FAIL  SR beats walk-8.76-m rule by >= 5 episodes   value -3 (30 vs 33)
+verdict: NEITHER PASS NOR FAIL (some criteria missed; the explicit fail rule not met)
+no-model rule (STOP at the first step with >= 8.76 m walked, success < 3.0 m), same trajectories: 33/84; model 30/84 (difference -3)
+blank-ended episodes (trace ended at the last valid step by an all-black frame; scored on the trace so far): 0 []
+reference (v5, corrected frames): 84 episodes from ['logs/nav_v5_trace/results/nav5t_t300_p0_gen/episodes.jsonl', 'logs/nav_v5_trace/results/nav5t_t300_p1_gen/episodes.jsonl', 'logs/nav_v5_trace/results/nav5t_t300_p2_gen/episodes.jsonl']
+  reference SR 25/84, walk rule 25/84, AUROC 0.749, Spearman 0.218, median d@STOP 4.91 m, blocked/fwd 0.250
+paired vs v5 on 84 episodes (model's own rule): candidate 30, reference 25; wins 15, losses 10, ties 59 (15 both succeed, 44 both fail); success difference +0.0595 (+5.0 episodes), paired bootstrap 95% interval [-0.0595, +0.1786] ([-5.0, +15.0] episodes; 10000 resamples, seed 0)
+(the paired comparison is reported beside the criteria; pass_criteria.txt sets no bar on it)

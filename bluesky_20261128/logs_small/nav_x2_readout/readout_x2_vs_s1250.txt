@@ -1,0 +1,22 @@
+== nav_v5 read-out (criteria pass_criteria.txt, sha256 9819cc90f629...; numbers from nav_v5_readout.py)
+candidate: 3 trace file(s), 84 episodes (the full 84)
+  parity nav_x2t_p0_gen: pass=True frames=230 episodes=4 move agreement 0.9609 (bar 0.92) PSNR 45.05 dB
+  summary nav_x2t_p0_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179012/stage/bundle
+  parity nav_x2t_p1_gen: pass=True frames=252 episodes=4 move agreement 0.9762 (bar 0.92) PSNR 45.64 dB
+  summary nav_x2t_p1_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179014/stage/bundle
+  parity nav_x2t_p2_gen: pass=True frames=221 episodes=4 move agreement 0.9819 (bar 0.92) PSNR 44.86 dB
+  summary nav_x2t_p2_gen: blank-ended episodes 0 []; blank frames seen 0; bundle /tmp/a15_nav_evalhab_179036/stage/bundle
+pass criteria:
+  PASS  SR >= 10/84                                  value 30/84
+  FAIL  AUROC(p_stop, goal < 1 m) >= 0.80            value 0.735
+  FAIL  Spearman(pred rem, goal dist) >= 0.5         value 0.182
+  FAIL  median goal distance at STOP < 3 m           value 3.16 m (n stops 61)
+  FAIL  blocked share of forwards <= 25%             value 0.295
+  FAIL  SR beats walk-8.76-m rule by >= 5 episodes   value -3 (30 vs 33)
+verdict: NEITHER PASS NOR FAIL (some criteria missed; the explicit fail rule not met)
+no-model rule (STOP at the first step with >= 8.76 m walked, success < 3.0 m), same trajectories: 33/84; model 30/84 (difference -3)
+blank-ended episodes (trace ended at the last valid step by an all-black frame; scored on the trace so far): 0 []
+reference (step 1250, corrected frames): 84 episodes from ['logs/nav_v5_trace/ref/s1250_v5t2_all84/episodes_union.jsonl']
+  reference SR 18/84, walk rule 18/84, AUROC 0.697, Spearman 0.027, median d@STOP 5.77 m, blocked/fwd 0.534
+paired vs step 1250 on 84 episodes (model's own rule): candidate 30, reference 18; wins 19, losses 7, ties 58 (11 both succeed, 47 both fail); success difference +0.1429 (+12.0 episodes), paired bootstrap 95% interval [+0.0238, +0.2619] ([+2.0, +22.0] episodes; 10000 resamples, seed 0)
+(the paired comparison is reported beside the criteria; pass_criteria.txt sets no bar on it)
