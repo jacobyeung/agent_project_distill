@@ -1,0 +1,30 @@
+1c1
+< # SUBMIT L3 arm v11_9d0dbf45. Run: timeout 120 ssh orchard 'bash -s' < v11_9d0dbf45_submit.sh
+---
+> # SUBMIT six-benchmark evaluation s3_v12b_c0cb4050_eval6 (Stage-3 candidate v1.2b; settings of v1.1 job 178317). Run: timeout 120 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < eval6_v12b_c0cb4050_submit.sh
+3,5c3,5
+< export RUN_ID="r0dev_v11_9d0dbf45_20261201" \
+<   GCS_BUNDLE_URI="gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v11_final/consolidated_bundle" \
+<   EXPECTED_BUNDLE_SHA256="9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad" \
+---
+> export RUN_ID="s3_v12b_c0cb4050_eval6" \
+>   GCS_BUNDLE_URI="gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v12b_cov/consolidated_bundle" \
+>   EXPECTED_BUNDLE_SHA256="c0cb4050368be98e8660fe850b6b7899e53c8f683245c8dd25ddee03ebb2970e" \
+8,9c8,9
+<   BENCHMARKS="r0_dev" \
+<   GCS_CODE_TAR="gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11_r0dev.tar.zst" \
+---
+>   BENCHMARKS="vsi5130,revsi999,vsti450,dsi,egoexo4d_2ab,dev_twins" \
+>   GCS_CODE_TAR="gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst" \
+11,13c11,13
+<   GCS_OUT_URI="gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r0dev_20261201/v11_9d0dbf45" \
+<   GCS_LIVE_LOG_URI="gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r0dev_20261201/live_logs/v11_9d0dbf45" \
+<   SBATCH_EXTRA="-J a15_r0_v11 -A mt01 -p general -q general_qos --gpus-per-node=1 -c 16 --mem=256G --time=02:00:00 --no-requeue"
+---
+>   GCS_OUT_URI="gs://cmu-gpucloud-jjyeung/spatial_v2/eval7/s3_v12b_c0cb4050_eval6" \
+>   GCS_LIVE_LOG_URI="gs://cmu-gpucloud-jjyeung/orchard_live_logs/s3_v12b_c0cb4050_eval6" \
+>   SBATCH_EXTRA="-J a15_v12b_ev6 -A mt01 -p general -q general_qos --gpus-per-node=1 -c 16 --mem=256G --time=12:00:00 --no-requeue"
+154c154
+< echo "== squeue"; squeue -u jjyeung -h -o "%i %j %P %q %T %l %b %R" | grep a15_r0_v11 || true
+---
+> echo "== squeue"; squeue -u jjyeung -h -o "%i %j %P %q %T %l %b %R" | grep a15_v12b_ev6 || true
