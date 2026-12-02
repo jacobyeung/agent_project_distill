@@ -7,7 +7,7 @@ Constraints kept: no Git, no deletion, no training job, no 4-GPU job, nothing on
 ## Question
 F0 put B1′'s language-model weights into the untrained Spatial-V2 shell and read them through the bundle path with the fusion gate, both slot gates and the vision-LoRA B at 0: 49.98 micro / 50.60 macro against 52.83 / 52.60 for the same weights read natively, paired −2.00 macro [−3.82, −0.17] (scene-clustered [−3.98, −0.09]). What differs between the two paths, which difference costs the points, can a Spatial-V2 checkpoint use the native layout with its geometry on, and what would a retrain cost?
 
-## Answer (08:15 ET; the five readings are queued, see Status)
+## Answer (readings r1–r5 in §4; outcome in §10)
 1. **The untrained shell's reading is a format failure, not a layout measurement.** It scores 11.73 micro / 12.01 macro: 1,282 of 2,169 answers are unparsed and 1,748 hit the 32-token cap. B0 native scores 44.08 / 44.39 (paired −32.38 [−34.46, −30.33]). The two were not read under the same prompt and decoding:
    - the shell: trained prompt on the bundle path (no format instruction, no `<answer>` prefill, EOS stop);
    - B0: the secondary protocol (format instruction, `<answer>` prefill, stop at `</answer>`).
@@ -25,8 +25,9 @@ F0 put B1′'s language-model weights into the untrained Spatial-V2 shell and re
    - The slot cross-attention reads every position.
    - The L8 grounder now gathers the prompt tokens by index.
    Readings r4 (v1.2b) and r5 (the half-way merge) measure whether this helps. Their language models were fine-tuned on the bundle layout, so a loss there would not rule out native-layout training.
-5. **The retraining recipe is built and held ready; nothing is submitted.** It trains Stage 3 only on the native layout from v1.2b's own Stage-2 parent: about 20 GPU-hours (4 GPUs, 6 h limit against 4 h 54 min measured). The full fix, Stage 2 and Stage 3 both native, costs about 43 GPU-hours. The slot is requested conditionally (§6).
-6. Which element costs the points, and whether the fix works without retraining, wait on readings r1–r5. Their criteria were fixed at 07:55 ET and amended at 08:05 ET after the cross-check (§4).
+5. **The retraining recipe is built** (§6): Stage 3 only on the native layout from v1.2b's own Stage-2 parent (N3, about 20 GPU-hours), or Stage 2 and Stage 3 both native (N2→N3, about 43 GPU-hours). Lane `qa_native_retrain` chose N2→N3 and queues it (`reports/design_qa_native_retrain.md`).
+6. **The layout costs the points, and the switched reader is exact** (§4 results). B1′'s own weights read with every switch on score 52.79, equivalent to their native reading (+0.19 [−0.17, +0.57]), so the full layout cost is r1 − F0 = +2.19 [+0.33, +4.02]. Placement and markers carry most of it (main effect +1.55 [+0.03, +3.07]; scene-clustered [−0.02, +3.23]); native M-RoPE adds +0.64 [−0.34, +1.60]; they do not interact (+0.05).
+7. **The fix works without retraining for QA, not for geometry use.** v1.2b read natively (r4) scores 51.97 (+2.44 [+0.80, +4.08] over its raw reading; −0.63 [−2.52, +1.24] against B1′) and the half-way merge (r5) 53.46 (+0.86 [−0.46, +2.21] against B1′); both pass the 51.60 screen. Read natively, v1.2b's slot-shuffle drop is 1.06 [−0.19, +2.30] and another room's geometry costs 0.64 [−1.61, +0.30]; the merge's slot drop is −0.35. Neither shows that the answers use the geometry, which is the Q4 path's next step.
 
 ## 1. Shell read-out (question 1)
 - **Why it failed.** `stage/b1prime/readout_b1p_r0dev.py:77` computes the exact two-sided McNemar p as `sum(comb(m, i)) / 2.0 ** m`. `2.0 ** 1025` overflows a float, so the test fails once 1,024 or more pairs are discordant; against v1.2b the shell has 952 + 73 = 1,025. The predictions, row set (2,169 unique qids equal to v1.2b's), bundle hash and zero-tool checks were all fine.
@@ -134,6 +135,29 @@ Amendment at 08:05 (cross-check blocking 5 and 6; added, not retroactive):
   - then wins against B0 and the chosen B1′ on the benchmarks.
   - r5's language model averages two checkpoints, and that must be disclosed.
 
+**Results** (`logs/f5_layout/status.txt`, `LAYOUT_RESULT` 10:58–11:38 ET and `LAYOUT_FACTORIAL` 11:37 ET; tables `logs/f5_layout/readout/r1`–`r5/`; every reading 2,169 items, 0 unparsed, 0 truncated, switches recorded in the receipts' `builder_kwargs`):
+
+| reading | placement / markers / M-RoPE | micro | macro | against | paired macro difference | McNemar |
+|---|---|---:|---:|---|---|---|
+| F0 (179122) | prefix / off / bundle | 49.98 | 50.60 | B1′ native | −2.00 [−3.82, −0.17] | — |
+| r1 (179211) | user_turn / on / native | 52.98 | 52.79 | B1′ native; F0 | +0.19 [−0.17, +0.57]; +2.19 [+0.33, +4.02] | 20/13; 260/194 |
+| r2 (179222) | user_turn / on / bundle offsets by role | 52.28 | 52.12 | B1′ native; F0 | −0.48 [−1.62, +0.67]; +1.53 [−0.25, +3.30] | 80/93; 228/182 |
+| r3 (179270) | prefix / off / native grid | 50.73 | 51.21 | B1′ native; F0 | −1.39 [−3.15, +0.35]; +0.61 [−0.86, +2.07] | 182/227; 147/133 |
+| r4 (179219) | v1.2b, user_turn / on / native | 51.97 | 51.97 | v1.2b raw; B1′ native | +2.44 [+0.80, +4.08]; −0.63 [−2.52, +1.24] | 177/151; 229/255 |
+| r5 (179283) | merge interp 0.5, user_turn / on / native | 53.93 | 53.46 | merge raw; B1′ native | +1.79 [+0.21, +3.38]; +0.86 [−0.46, +2.21] | 199/151; 148/118 |
+
+Factorial on B1′'s weights (98 scenes; item interval, then scene-clustered):
+- main effect placement + markers: +1.55 [+0.03, +3.07], [−0.02, +3.23];
+- main effect native M-RoPE: +0.64 [−0.34, +1.60], [−0.26, +1.53];
+- simple effects: placement + markers +1.53 at bundle M-RoPE and +1.58 at native M-RoPE; native M-RoPE +0.61 at the prefix and +0.67 in the user turn;
+- interaction: +0.05 [−1.72, +1.79];
+- net path residual, r1 − B1′ native: +0.19 [−0.17, +0.57], scene-clustered [−0.14, +0.52].
+
+Against the criteria:
+- **Switch right: equivalent.** r1 − B1′ native lies wholly inside ±1.0, so the switched reader reproduces the native reading; the 9B forced-token comparison is not needed.
+- **Element costs the points:** placement + markers meets "≥ +1.0 with the interval above 0" on the item interval (lower bound +0.03) and misses it on the scene-clustered one (−0.02); native M-RoPE does not meet it. Together they cost 2.19 [+0.33, +4.02].
+- **Cheapest fix:** r4 (51.97) and r5 (53.46) pass the 51.60 screen. The Q4 path's next steps: v1.2b read natively passes the gate's slot bar but its drop, 1.06 [−0.19, +2.30], does not exclude 0, and its wrong-scene control costs 0.64 [−1.61, +0.30] (`logs/v12b_native/status.txt`); the merge's slot drop is −0.35, a FAIL at the gate bar, and the merge was withdrawn (`logs/gate_v3/rulings.txt`, `SECONDARY_WITHDRAWN_RULING`). v1.2b read natively became the gate's primary candidate (`CANDIDATE_PLAN_RULING`).
+
 ## 5. Can a Spatial-V2 checkpoint run on the native layout with geometry on? (question 4)
 What each geometry path assumes about where the visual tokens sit:
 - **Frontend fusion and WholeVisMask** act on the view-major visual features before they enter the sequence (`stage2_model.py:2965-2977`): placement does not matter.
@@ -216,6 +240,8 @@ r1, B1′'s weights with every switch on: equivalent to native (interval inside 
 - If r4 or r5 reach ≥ 51.60: the cheapest fix works on R0-dev; next come a native-layout slot check (the gate's slot job body with the layout flags) and the wrong-scene control.
 - Otherwise: the conditional SLOT_REQUEST N3 (§6).
 
+**Outcome.** r1 is equivalent, so the switch is proven and r1 − F0 = +2.19 is the layout's full cost, mostly placement and markers. r4 and r5 both reach 51.60, so the cheapest fix works on R0-dev for QA, and the conditional N3 request's condition (r4 and r5 below 51.60) does not hold. The native slot checks and the wrong-scene control show no measurable geometry use in weights trained on the raw prefix and read natively. Training on the native layout is therefore the remaining route to a checkpoint above the control whose answers use its geometry; lane `qa_native_retrain` queues it as the N2→N3 chain (`reports/design_qa_native_retrain.md`).
+
 ## Status
 - 07:22 STARTED.
 - 07:24 SHELL_RESULT.
@@ -227,4 +253,5 @@ r1, B1′'s weights with every switch on: equivalent to native (interval inside 
 - 08:04 CROSSCHECK_RESULT.
 - 08:08 SLOT_REQUEST (conditional).
 - Recipe v3 built and dry-run checked.
-- **Remaining:** readings r1–r5 (start about 09:55 ET when the 4-GPU block frees; about 1 h each), then fill in the results and the verdict here, and copy this record again to `/data2/jjyeung/agent_project_data/distill_design/F5_NATIVE_LAYOUT_20261202.md`.
+- 10:58–11:38 LAYOUT_RESULT r1–r5 and LAYOUT_FACTORIAL; 11:38 DRIVER_DONE.
+- Results, criteria verdicts and outcome filled in (§4, §10) by lane `qa_native_retrain` on 2026-12-02; this record copied again to `/data2/jjyeung/agent_project_data/distill_design/F5_NATIVE_LAYOUT_20261202.md`.
