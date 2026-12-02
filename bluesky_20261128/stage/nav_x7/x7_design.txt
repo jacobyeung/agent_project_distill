@@ -1,0 +1,76 @@
+X7 DESIGN: instruction-conditional STOP pairs (the STOP analogue of X6), on top of X2 exactly
+Fixed 2026-12-02 05:16 ET (10:16Z), lane spatial_v2_v11/nav_x7_closed_loop_stop, trinity-2-18.
+Written before any X7 code exists or runs. Not revised after X3's read-out, any X5/X6 result or any probe result.
+Inputs of the table are training files only: R2R-CE train reference paths (stage/nav_explore/r2r_train/train.json.gz) and
+the stored ground-truth poses/actions of the training shards (stage/debug_nav_v4/train10pct_summary.{json,npz}); the 5
+held-out train_cal_dev scenes are dropped exactly as in X6 (998 training episodes). No unseen-environment split is read.
+
+0. WHY (from logs/nav_x7/stop_cause*.txt)
+The STOP head fires on a goal it recognises from the demonstration's own final view and route progress. Even on
+ground-truth frames it fires within the last 1 m on only 44/84 paths (v5), and with another scene's instruction on 16/84,
+so recognition depends on reading the instruction. The demonstration STOP frames show each goal from one heading (96%
+within 45 deg of the final heading); the policy's own near-goal states facing elsewhere get p_stop 0.15 vs 0.82.
+Progress cues still fire it early after detours. X7 trains the STOP head on frames whose STOP label is decided by the
+instruction alone (same frames, two instructions) and on goal views reached along other routes (other headings, other
+histories), with negatives where progress says "end of route" but the instruction says "not here".
+
+1. MATCHES (table built from training files)
+A match (A, B): training episodes of the same scene, different trajectory_id and different instruction text, such that
+A's goal node g_A (last R2R-CE reference-path node of A) equals an interior reference node b_j of B (1 <= j <= len-2), by
+the key round(x, 1) on all three coordinates (X6's node key). Validity, every count reported by the builder:
+  S1 A's ground-truth end position (last stored pose) lies within 0.5 m (3D) of g_A.
+  S2 B's ground-truth frame nearest to g_A (t*_B) lies within 0.5 m (3D) of g_A.
+  S3 B's ground-truth end lies >= 3.5 m (3D straight line, a lower bound on geodesic) from A's ground-truth end.
+"Goal of A" below = A's ground-truth end position, the point the demonstration STOP rule measures to.
+
+2. ITEM KINDS (frames of one episode E in {A, B}, given the OTHER episode's instruction; label = STOP iff the state is
+within 1 m of that instruction's goal, the trainer's stop_radius_m)
+  K1 positive under the other instruction: frames t of B with along-path(B_t, B_t*) + |B_t* - A_end| <= 1.0 m (an upper
+     bound on the geodesic distance to A's goal), given A's instruction -> STOP 1. B passes through A's goal on B's own
+     heading and history, so these are goal views from other approaches. Requires B's own demonstration STOP target at t
+     to be 0 (its remaining path > 1 m).
+  K2 negative under the other instruction at a route end: frames t of A with A's demonstration STOP target 1 (remaining
+     path <= 1 m) and |A_t - B_end| >= 3.5 m (3D), given B's instruction -> STOP 0. Progress, history and view say "end of
+     A's route"; B's instruction says not here.
+  K3 negative under the other instruction elsewhere: frames t of B with |B_t - A_end| >= 3.5 m (3D), given A's instruction
+     -> STOP 0. Blocks the shortcut "instruction does not match the history -> stop" (K1 alone would teach it).
+Every kind's item comes with its FACTUAL TWIN: the same frames and history window with E's own instruction and E's own
+demonstration targets exactly as the demonstration stream builds them (STOP, move, remaining distance, subgoal, the X2
+keyframe move weight). Within a pair the frames are identical and only the instruction differs.
+Masks on the swapped item: only the STOP BCE is trained. Move cross-entropy weight 0, remaining distance
+(rem_dist_valid = 0) and subgoal (polar_valid = 0) masked. Nothing else about the other episode enters the item.
+
+3. SHARE (the X6 schedule, reused)
+X2's micro-batch is 2 demonstration slots + 2 on-policy slots (batch 4, grad-accum 4, 4 ranks: 32 + 32 per step). On each
+rank, every 8th micro-batch (rank-staggered: exactly 2 pairs per optimizer step) has its 2 demonstration slots replaced by
+one swapped item and its twin: 1/16 + 1/16 of the demonstration slots; the 32 on-policy slots are unchanged. Kind of the
+n-th pair on rank r: cycle [K1, K2, K1, K3] at position (r + n) mod 4, so over 300 steps: 300 K1, 150 K2, 150 K3 swapped
+items and 600 twins. Within a kind: a match uniformly among matches that have frames of that kind, then a frame uniformly;
+history window by X2's rule (prob 0.5, length 1..60) from the pair's own seeded stream, shared by item and twin. The
+replaced X2 draws are skipped; every other slot holds X2's draw (recipe-matched, not bitwise: the dataset's window
+stream shifts as in X6).
+
+4. EVERYTHING ELSE = X2
+300 steps from the step-1250 bundle (weights 7bf83fe6...f0cb), v5 on-policy shards nav5_collect_s0-2 at 0.5 with their
+three DONE pins, KEYFRAME_WEIGHT=4, HISTORY_WINDOW_MAX=60, HISTORY_WINDOW_PROB=0.5, seed 17, warmup 15, 4 GPUs on
+advanced. DECISION_FRAME_WEIGHT off, CF_PAIR_EVERY off (X5's and X6's features inert). Base tree: X6's v6cf tree (it holds
+the virtual-index pair machinery and the pair schedule; with its feature off its X2 path equals v6dec's, tested by the X6
+lane). The table is shipped in the tar under manifests/ and pinned by its sha256 in the launcher.
+
+5. SUCCESS AND KILL (X7 against X2, the 84 train_cal_dev episodes, corrected evaluator, STOP-suppressed 200-step traces)
+  SUCCESS if all three: (i) X7's own rule (p_stop >= 0.5) beats the walk-8.76-m rule on X7's own trajectories by >= 5
+  episodes (the campaign's pre-registered bar); (ii) own-rule success >= 33/84 (X2 + 3); (iii) closed-loop
+  AUROC(p_stop, goal < 1 m) >= 0.80.
+  KILL if any: own-rule success <= 27/84; too-early stops >= 16 (twice X2's 8); oracle success <= 50/84 (X2 - 3).
+  Otherwise inconclusive; the mechanism read-outs decide what to try next.
+  Mechanism (instruction probe on ground-truth frames, X7 against X2's probe): ground-truth recognition (max p_stop over
+  the last 1 m >= 0.5) up by >= 8 of 84 episodes; own-minus-swap near-1 m AUROC gap up by >= 0.05.
+  Shortcut check: with another scene's instruction, the share of p_stop >= 0.5 on ground-truth frames more than 5 m from
+  the end stays <= 0.02 (X2-era bundles: about 0.002); a rise means the head learned "mismatch -> stop".
+  Also reported: the stop_ceiling.py LOSO table on X7's trace, model minus walk rule, the failure taxonomy.
+
+6. WHAT X3's READ-OUT ADDS (it lands about 06:20 ET; the design above does not change with it)
+X3 = X2's recipe on DART data, whose 6,616 STOP states view each goal from many headings (39% > 90 deg off the final
+heading). If X3 meets the stop bars (model minus walk >= +5, AUROC >= 0.80), multi-view goal data fix stopping and X4
+(v5 + DART, held for the user) should run before X7. If X3 misses them, multi-view data alone do not fix recognition and
+X7's instruction contrast ranks first.

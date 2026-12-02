@@ -223,3 +223,37 @@ Everything else is fixed: `S2=1aaaf5c3…`, smoke sha `66570306…`, code tars, 
 - `stage/b1prime/r0dev_hi_poll.sh`
 - two `R0DEV_RESULT` lines appended to `logs/b1prime/accept_status.txt`
 - this receipt
+
+## 10. 2026-12-02 05:15–05:25 EST: B1′-hi accepted, its R0-dev readings queued (lane `spatial_v2_v11/b1prime_hi_accept_r0dev`, `trinity-2-18`)
+Section 8 steps 1 to 9 were run; steps 10 and 11 run in a detached finisher. This lane submitted only `179131` (and, through its retry loop, the secondary reading) and acted on no other job.
+
+**Acceptance of the B1′-hi export (job `178987`, LM LR 1e-5).** Every check passed: `<ET> EXPORT_OK_HI 265c5fd8…` in `logs/b1prime/accept_status.txt`.
+
+| check | required | observed |
+|---|---|---|
+| job state | COMPLETED 0:0 | `178987|COMPLETED|0:0|03:30:55` (watchdog `WATCH_EXIT state=COMPLETED` 05:16:10; batch MaxRSS 157,479,464K) |
+| learning rate | 1e-5 both phases | `B1PRIME_PHASE_START phase=1 steps=1000 lr=1e-05 warmup=50`, `phase=2 … lr=1e-05 warmup=30` |
+| end marker | `B1PRIME_DONE ok=True` | `B1PRIME_DONE ok=True reload_ok=True upload_ok=True mode=full export_sha256=265c5fd8…` (log line 317), then `B1PRIME_TRAIN_END job=full rc=0` |
+| reload identity | = generator's `2ecaebab…` | `B1PRIME_RELOAD tensors_checked=760 maxdiff=0.0 identity=2ecaebab…8d95b` (line 308): unchanged, so the generator ran with the same identity |
+| export tar | sidecar exists, equals log, differs from LR 2e-6 | `B1PRIME_EXPORT_TAR sha256=265c5fd81c24b0c9dc6fc992c155d44a00330064d54945aa24c8466ab61a2f9f bytes=18819809280`; `full_lr1e-5/b1prime_hf.tar.sha256` equals it; GCS tar 18,819,809,280 bytes; ≠ `1aaaf5c3…` |
+
+**Run, beside the LR 2e-6 arm.**
+
+| | LR 2e-6 (`178638`) | LR 1e-5 (`178987`) |
+|---|---|---|
+| elapsed | 03:42:27 | 03:30:55 |
+| step time: step 1 / end of phase 1 / end of phase 2 | 8.90 / 6.17 / 8.67 s | 8.23 / 6.02 / 8.04 s |
+| s per pass, last 10 steps | 2.13 | 2.05 |
+| loss: step 1 / end of phase 1 / end of phase 2 | 3.79 / 0.2195 / 0.1253 | 3.79 / 0.2904 / 0.1771 |
+| phase-1 checkpoint sha | `2216b02a…` | `ca5fdc6c…` |
+| peak VRAM | 45.27 GiB | 45.27 GiB |
+
+**Scripts.** `stage/b1prime/eval_b1p/scripts_v3_hi/` (generator unchanged, `--hf-identity 2ecaebab…`, `--export-sha lr2e-6=1aaaf5c3… lr1e-5=265c5fd8…`). MANIFEST: helper `a2c7a99c…`, both export pins filled. `r0dev_lr2e-6_primary_submit.sh` is identical to `scripts_v3`'s; the two lr1e-5 R0-dev submit scripts differ from `scripts_v3`'s only in `B1P_EXPORT_SHA256`. Job names `a15_b1pe_r0hp` / `a15_b1pe_r0hs`; output prefixes `…/eval/r0dev_lr1e-5_{primary,secondary}/` were empty. Dry runs: `DRYRUN_CHECK PASS r0dev_lr1e-5_primary` and `…_secondary`, each `unfilled pins: [none]` (`scripts_v3_hi/r0dev_lr1e-5_*_dry.out`). Poller `stage/b1prime/r0dev_hi_poll.sh` sha `99ef9d94…`, `bash -n` clean.
+
+**Submission (general partition).** The count was 4 at 05:16, so the retry loop `stage/b1prime/r0dev_hi_queue.sh` (pid 3914173, status `logs/b1prime/r0dev_hi_queue_status.txt`) submitted primary at once: **`179131`**, PENDING `QOSMaxJobsPerUserLimit`. The count is then 5, so secondary waits; the loop tries once every 5 min, checks first that no job named `a15_b1pe_r0hs` exists since 2026-12-02, writes `R0DEV_SUBMITTED hi-secondary <jobid>` to the status file, and then starts the poller detached (`R0DEV_HI_POLLER_STARTED` line; status `logs/b1prime/r0dev_hi_watch_status.txt`).
+
+**Finisher.** `stage/b1prime/r0dev_hi_finish.sh` (pid 3915920, status `logs/b1prime/r0dev_hi_finish_status.txt`) waits for the poller's `POLL_EXIT`, requires `COMPLETED 0:0` for both, fetches the receipt, tables, receipt tar and live log of each into `logs/b1prime/r0dev_readout_hi/<protocol>/`, checks them with `stage/b1prime/r0dev_hi_finish_check.py` (2169 rows and qids; identity `2ecaebab…`; `hf_model_id B1prime/b1prime_v1_lr1e-5`; item set `c281b3d6…`; manifest `11b531c8…`; protocol fields; 0 tool calls; 0 error rows; `B1P_STAGE_OK … sha256=265c5fd8…` in the live log), runs the read-out command of section 8 step 10 into `…/readout_four_readings.md`, checks that every reference reproduces, and appends `R0DEV_RESULT hi-<protocol> micro= macro=` and `PAIR_CHOSEN <arm> <protocol> micro=` to `logs/b1prime/accept_status.txt`. Choice: highest micro among the four readings, computed at full precision from the prediction files; an exact tie goes to LR 2e-6, then primary (rule §3.2). A failed job or check yields `R0DEV_FAILED` / `R0DEV_CHECK_FAIL` and no pair; the finisher submits nothing, and an infrastructure rerun is the orchestrator's call.
+
+**Holdout pin.** Filled copies `stage/r1dev/eval_v2/b1p_lr1e-5_{primary,secondary}_filled_{dry,submit}.sh` differ from the originals only in `B1P_EXPORT_SHA256=265c5fd8…`. Both dry runs print `DRYRUN_CHECK PASS r1dev_lr1e-5_<protocol>` and `unfilled pins: [none]` (`…_filled_dry.out`; `sbatch --test-only` returns `QOSMaxSubmitJobPerUserLimit`, the current per-user limit). Nothing was submitted: only the chosen pair is read on the holdout, and the orchestrator submits it.
+
+**Timing risk.** Both readings queue behind navigation jobs on `general` (one running job per user). Once each starts, primary needs about 1 h and secondary about 1.4 h, run one after the other, so the pair cannot be chosen before about 2.5 h after the general slot frees.
