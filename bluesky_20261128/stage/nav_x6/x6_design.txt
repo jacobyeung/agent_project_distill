@@ -1,0 +1,86 @@
+X6 DESIGN: counterfactual-instruction labels at decision points (receipt_nav_x4_and_instruction_probe.md section C, rank 1)
+Fixed 2026-12-02 03:40 ET (08:40Z), lane spatial_v2_v11/nav_x6_counterfactual_instruction, trinity-2-18.
+Written before any code ran on any result. No X2, X3, X5 or probe read-out was opened to write it, and it is not revised
+after them. Inputs are training files only: R2R-CE train reference paths (stage/nav_explore/r2r_train/train.json.gz), the
+stored ground-truth poses and actions of the training shards (stage/debug_nav_v4/train10pct_summary.{json,npz}), and the
+decision rule of stage/nav_x4/c_decision/make_decision_frames.py (table sha256 8f3b3cb1...6d2). No held-out
+(train_cal_dev) scene and no unseen-environment split is read.
+
+1. FRAMES
+A decision node of training episode e is an interior reference-path node b (arrival node a, next node c) such that another
+training trajectory also runs a -> b and leaves b to a next node c' != c (the table's strict "same arrival edge" rule).
+Let t_b be e's ground-truth frame nearest b (the table requires it to be within 1.5 m of b).
+Counterfactual frames of that node: t in {t_b, t_b+1, t_b+2} that are in the decision-frame table (demonstrated move,
+not STOP) and lie within 1.5 m of b. Frames BEFORE the node: none (0). Before the closest approach, e and the partner are
+still on the shared arrival edge a -> b, so both instructions call for the same move (toward b) and a label "toward c'"
+would be wrong there. From t_b on, the shared edge has ended: the frame history (frames <= t) is the same whichever
+instruction is given, and the two routes continue to different nodes, so only the instruction can tell the move.
+Same-start pairs (the table's second rule): the node is the shared start pose and c' is the partner's first next node;
+frames 0, 1, 2 of e. At frame 0 the history is one frame, identical for both instructions.
+
+2. PARTNER
+Candidates for (e, b): training episodes p of the same scene (the edge key includes the scene) whose reference path runs
+a -> b -> c' with c' != c and whose trajectory differs from e's. Partners come from the same 998 training episodes; a
+partner is never a paraphrase of e's own route (different trajectory and different next node), never another scene.
+A candidate is valid for a frame when every check of section 3 passes. When a frame has several valid partners, each
+draw picks one uniformly at random (seeded sampler stream), so every valid partner instruction is used over the run and a
+node with many partners is drawn no more often than a node with one (frames are drawn uniformly, then a partner).
+
+3. LABEL RULE AND GEOMETRIC VALIDITY CHECK
+Label: yaw = ego direction of c' from e's stored pose at frame t (positions[t], headings[t]; positive = left, the shards'
+aux_polar convention, nav_dataset.world_delta_to_ego); label = TURN_LEFT if yaw > 15 deg, TURN_RIGHT if yaw < -15 deg,
+else FORWARD. This is exactly the instruction probe's implied_move (navx_instrprobe_metrics.py, TURN_DEG = 15), so the
+training label and the probe's "move toward the partner's branch" are the same function.
+Checks, per candidate item (e, t, p); an item that fails any is rejected, and the build reports each count:
+  G1 rule check on the factual route: the same rule toward e's OWN next node c reproduces e's demonstrated move at t
+     (catches a wrong pose, an off-by-one frame, a flipped yaw sign or a wrong node order, item by item);
+  G2 contrast: the partner label differs from e's demonstrated move at t (otherwise the instruction does not decide it);
+  G3 separation: the directions of c and c' from the frame's pose differ by >= 20 deg (the probe's branch separation);
+  G4 distances: the frame lies <= 1.5 m from b, and c' lies >= 1.0 m from the frame (its direction is defined);
+  G5 the labelled move heads toward c' under the motion model verified on the ground-truth data (turn = 15 deg heading
+     change, sign checked on every demonstrated turn; forward = 0.25 m along the heading): after a turn the angle to c'
+     shrinks; after a forward step the distance to c' shrinks and c' stays within +-15 deg;
+  G6 node order: a, b, c' are consecutive in that order in p's reference path, and a, b, c in e's.
+Global stop rule: if the rule toward e's own next node reproduces e's demonstrated move on fewer than 60% of the candidate
+frames, or a demonstrated turn changes the heading with the wrong sign, the conventions are wrong; no job is submitted.
+At training time the dataset re-derives every label from the episode file it trains on (pose at t, demonstrated action at
+t) and refuses the table on any mismatch.
+
+4. MASKED TARGETS
+On a counterfactual item only the move cross-entropy is trained. STOP (new per-item stop_valid = 0 in a masked mean, the
+same convention as the subgoal and remaining-distance masks), remaining distance (rem_dist_valid = 0) and subgoal
+(polar_valid = 0) are masked. Nothing else about the partner (goal, distance, path) enters the item.
+
+5. SHARE OF THE DEMONSTRATION STREAM, AND THE FACTUAL TWIN
+X2's micro-batch is 2 demonstration slots + 2 on-policy slots (batch 4, grad-accum 4, 4 ranks: 32 + 32 per step).
+On each rank, every 8th micro-batch (rank-staggered, so every optimizer step holds exactly 2) has its 2 demonstration
+slots replaced by one counterfactual item and its factual twin. Counterfactual items: 1 in 16 demonstration slots
+(section C's suggestion); twins: another 1 in 16; demonstrations proper: 28 of 32 demonstration slots per step; the 32
+on-policy slots per step are unchanged. The replaced demonstration draws are skipped, so every other slot holds exactly
+X2's draw (same quota stream, same on-policy draws, same shuffle).
+Expected in 300 steps: 600 counterfactual items and 600 twins (2 + 2 per step; the sampler is built for steps + 2).
+Why 1 in 16: decision frames are 5.0% of demonstration frames (2,899 of 57,909), so the counterfactual signal arrives
+about as often as the decision frames themselves; a larger share would take more than 1/8 of the demonstration draws
+from walking and stopping in a 300-step fine-tune whose closed-loop success must stay within -3 of X2's, and a smaller
+one (1 in 32) would give only 300 items, too few to move a decision-point gap of 0.11-0.15 to 0.20 in 300 steps.
+Factual twin: yes. Each counterfactual item has its factual twin in the same micro-batch: the same frame of e, the same
+history window (one window draw per pair, X2's rule: probability 0.5, length uniform in 1..60), e's own instruction and
+e's own targets (move, STOP, remaining distance and subgoal, as the demonstration stream gives them). Both carry move-loss
+weight 4 (= KEYFRAME_WEIGHT, X2's weight on demonstration frames where the move changes). Within a pair the inputs differ
+only in the instruction and the move labels differ, so an instruction-blind policy pays at least ln 2 per pair item, and
+without the twin the frame would mostly be seen with the partner's label, which the policy could fit by remembering
+the frame instead of reading the instruction.
+
+6. EVERYTHING ELSE EQUALS X2 (logs/nav_explore/bA_v6op/)
+300 steps from the step-1250 bundle (weights sha256 7bf83fe6...), v5 on-policy shards at batch fraction 0.5,
+KEYFRAME_WEIGHT=4, HISTORY_WINDOW_MAX=60, HISTORY_WINDOW_PROB=0.5, seed 17, warmup 15, NAV_RECIPE=v4, 4 GPUs, advanced.
+Code: code_v6dec (X5's tree: X2's v6d path plus the X4/X5 additions, each off by default and tested equal to v6d on
+X2's path) plus the counterfactual items, off by default. DECISION_FRAME_WEIGHT is off (1), so X6 against X2 isolates
+the counterfactual items and X6 against X5 compares the two instruction-use changes. Other differences from X2: the code
+tar, --hold, the time limit, the on-policy DONE.json pins (a check only, as X5) and the pinned counterfactual table.
+Recipe-matched, not bitwise paired: the history-window stream of later demonstration items shifts because the replaced
+demonstration items are never read (as in X4).
+
+7. SUCCESS AND KILL (section C rank 1, copied unchanged)
+success is dpref > 0 on at least 0.70 of train_cal_dev decision points or subgoal toward the partner at least 0.70, and
+P(own | own) - P(own | swapped) at least 0.20; kill is both at most 0.55; closed-loop oracle success within -3 of X2's.

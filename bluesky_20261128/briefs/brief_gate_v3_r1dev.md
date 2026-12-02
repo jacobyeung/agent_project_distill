@@ -1,0 +1,45 @@
+# Lane: `spatial_v2_v11/gate_v3_r1dev` — fix the sealing gate for any new Spatial-V2 recipe on the fresh holdout R1-dev, before any model is read on it
+
+Workspace: `/scratch/jjyeung/orch_home_distill/bluesky_20261128/` (relative paths resolve here). You run on `trinity-2-18`. Record times with `TZ=America/New_York date`.
+
+## Why
+
+The campaign's question-answering claim is that one Spatial-V2 checkpoint beats the plain backbone B0, a naive spatial-QA fine-tune B1, and the matched control B1′ (the plain backbone trained on the same rows). Last night's candidate v1.2b passed 16 of 17 checks of gate v2.1 on the development set R0-dev and then lost to the matched control on the same set by three macro points, like with like (`reports/receipt_b1prime_full_accept_r0dev.md`). Gate v2.1 could not see that: it compares a candidate with the earlier checkpoint v1.1 and with B0, and the control did not exist when it was written.
+
+Two things have changed, and the gate must change with them before the next candidate exists:
+1. **The holdout.** R0-dev is spent (five arms read, two per-item diagnoses) and is now a development set only. The gate moves to R1-dev, declared at 04:05 ET today: 10,446 questions on 58 ScanNet++ rooms, same generator, families and evaluator as R0-dev (`stage/r1dev/DECLARATION.md`, `stage/r1dev/PLAN.md`, `stage/r1dev/set/stats.json`, `reports/receipt_r1dev_fresh_holdout.md`). Its answer mix differs from R0-dev's (counting is 56% "multiple" against 25%; relative distance is 46% "farthest" against 33%), its questions cluster in 58 rooms (median 194 per room), and room size has only 58 questions.
+2. **The bar.** A candidate that does not at least match the matched control cannot carry the claim, whatever it gains over v1.1.
+
+No model has been read on R1-dev. That is the moment to fix a gate: once the first reading exists, every threshold is suspect. A fix for the recipe may start training this morning and finish about five hours later; the gate must be frozen before that candidate is read.
+
+## Read first
+The v2.1 gate and its history: `/data2/jjyeung/agent_project_data/distill_design/DESIGN_S3_REDO_V2_1_GATE_ADDENDUM_20261201.md` and `DESIGN_S3_REDO_V2_20261201.md` (exact paths; no directory scans on `/data2`); the tooling `stage/gate_v2/` (`gate_readout_v2_1.py`, `gate_verdict_v2_1.sh`, `geom_compare_v2_1.py`, `slot_compare.py`, `test_v2_1_units.py`, `run_v2_1_reference_tests.sh`); the verdict it produced `logs/gate_v2/verdict_v2_1_v12b_c0cb4050/20261202T014741Z/verdict.md` and `reports/receipt_s3_v12b_gate.md`; yesterday's diagnosis of the one failed habit check, `reports/diag_v12b_counting_habit.md` (the band was missed by 4 items; an exact counter of the frames actually shown would itself sit near the band's edge, because the evaluation shows 16 of 32 frames); the matched control's rule `stage/b1prime/COMPARISON_RULE.md`; the current diagnosis's status lines `logs/diag_v12b_b1p/status.txt` (aggregate statements only).
+
+## What to produce
+
+1. **`stage/gate_v3/GATE_V3.md`, the gate, every threshold justified from ground truth, design reasoning and R0-dev's aggregate variance figures, never from a model's R1-dev output.** It must settle at least:
+   - **The comparison with the matched control.** The statistic (paired macro and micro difference on R1-dev between the candidate and the B1′ reading chosen by the comparison rule), the interval method (questions within a room are not independent: use a bootstrap that resamples rooms, and say what half-width to expect), and three pre-stated outcomes with the claim each supports: the candidate beats the control (the strong claim, "the geometry stages improve question answering"); the candidate matches it within a non-inferiority margin you fix and justify (the weaker claim, "adding geometry and action costs no question-answering accuracy"); the candidate trails it (no seal). State which protocol pair is compared (like with like) and what happens when the chosen B1′ pair is the cross-protocol one.
+   - **The comparisons kept from v2.1**: gain over v1.1 and over B0, the per-family floors, the geometry check and the slot check. Say for each whether its threshold carries over unchanged, and re-derive the family floors' allowances for R1-dev's family sizes (room size has 58 questions: decide whether it can carry a floor at all, and say why).
+   - **Habit checks.** Recompute every band from R1-dev's own ground-truth distributions by v2.1's rule. Then answer the question yesterday's failure raised: should a band be centred on gold, or on what a perfect reader of the 16 shown frames would answer? Decide before any reading, with the reason, and apply the same decision to every habit check.
+   - **Rules of use**: each arm read once per protocol; at most two attempts per check for infrastructure failures; a valid FAIL stands; the outcomes (seal with the strong claim, seal with the weak claim, do not seal and diagnose, pending) and what each lets the orchestrator do next (benchmarks, LIBERO fine-tune). No automatic retraining on a FAIL.
+2. **The verdict tool for R1-dev**: copies of the v2.1 tooling under new names in `stage/gate_v3/` that read R1-dev predictions and print the verdict, with the room-level bootstrap. Prove it on predictions that are not model output: constructed files (gold answers; gold with a known fraction flipped; a constant answer per family; one family degraded), whose scores and check outcomes you can compute by hand and assert in a unit test. Run the v2.1 reference tests' analogue. Per-item ground truth of R1-dev may be loaded by the tool and by these constructed tests, and by nothing else.
+3. **The reference readings the gate needs and their order**, as a list for the orchestrator: which arms must be read on R1-dev before a candidate's verdict can be printed (B0, v1.1, v1.2b, the chosen B1′ pair), which evaluation scripts in `stage/r1dev/eval_v2/` do it, and the GPU-hours each takes (the holdout lane's receipt has them).
+4. **Freeze.** `GATE_V3.md` time-stamped, its sha256 written to `logs/gate_v3/status.txt` as `GATE_FIXED <sha256>`, a copy at `/data2/jjyeung/agent_project_data/distill_design/GATE_V3_R1DEV_20261202.md` (plain `cp`) and one line appended to that directory's `INDEX.md` in the style of the existing lines. After `GATE_FIXED` nothing in the gate changes without the orchestrator's ruling.
+
+## Cross-check
+Before freezing: a hostile read by another model family, Codex `gpt-6.2-astra`, high effort, read-only sandbox, wrapped with `lanemsg register spatial_v2_v11/gate_v3_codex` and `lanemsg run … -- codex …` (`stage/gate_v2/codex_read/` holds a working invocation). Questions: can this gate fail a healthy checkpoint (v2 did, on its own reference models, before the v2.1 amendment); can it seal a checkpoint that is "the control plus dead weight"; is any threshold derivable only with knowledge of a model's output; is the room-level interval honest. Fix what it confirms; record what you reject and why. Do not let a slow cross-check delay `GATE_FIXED` past 08:30 ET: freeze, and record the open objections as amendments for the orchestrator to rule on.
+
+## Limits
+- You read no model's predictions on R1-dev (none exist; if some appear while you work, do not open them) and nothing from any benchmark. You read nothing under `stage/diag_v12b/` or `stage/diag_v12b_b1p/`. R0-dev enters only as the aggregate figures already printed in the verdict and receipts.
+- You submit no job of any kind and you hold, release, cancel or change no job (`174491` and `174492` are never touched).
+- No Git. No deletions of any kind, by you or by scripts you run. Write any file whose text contains deletion command words with the Write tool, not a shell heredoc. No edits to existing workspace files and none under `/scratch/jjyeung/repo_distill_push`; new files under `stage/gate_v3/`, `logs/gate_v3/` and `reports/`.
+- GCS only through `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh` (reads of the small R1-dev manifest files only). If the permission classifier refuses a command, do not try another route: record the exact command and carry on.
+
+## Status file (the orchestrator watches it; one line per event, ET time first)
+`logs/gate_v3/status.txt`. Keywords at the start of the text after the time: `STARTED`, `DRAFT <one line>`, `GATE_FIXED <sha256>`, `BLOCKED <reason>`.
+
+## Deliverable
+`reports/receipt_gate_v3_r1dev.md`: the gate in one table (check, statistic, threshold, why), the three outcomes against the matched control and the claim each supports, the habit-band decision and its reason, the tool's tests, the reference readings needed, the cross-check's objections and your answers.
+
+## Report (at most 20 lines)
+The gate in brief; the non-inferiority margin and the expected half-width of the room-level interval; what you decided about habit bands and why; what a candidate must be read against and the GPU-hours that costs; the cross-check's main objection and your answer; the freeze time and hash.
