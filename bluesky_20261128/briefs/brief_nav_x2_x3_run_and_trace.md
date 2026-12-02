@@ -1,0 +1,37 @@
+# Lane: `spatial_v2_v11/nav_x2_x3_run_and_trace` — run the two prepared navigation fine-tunes tonight, trace both, read them out against tonight's on-policy result
+
+Workspace: `/scratch/jjyeung/orch_home_distill/bluesky_20261128/` (relative paths resolve here). You run on `trinity-2-18`. Record times with `TZ=America/New_York date`.
+
+## Why
+
+The campaign needs a closed-loop navigation result on R2R-CE, and the user's instruction is to keep exploring navigation. Tonight's first test of a fix came back an hour ago (`reports/receipt_nav_v5_t300_trace.md`; read it first): a 300-step fine-tune on on-policy data (v5) raised success on the 84 held-out training-scene episodes from 18 to 25 and oracle success from 37 to 57, and halved the share of forward steps that are blocked (53% to 25%). So on-policy data fixes getting stuck. It did not fix stopping: the model's own stop rule scores exactly what the no-model rule "walk 8.76 m, then stop" scores on the same trajectories (25 against 25), stop AUROC is 0.749, and the stop probability still tracks distance walked. It did not touch instruction following either.
+
+Two fine-tunes that target stopping were built ahead this afternoon and passed their dry runs at 17:02 ET (`reports/receipt_nav_explore_followup.md` from line 82; `reports/nav_exploration_plan.md` sections 2 and 9):
+- **X2** (`logs/nav_explore/bA_v6op/submit.sh`): the same on-policy data as v5, plus two training changes meant to take distance walked away from the stop head and to weight decision frames: a random history window (`HISTORY_WINDOW_MAX=60`, `HISTORY_WINDOW_PROB=0.5`) and `KEYFRAME_WEIGHT=4`. Against v5 it isolates those two changes.
+- **X3** (`logs/nav_explore/bA_v6dartt/submit.sh`): the same two changes, with recovery data collected without the policy in the loop (29% of its states are stop targets, against 2% in the on-policy data) in place of the on-policy data. Against X2 it isolates the data source.
+
+Both are 300 steps from the step-1250 bundle on 4 GPUs, about an hour each at tonight's rate (v5 ran 9.18 s per step). Their read-outs decide what the next recipe contains, and a combined arm is being built by another lane in the meantime.
+
+## What is fixed before the runs (do not change after seeing a result)
+The same 84 episodes, the same evaluator build and parity rule, the same criteria file `logs/nav_v5/pass_criteria.txt`, the same reference `logs/nav_v5_trace/ref/s1250_v5t2_all84`. For each arm report the same table as the v5 receipt, with three columns beside it: step 1250, v5, and the no-model walk rule on that arm's own trajectories. The questions each arm answers, stated now:
+- **Stopping fixed?** success minus the walk rule at least +5 episodes; stop AUROC at least 0.80; median distance to goal at STOP under 3 m; rank correlation between predicted remaining distance and true goal distance at least 0.5.
+- **Reaching kept?** oracle success at least 50 of 84 and blocked share at most 30% (v5: 57 and 25%). X3 has no on-policy data, so a fall back toward step 1250's 37 and 53% there is expected and is itself the finding that the combined arm needs both sources.
+
+## What to do
+1. **Submit both fine-tunes now**, X2 first, with the command the follow-up receipt gives (`timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < logs/nav_explore/<dir>/submit.sh`; never the older `bA_v6dart*` directories other than `bA_v6dartt`). Before each: read the script; confirm its last `--time` flag covers 300 steps at 12 s per step plus staging and export with an hour to spare; confirm its output prefix is empty; run its self-checking dry run again (the queue has changed since 17:02). They are 4-GPU jobs on `advanced`: one such job runs at a time per user, so they will pend behind `178638` (running, ends about 23:30 ET) and `178871` (a short job, pending) and start by themselves. If a script submits held, release your own two jobs. Write one line per event to `logs/nav_explore/x23_status.txt`: `SUBMITTED x2=<id>`, `SUBMITTED x3=<id>`, `JOB_RUNNING <arm> <id>`, `TRAIN_COMPLETE <arm>`, `TRACES_SUBMITTED <arm> <ids>`, `READOUT <arm> <one-line result>`, `BLOCKED <reason>`. The orchestrator watches that file; the `JOB_RUNNING` line of the SECOND of your two jobs to start is its signal to release a 20-hour job behind you, so write it promptly.
+2. **Death watch on each** from submission onward (detached, `setsid nohup`, status files under `logs/nav_explore/`, last line `WATCH_EXIT`), as `logs/nav_v5/t300_watch.sh` did for v5: job state, latest step and step time, tracebacks, projected end against the limit.
+3. **Trace each when it writes `TRAIN_COMPLETE`**: the v5 lane's runbook and scripts (`stage/nav_v5_trace/RUNBOOK.md`, `gate.sh`, `go.sh`, `watch_t300.sh`, `readout_v5t.py`, `paired_outcomes_t300.py`) are the pattern; make copies under new names for the two new bundles and new GCS output prefixes rather than editing them. Three 1-GPU jobs per arm on `general`, about 27 minutes each. Count our jobs on `general` before each submission (limit five submitted, one running); other lanes' evaluation jobs (`a15_r0_*`, names beginning `a15_e`, `a15_lb3p_*`) may be there and yours simply queue. Tonight two trace jobs failed because a node's `/tmp` was full (ENOSPC, and the launcher's 90 GiB free-space check); resubmit such a job once.
+4. **Read out** each arm as fixed above, plus the paired outcome counts against v5 and against step 1250 (episodes changed in each direction, with an interval).
+
+## Limits
+- You submit the two fine-tunes and their six trace jobs, nothing else. You never hold, release, cancel or change a job you did not submit (`178638`, `178871`, `178873`, `178246`, `178327` and any `a15_lbft_*` job belong to others; `174491` and `174492` are never touched). If a fine-tune fails, do not resubmit it: diagnose from its logs, write `BLOCKED` with the cause and what a resubmission needs, carry on with the other arm, and report.
+- If the permission classifier refuses an `ssh orchard` command, do not try another route and do not ask anyone to run it: write `BLOCKED classifier` with the exact command and hand back.
+- Nothing is measured, chosen or tuned on unseen-environment data.
+- `ssh -o BatchMode=yes -o ConnectTimeout=45` under `timeout 90`; plain `ssh orchard`, at most 2 sessions, one poll a minute. GCS only through `/scratch/jjyeung/gcloud_local/gcloud_orchard.sh`; no weight downloads to Trinity.
+- No Git. No deletions of any kind, by you or by scripts you run. Write any file whose text contains deletion command words with the Write tool, not a shell heredoc. No edits to existing workspace files or under `/scratch/jjyeung/repo_distill_push`; new files under `logs/nav_explore/`, `logs/nav_v5_trace/` (new names), `stage/nav_v5_trace/` (new names) and `reports/`.
+
+## Deliverables
+`reports/receipt_nav_x2_x3_trace.md`: for each arm the fine-tune's outcome (state, steps, step time, losses, bundle sha256), the trace jobs, the read-out table with the three comparison columns, the paired counts, and the answers to the two fixed questions; then one paragraph on what the pair says a combined recipe needs.
+
+## Report (at most 20 lines)
+Each arm: finished or not, the table in brief beside step 1250, v5 and the walk rule, and the answers to "stopping fixed?" and "reaching kept?"; what the X2-against-v5 and X3-against-X2 contrasts show; anything that did not run as planned.

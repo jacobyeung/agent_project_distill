@@ -56,3 +56,7 @@ Lane `spatial_v2_v11/libero_ft_harden_and_matched_arms`, trinity-2-18, started 2
 | 3 MINOR: 8k changes the LR trajectory and data seen (512k vs 640k samples) | agrees with section A; length only |
 | 4 MAJOR (agrees): declining resume is justified; suggests a deadline-triggered early export as a hedge | not built (orchestrator ruled no mid-run export hedge) |
 | 7 MINOR: m544 assembly fails closed; possible /tmp shortfall (tar + extracted copy, launcher wants 300 GiB free) | kept as risk: Orchard community nodes report about 5.5 TB free on /tmp (earlier lane); 178873's watchdog would show the FATAL |
+
+## E update (22:35 EST)
+- At 22:30 the feeder (pid 3119185) stopped closed without submitting: its gate probe did not pass the predecessor that the new pass-identity check requires (my fix-up defect; the fake-submitter test ignored arguments). Fixed in `feeder_general.sh` (the gate call now names the predecessor); restarted 22:32 EST, pid 3209707. First probe 22:34 EST: `GATE_CLOSED` (priority job `a15_nav5t_t300_p2_gen` 178938 on `general`); it re-probes every 5 min. 178833 and 178835 untouched, still pending on `preempt`.
+- 23:08 EST: rule E open (no job of ours on `general`); the feeder cancelled the still-pending preempt copy 178833 (sacct `CANCELLED|00:00:00`) and submitted (B0,7,+Cam) attempt 3 as **178973** on `general` after its dry run PASS; watchdog pid 3245023, `logs/libero_3pass/watch_b0_s7_plus_a3_178973.txt`. 178835 (B1,7,+Cam) stays pending on `preempt` until its turn.

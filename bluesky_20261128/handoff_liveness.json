@@ -1,15 +1,15 @@
 {
- "written_utc": "2026-12-02T03:19Z",
- "written_et": "2026-12-01 22:20 EST",
+ "written_utc": "2026-12-02T05:10Z",
+ "written_et": "2026-12-02 00:10 EST",
  "role": "distill_orch (Spatial-V2 v1.1 single-checkpoint distillation + VLA orchestrator; Claude Code session in /scratch/jjyeung/orch_home_distill on trinity-2-18; peer of the CVPR main orchestrator, not its lane)",
- "checkpoint_kind": "Mid-session checkpoint (Checkpoint #77). The session stays alive. The chain actions listed under next_actions are decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). The user decisions under open_user_decisions have defaults that apply unless the author says otherwise.",
+ "checkpoint_kind": "Mid-session checkpoint (Checkpoint #78). The session stays alive. The chain actions listed under next_actions are decided and continue without the author (USER 2026-11-30: 'Please don't wait for me to use Orchard'). The user decisions under open_user_decisions have defaults that apply unless the author says otherwise.",
  "intent": "ONE single-checkpoint, end-to-end Spatial-V2 (Qwen3.5-9B backbone, no external perception at inference) that beats plain Qwen3.5-9B (B0/N0) and the naive spatial-QA fine-tune m544 (B1/N1) on six zero-tool spatial QA benchmarks, LIBERO-Spatial + LIBERO-Plus +Cam, and R2R-CE val_unseen closed-loop navigation. The first sealed checkpoint v1.1 missed the QA goal (results_banked_today); a redone Stage-2 and Stage-3 replaces it, and every fine-tune waits for the redone, sealed checkpoint.",
  "head": {
-  "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #76 e43fd46; Checkpoint #77 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
+  "repo_distill_push": "/scratch/jjyeung/repo_distill_push, branch spatial-v2, parent commit Checkpoint #77 079fce9; Checkpoint #78 = the commit that ships this manifest; remote git@github.com:jacobyeung/agent_project_distill.git. Sole Git owner: distill_orch.",
   "workspace": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/ (briefs, reports, logs, stage, watch)",
   "findings_ledger": "/data2/jjyeung/agent_project_data/distill_design/SPATIAL_V2_FINDINGS_AND_WINNERS.md",
   "prior_handoff_doc": "/data2/jjyeung/agent_project_data/distillation_orchestrator_20260918/HANDOFF_DISTILL_ORCH_20261130_1521EST.md (its GCS asset list and campaign order still hold; its 'zero running workers' state does not)",
-  "state": "Commit pending as #77 (mid-session handoff at 22:20 EST). Gate v2.1 on the Stage-3 redo candidate v1.2b (c0cb4050) returned outcome 3, DO NOT SEAL, on one habit check missed by 4 items; the diagnosis rules out a retrain; the user decides between hold (default) and override. The 4-GPU slot runs work that does not depend on the seal."
+  "state": "Commit pending as #78. v1.2b (c0cb4050) is not sealed (gate outcome 3; the user decides hold or override; hold in force). The matched control B1' exported and is accepted; its higher-learning-rate twin is queued held. Navigation: the on-policy fine-tune fixed getting stuck, not stopping; X2 is training, X3 pending, the combined arm X4 is built but its submission was refused by the permission classifier and waits for the user's one command."
  },
  "user_rulings_today": [
   "2026-11-30 15:20-15:21 EST (verbatim, to the previous orchestrator): cluster-killed reruns wait for OK on Trinity only ('One yes'); heavy-IO threshold >2 TB on Orchard/GCS/scratch, >30 GB on Trinity /home and /data* NFS ('two, yes'); Orchard recovery and Stage-2/N0_v4 launch: 'Three. Hold off, I will launch a new orchestrator agent.'",
@@ -49,7 +49,11 @@
   "No Stage-3 retrain: the diagnosis found no data change that is both legitimate and supported, and a re-roll judged again on R0-dev would be gate shopping.",
   "LIBERO: every arm trained with the Spatial-V2 trainer uses 8,000 steps; no mid-run save or resume tonight; the new checkpoint's LIBERO fine-tune waits for a seal; the recipe-matched plain-backbone baseline B0m takes the long 4-GPU turn first because it is valid whichever way the seal goes.",
   "4-GPU order tonight: 178638 (matched control), 178871 (b0 shell), one navigation fine-tune chosen from the trace read-out (default X3), then the B0m fine-tune.",
-  "The per-item files under /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/diag_v12b/ come from re-opening R0-dev's ground truth; they are exploratory and must not reach any data lane."
+  "The per-item files under /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/diag_v12b/ come from re-opening R0-dev's ground truth; they are exploratory and must not reach any data lane.",
+  "4-GPU order overnight (2 December): X2 `178970`, then X3 `178971` and the b0 shell `178871` in whichever order Slurm picks, then the higher-learning-rate matched control `178987`, then the B0m LIBERO fine-tune. Slurm does not start this user's pending jobs in submission order, so the two long jobs stay held and each is released only when the job before it has started.",
+  "The matched control is not benchmarked until its higher-learning-rate twin has been trained and read on R0-dev: the comparison rule chooses the arm and protocol across both.",
+  "Lanes are forced to hand back after about 35 minutes of waiting on jobs tonight. Lanes leave detached watchdogs and exact remaining steps; the orchestrator starts a short lane when a watched event fires instead of having a lane wait on a long job.",
+  "A permission-classifier refusal of a lane's submission is final for agents: the X4 submission is the user's one command; the orchestrator did not run it."
  ],
  "results_banked_today": [
   {
@@ -246,29 +250,46 @@
    "item": "LIBERO three-pass protocol, hardened fine-tune and recipe-matched baselines built.",
    "numbers": "three passes per arm, seeds 7, 8, 9, per-episode scene seed; run-to-run variation comes from a GPU-numerics draw per server start (three B0 camera-shift runs 83.2, 81.6, 77.9); smallest detectable difference pooled 2.2 to 4.2 points, camera-shift alone 3.7 to 6.7; new checkpoint's fine-tune at 8,000 steps (17.9 to 19.1 h measured rates, 22.0 h pessimistic, limit 24 h), no mid-run save; matched baselines start from Stage-2 step-0 shell bundles (same architecture, no Stage-2 or Stage-3 training); one evaluator serves all trainer arms.",
    "pointer": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/design_libero_three_pass_protocol.md; /data2/jjyeung/agent_project_data/distill_design/LIBERO_THREE_PASS_PROTOCOL_20261201.md; /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_libero_three_pass_build.md; /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_libero_ft_harden.md"
+  },
+  {
+   "item": "Navigation on-policy fine-tune (v5), 300 steps: traced on the 84 held-out training-scene episodes",
+   "numbers": "Success with the model's own stop rule 25/84 (step 1250: 18/84); no-model walk rule on the same trajectories 25/84 (18/84); oracle success 57/84 (37/84); blocked share of forward steps 25.0% (53.4%); collision rate 0.20 (0.51); stop AUROC 0.749 (0.697); rank correlation of predicted remaining distance with goal distance 0.218 (0.027); median distance at STOP 4.91 m (5.77 m); paired 15 fail-to-success and 8 success-to-fail. One of six pre-stated criteria passes; the fail rule does not trigger. Getting stuck is fixed; stopping and instruction following are not. Fine-tune job 178487, final_bundle sha256 beginning 6fa81586; trace jobs 178863, 178937, 178938 (178864 and 178874 failed on a node whose /tmp was full).",
+   "pointer": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_v5_t300_trace.md; /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/readout_t300.txt"
+  },
+  {
+   "item": "Matched control B1-prime full run: completed and accepted",
+   "numbers": "Job 178638 COMPLETED 0:0 in 3 h 42 min 27 s; 2,000 finite steps (phase 1 mean 5.83 s per step, last-50 loss 0.175; phase 2 mean 7.14 s per step, last-50 loss 0.179); peak 45.27 GiB; export sha256 1aaaf5c3104640d4567a2f818e4a194202295a9c43d4c475111841dd8c92be89; reload identity 2ecaebab... as expected, reload difference 0.0. Not yet read on R0-dev.",
+   "pointer": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/accept_status.txt; /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/full_lr2e-6_small/"
   }
  ],
  "active_runs": [
   {
-   "name": "Matched control B1-prime full run (plain backbone on the same 7,289 rows)",
-   "job": "`178638` (`a15_b1p_full`, `advanced`, 4 GPUs, limit 10 h), RUNNING since 19:54:16 EST; at 22:18 EST phase 1 is saved (37.6 GB) and phase 2 is at step 360 of 1,000 (1,360 of 2,000 overall); expected end about 23:15 to 23:45 EST.",
-   "watchdog": "pid 2788387 on trinity-2-18, /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/full_watch_status.txt",
-   "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/full_watch_status.txt",
-   "next_action_on_completion": "Its R0-dev evaluation first, then the benchmarks, per /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/b1prime/COMPARISON_RULE.md and /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_b1prime_full_queue.md (benchmark code tar sha256 beginning 159e269e)."
+   "name": "Matched control B1-prime: development-set readings and the higher-learning-rate twin B1'-hi (brief /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_b1prime_accept_r0dev_and_hi.md; the lane was forced to hand back at about 23:45 EST with detached monitors left running)",
+   "job": "B1' full run `178638` COMPLETED 0:0 in 3 h 42 min 27 s, export sha256 1aaaf5c3104640d4567a2f818e4a194202295a9c43d4c475111841dd8c92be89, reload identity as expected. R0-dev jobs on `general`: primary `178989` (`a15_b1pe_r02p`) and secondary `178993` (`a15_b1pe_r02s`), PENDING at 00:00 EST, 1 to 1.5 h each. B1'-hi `178987` (`a15_b1p_full`, LM_LR=1e-5, limit 10 h, about 3.7 h expected) HELD on `advanced`.",
+   "watchdog": "R0-dev poller pid 3440242 -> /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/r0dev_watch_status.txt and r0dev_poll_events.txt (watches only); B1'-hi watchdog pid 3430295 -> /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/hi_watch_status.txt.",
+   "health_check": "tail -2 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/r0dev_watch_status.txt; tail -1 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/hi_watch_status.txt",
+   "next_action_on_completion": "Release `178987` (`timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'scontrol release 178987'`) when the last of tonight's navigation fine-tunes has started. When both R0-dev jobs end: a short lane fetches merged_preds.jsonl from gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/eval/r0dev_lr2e-6_{primary,secondary}/, runs /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/b1prime/readout_b1p_r0dev.py (command in the lane's hand-back, copied into /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_b1prime_accept_r0dev_and_hi.md's deliverables) and writes /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_b1prime_full_accept_r0dev.md; v1.2b is unsealed, so that comparison is development-set only. No benchmark job for B1' until B1'-hi has exported and been read on R0-dev twice and /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/b1prime/COMPARISON_RULE.md has chosen the arm and protocol."
+  },
+  {
+   "name": "Navigation stopping fixes X2 and X3 (briefs /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_nav_x2_x3_run_and_trace.md and brief_nav_x2_x3_trace_successor.md; successor lane `spatial_v2_v11/nav_x2_x3_trace_successor`)",
+   "job": "X2 `178970` (`a15_navx_bA_v6op`) RUNNING on `advanced` since 23:36 EST, 300 steps at about 9 s per step, expected end about 00:45 EST; X3 `178971` (`a15_navx_bA_v6dartt`) PENDING behind it. Slurm does not start this user's pending 4-GPU jobs in submission order, so the short job `178871` may run between them. Trace jobs (three per arm, 1 GPU on `general`) are built under /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/nav_x{2,3}t_p{0,1,2}_gen/ and not submitted.",
+   "watchdog": "detached /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_watch.sh pid 3241821 -> /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_watch_status.txt; it writes JOB_RUNNING and TRAIN_COMPLETE lines to /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_status.txt.",
+   "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_status.txt; tail -1 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_watch_status.txt",
+   "next_action_on_completion": "Per arm after `TRAIN_COMPLETE <arm>`: the five steps in /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_nav_x2_x3_trace_successor.md (go_x23.sh submit, watch_x23_trace.sh, fetch_results_x23.sh, readout_x23.py twice, paired_outcomes_t300.py and diag_extra_x23.py); receipt /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_x2_x3_trace.md. Questions fixed before the runs: stopping fixed (success minus walk rule at least +5, stop AUROC at least 0.80, median distance at STOP under 3 m, rank correlation at least 0.5) and reaching kept (oracle at least 50 of 84, blocked share at most 30%)."
+  },
+  {
+   "name": "Navigation combined arm X4, instruction-use probe and X5 (receipt /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_x4_and_instruction_probe.md; lane done)",
+   "job": "X4 (on-policy plus recovery data, 300 steps) is built and dry-run (submit script /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/bA_v6comb/submit.sh, code tar sha256 7a29fa5e..., `--hold`, limit 3 h) and NOT submitted: the permission classifier refused the lane's submission at 00:00 EST and the orchestrator does not route around a refusal. Instruction-use probe jobs on `general`: `178986` (step 1250) and `178992` (on-policy fine-tune), PENDING, 30 min each. X5 (X2 plus extra loss weight on 2,899 decision-node frames) is built held-ready under /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/bA_v6opdec/, not submitted.",
+   "watchdog": "X4 watchdog pid 3536284 looks for job name `a15_navx_bA_v6comb` for 10 h and writes X4_SUBMITTED, JOB_RUNNING x4 and TRAIN_COMPLETE x4 to /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_x4/status.txt; probe finisher pid 3538736 appends PROBE_RESULT lines there.",
+   "health_check": "tail -4 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_x4/status.txt",
+   "next_action_on_completion": "X4 runs only if the user runs: `! timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/bA_v6comb/submit.sh` (logged 2026-12-02T05:02Z in /data2/jjyeung/agent_project_data/SAVED_USER_QUESTIONS.md); the orchestrator then releases the held job in chain order and starts a watch-and-trace lane from receipt section A.7. Probe results by hand: `bash stage/nav_x4/probe/fetch_probe.sh s1250; bash stage/nav_x4/probe/fetch_probe.sh t300`, then `/scratch/jjyeung/envs/sam3_capretry_native_v1/bin/python -I -B stage/nav_x4/probe/readout_probe.py s1250 t300`. For another bundle: `bash stage/nav_x4/probe/run_probe.sh <name> <bundle uri> <sha256>`."
   },
   {
    "name": "LIBERO recipe-matched plain-backbone baseline B0m: step-0 shell bundle, then an 8,000-step fine-tune (lane `spatial_v2_v11/libero_ft_harden_and_matched_arms`, brief /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_libero_ft_harden_and_matched_arms.md, receipt /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_libero_ft_harden.md)",
    "job": "Shell `178871` (`a15_lbsh_b0`, `advanced`, limit 2 h) released 20:04 EST, PENDING behind 178638, expected 20 to 40 minutes, output gs://cmu-gpucloud-jjyeung/spatial_v2/lb_shell_b0_s2step0/consolidated_bundle; the lane then submits the fine-tune HELD with `bash stage/libero_3pass/submit_ft_matched_8k.sh b0 <bundle_uri> <sha> submit` (job name `a15_lbft_b0m`, limit 24 h, 18 to 22 h expected).",
    "watchdog": "The lane's status file /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/b0m_chain_status.txt (event lines SHELL_DONE, B0M_SUBMITTED with the release command, BLOCKED).",
    "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/b0m_chain_status.txt",
-   "next_action_on_completion": "The orchestrator releases the B0m fine-tune after tonight's navigation fine-tune has started on the slot (or at once if no navigation job is queued); if the watchdog prints FT_TIME_ALERT (projection past 23 h) cancel and resubmit with fewer steps; when it exports, its evaluation passes use `stage/libero_3pass/submit_npass_s.sh`. The b1 shell `178873` (`a15_lbsh_b1`) stays HELD until the user answers the matched-baseline question."
-  },
-  {
-   "name": "Navigation on-policy fine-tune test (v5): traces (lane `spatial_v2_v11/nav_v5_finetune_sit_and_trace`, brief /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_nav_v5_finetune_sit_and_trace.md)",
-   "job": "fine-tune `178487` COMPLETED 0:0 in 1 h 00 min 07 s (300 steps, output gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v5test_onpolicy_s17_k300/); trace jobs on `general`: `178863` (p0) COMPLETED 0:0 at 21:28 EST; `178864` (p1) FAILED exit 7 after 28 min and `178874` (p2) FAILED exit 1 after 10 s, both at 21:56 EST; the lane resubmitted them at 22:02 EST as `178937` (p1, RUNNING) and `178938` (p2, PENDING); about 27 minutes each, one at a time. The cause of the two failures is in the lane's receipt when it hands back; if the resubmissions fail the same way, the lane reports instead of submitting a third time.",
-   "watchdog": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/ status files; job list /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/jobs.txt",
-   "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace/jobs.txt; ls -t /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_v5_trace | head -3",
-   "next_action_on_completion": "Read /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_v5_t300_trace.md (expected about 23:20 EST) against the step-1250 reference (model 18/84, walk rule 18/84, oracle 37/84, stop AUROC 0.697); then submit one navigation fine-tune for the 4-GPU slot (default X3, recovery data: `timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'bash -s' < /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/bA_v6dartt/submit.sh`; X2 is bA_v6op, X1 is bA_v6nd; 300 steps, about 1 h) with a watch-and-trace lane of its own, so that it runs after the b0 shell and before the B0m fine-tune."
+   "next_action_on_completion": "The orchestrator releases the B0m fine-tune when the higher-learning-rate matched control `178987` has started on the slot (4-GPU order: navigation fine-tunes, then 178987, then B0m); if the watchdog prints FT_TIME_ALERT (projection past 23 h) cancel and resubmit with fewer steps; when it exports, its evaluation passes use `stage/libero_3pass/submit_npass_s.sh`. The b1 shell `178873` (`a15_lbsh_b1`) stays HELD until the user answers the matched-baseline question."
   },
   {
    "name": "LIBERO kit-baseline evaluation passes (variance pilot for the three-pass protocol, /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/design_libero_three_pass_protocol.md)",
@@ -276,13 +297,6 @@
    "watchdog": "/scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/feeder_general_status.txt (stop it by creating /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/FEEDER_GENERAL_STOP)",
    "health_check": "tail -3 /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/feeder_general_status.txt",
    "next_action_on_completion": "The variance pilot on the B0 and B1 passes fixes the number of passes (at most 6) before any pass of the new checkpoint; analysis script and manifest are named in /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_libero_three_pass_build.md."
-  },
-  {
-   "name": "Navigation exploration follow-up (brief /scratch/jjyeung/orch_home_distill/bluesky_20261128/briefs/brief_nav_explore_1201.md; receipt /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_explore_followup.md)",
-   "job": "`178633` COMPLETED 18:21 EST; head probe `178634` PREEMPTED 18:29 EST and not in the queue at 21:26 EST.",
-   "watchdog": "Status files under /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/",
-   "health_check": "ls -t /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore | head -5",
-   "next_action_on_completion": "The head probe is optional evidence for choosing among X1, X2, X3; do not wait for it."
   },
   {
    "name": "Held navigation jobs of the unusable v4 recipe",
@@ -293,12 +307,13 @@
   }
  ],
  "next_actions": [
-  "1. If the user says override or waive: append a dated note 'T3 FAIL, overridden by the user' with the user's words to this manifest's user_rulings_today and to /data2/jjyeung/agent_project_data/distill_design/DIAG_V12B_COUNTING_HABIT_20261201.md; submit the six-benchmark evaluation once (commands in item 13 of /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_s3_v12b_gate.md; first check that at most four of our jobs are on general; dev_twins is reported as held-out for QA only); submit the new checkpoint's LIBERO fine-tune HELD with `cd /scratch/jjyeung/orch_home_distill/bluesky_20261128 && bash stage/libero_3pass/submit_ft_newckpt_8k.sh gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v12b_cov/consolidated_bundle c0cb4050368be98e8660fe850b6b7899e53c8f683245c8dd25ddee03ebb2970e submit` and place it in the 4-GPU chain (before B0m if B0m has not started).",
-  "2. When the navigation trace read-out lands (about 22:40 EST): choose and submit the next navigation fine-tune as described in active_runs entry 3.",
-  "3. When /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/b0m_chain_status.txt shows B0M_SUBMITTED: release it per active_runs entry 2.",
-  "4. When 178638 exports: its R0-dev evaluation, then benchmarks, per the comparison rule.",
-  "5. trinity-1-3: four held items wait on the user or the main orchestrator (/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_space_trinity_1_3_20261201.md); default hold.",
-  "6. Commit after each completed unit; apply /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/r0dev_eval/r0dev_vs_159e269e.diff and /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/nav_v5/nav_v5b_vs_repo.diff to the repository as their own commits; never commit or copy /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/orchard_restore_20261130/stage1.sh.with_secret_DO_NOT_SHARE."
+  "1. If the user says override or waive on v1.2b: append a dated note 'T3 FAIL, overridden by the user' with the user's words to user_rulings_today and to /data2/jjyeung/agent_project_data/distill_design/DIAG_V12B_COUNTING_HABIT_20261201.md; submit the six-benchmark evaluation once (commands in item 13 of /scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_s3_v12b_gate.md; first check that at most four of our jobs are on general); submit the new checkpoint's LIBERO fine-tune HELD with `cd /scratch/jjyeung/orch_home_distill/bluesky_20261128 && bash stage/libero_3pass/submit_ft_newckpt_8k.sh gs://cmu-gpucloud-jjyeung/spatial_v2/s3_v12b_cov/consolidated_bundle c0cb4050368be98e8660fe850b6b7899e53c8f683245c8dd25ddee03ebb2970e submit` and place it in the 4-GPU chain (before B0m if B0m has not started).",
+  "2. When /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_explore/x23_status.txt shows `JOB_RUNNING x3`: release 178987 (unless the user has submitted X4, in which case wait for `JOB_RUNNING x4` in /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/nav_x4/status.txt).",
+  "3. When /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/b1prime/hi_watch_status.txt shows job=RUNNING: release the B0m fine-tune named on the B0M_SUBMITTED line of /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/libero_3pass/b0m_chain_status.txt (it exists only after the b0 shell 178871 has run).",
+  "4. When X2 and X3 read-outs land (/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_nav_x2_x3_trace.md): decide the next navigation turn (X4 if the user has submitted it, its 600-step variant, or X5).",
+  "5. When both B1' R0-dev jobs end: start the short read-out lane (active_runs entry 1). When 178987 exports: its two R0-dev readings, then the rule's choice, then the benchmarks for the chosen pair.",
+  "6. trinity-1-3: four held items wait on the user or the main orchestrator (/scratch/jjyeung/orch_home_distill/bluesky_20261128/reports/receipt_space_trinity_1_3_20261201.md); default hold.",
+  "7. Commit after each completed unit; apply /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/r0dev_eval/r0dev_vs_159e269e.diff and /scratch/jjyeung/orch_home_distill/bluesky_20261128/stage/nav_v5/nav_v5b_vs_repo.diff to the repository as their own commits; never commit or copy /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/orchard_restore_20261130/stage1.sh.with_secret_DO_NOT_SHARE."
  ],
  "external_untouched_orchard_jobs": [
   {
@@ -332,7 +347,7 @@
   "note": "lanemsg lanes registered today (spatial_v2_v11/audit_n1_v4_m544_wrapper, reaudit_n1_v4_m544_wrapper_v2, diffread_n1_v4_m544_wrapper_v3) all finished, as did the LIBERO diagnosis lane. `lanemsg lanes --all` times out at its 10 s scan (4,752 entries); set LANEMSG_SCAN_TIMEOUT_S higher if a listing is needed."
  },
  "round_registry": {
-  "latest_github_checkpoint": "#77 (ships this manifest); #76 = e43fd46; #75 = f68067f; #74 = 4e7ed0c; #73 = 291507e; #72 = bb4eaaa; #71 = 40d1a55; #70 = 4b915e3; #69 = 1bcc7f3",
+  "latest_github_checkpoint": "#78 (ships this manifest); #77 = 079fce9; #76 = e43fd46; #75 = f68067f; #74 = 4e7ed0c; #73 = 291507e; #72 = bb4eaaa; #71 = 40d1a55",
   "gcs_verified_code_tars": {
    "stage2": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_v11.tar.zst (f22c174eeef273070134e4a19a2e1eb451942ee4035eb773a24f0b0f8442d7b6); do not re-upload while navigation runs are pending: the nav launcher downloads it unpinned",
    "stage3_and_eval": "gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/spatial_v2_code_s3_v11.tar.zst (159e269e)",
@@ -384,6 +399,10 @@
   {
    "topic": "LIBERO recipe-matched baselines (logged 2026-12-02T00:40Z): matched B0, also matched B1, or neither.",
    "status": "OPEN; default both built ahead, B0m runs first tonight, the b1 shell stays held"
+  },
+  {
+   "topic": "Navigation combined arm X4: its submission was refused by the permission classifier (logged 2026-12-02T05:02Z); the user's one command runs it.",
+   "status": "OPEN; default: X4 does not run"
   }
  ],
  "do_not_redo": [
@@ -423,5 +442,5 @@
   "The project memory directory records the user's navigation ruling (navigation-keep-exploring-20261201.md).",
   "16:38 EST: the preempt partition now estimates tomorrow 18:05 EST for our pending 1-GPU jobs 178633 (step-1250 reference, positions 56 to 83) and 178634 (head probe); treat preempt as unavailable for GPU work tonight and use the single general slot. CPU-only work that needs the navigation simulator runs on a Trinity CPU node (trinity-2-28, environment nav_habitat024), as the recovery-data collection did."
  ],
- "active_runs_removed_since_last_manifest": "The gate lane on v12b_c0cb4050 (done, outcome 3), the LIBERO protocol lane (done), the counting diagnosis lane (done), the navigation fine-tune 178487 (done; traces are in active_runs)."
+ "active_runs_removed_since_last_manifest": "The on-policy fine-tune's trace lane (done; result in results_banked_today), the first X2/X3 lane (forced hand-back; successor running), the X4 build lane (done), the matched control's full run 178638 (done)."
 }
