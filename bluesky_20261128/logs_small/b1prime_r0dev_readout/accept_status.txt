@@ -1,0 +1,9 @@
+2026-12-01 23:07:17 EST LANE_START lane=b1prime_accept_r0dev_and_hi host=trinity-2-18
+2026-12-01 23:08:34 EST LANE_READY B1phi dry run SELFCHECK_PASS (LM_LR=1e-5 HOLD=1, out prefix full_lr1e-5 empty); watch/b1prime_hi_watch.sh ready; readout stage/b1prime/readout_b1p_r0dev.py reproduces v1.2b 50.55/49.53, B0 44.08/44.39, v1.1 43.20/44.71; waiting for WATCH_EXIT of 178638
+2026-12-01 23:41:14 EST EXPORT_OK 1aaaf5c3104640d4567a2f818e4a194202295a9c43d4c475111841dd8c92be89 (178638 COMPLETED 0:0 elapsed 03:42:27; B1PRIME_DONE ok=True; reload identity=2ecaebab... = expected; maxdiff=0.0; sidecar = live-log tar sha)
+2026-12-01 23:41:14 EST B1PHI_TIME_LIMIT 10:00:00 vs measured 178638 elapsed 03:42:27 -> margin 6:17:33 (>=1:30 required) OK
+2026-12-01 23:41:35 EST B1PHI_SUBMITTED 178987 release: timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'scontrol release 178987'  (advanced, HELD JobHeldUser, LM_LR=1e-5, --time=10:00:00; watchdog pid 3430295 watch/b1prime_hi_watch.sh -> logs/b1prime/hi_watch_status.txt)
+2026-12-01 23:42:09 EST R0DEV_SUBMITTED primary 178989 (general, PENDING QOSMaxJobsPerUserLimit behind our running 178973; dry DRYRUN_CHECK PASS, unfilled pins [none]; general count before=2)
+2026-12-01 23:43:56 EST R0DEV_SUBMITTED secondary 178993 (general, PENDING QOSMaxJobsPerUserLimit; dry DRYRUN_CHECK PASS, unfilled pins [none]; general count before=4)
+2026-12-02 03:32:28 EST R0DEV_RESULT primary micro=52.83 macro=52.60 (178989 COMPLETED 0:0 59:34; export 1aaaf5c3; identity 2ecaebab; n=2169; unparsed 0; truncated 2169 = 32-token cap, expected; v1.2b-B1p macro -3.07 [-5.08,-1.04]; dev only, v1.2b unsealed, no label applied)
+2026-12-02 03:32:28 EST R0DEV_RESULT secondary micro=48.85 macro=48.32 (178993 COMPLETED 0:0 1:22:09; export 1aaaf5c3; identity 2ecaebab; n=2169; unparsed 48; v1.2b-B1p macro +1.22 [-0.88,+3.25]; dev only, v1.2b unsealed, no label applied)
