@@ -37,3 +37,11 @@ ${GCS_LIVE_LOG_URI:-${BUCKET}/orchard_live_logs/${LAUNCHER_KEY}}/job_179202.{out
 ${GCS_LIVE_LOG_URI:-${BUCKET}/orchard_live_logs/${LAUNCHER_KEY}}/job_179203.{out,err})
 2026-12-02 18:14:22 EST R1REF_FINISH_EXIT (ref_reads2)
 2026-12-02 19:05:09 EST R1REF_STARTED b0_prefill32 job 179640 node=orchard-community-2 start=2026-12-02T19:03:36
+2026-12-02 23:13:45 EST R1REF_STARTED b1p_lr2e-6_primary job 179307 node=orchard-community-1 start=2026-12-02T23:12:43
+2026-12-03 00:17:32 EST R1REF_WATCH_EXIT (ref_reads3) all jobs terminal: 179307=COMPLETED(0:0) 
+2026-12-03 00:17:50 EST R1REF_DONE b1p_lr2e-6_primary 179307 rows=10446 gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/eval_r1dev/r1dev_lr2e-6_primary/ (error_rows=0 identity=2ecaebab model=B1prime/b1prime_v1_lr2e-6 mode=hf_primary r1_dev=0d233c9a item_set=62322fdf shards=4 zero_tool=0 health: parse_none=2 truncated=10446; job log stage_ok_pinned=0 stage_ok_lines=0 done=0; scores not read)
+2026-12-03 00:18:50 EST R1REF_FINISH_EXIT (ref_reads3)
+2026-12-03 00:19:51 EST R1REF_NOTE b1p_lr2e-6_primary 179307: the finisher's 'job log stage_ok_pinned=0 stage_ok_lines=0 done=0' is a reporting defect of finish_r1ref3.sh (its grep for GCS_LIVE_LOG_URI in the _adv submit script returns two lines, so the log path is malformed and nothing is read); the orchestrator counted at the real path gs://cmu-gpucloud-jjyeung/spatial_v2/b1prime_v1/eval_r1dev/live_logs/r1dev_lr2e-6_primary/job_179307.out: one B1P_STAGE_OK line pinned to export sha256 1aaaf5c3..., one DONE line for merged_receipt.json; the output prefix holds one receipts tar, merged_receipt.json and merged_tables.md (not opened); truncated=10446 is the protocol's known behaviour (the same flag was set on all 2169 rows of the control's R0-dev reading, reports/receipt_b1prime_full_accept_r0dev.md); job COMPLETED 0:0 in 1:03:54
+2026-12-03 01:36:11 EST R1REF_WATCH_EXIT (ref_reads5) all jobs terminal: 179640=COMPLETED(0:0) 
+2026-12-03 01:36:19 EST R1REF_DONE b0_prefill32 179640 rows=10446 gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r1dev_20261202/b0_prefill32/ (error_rows=0 identity=017d6fcd mode=hf_secondary r1_dev=0d233c9a item_set=62322fdf shards=1 zero_tool=0 health: parse_none=9 truncated=1; scores not read)
+2026-12-03 01:37:19 EST R1REF_FINISH_EXIT (ref_reads5)
