@@ -1,0 +1,12 @@
+== noise floor: X2b - X2 on the 84 train_cal_dev episodes (paired, 10000 resamples, seed 0)
+  own    X2b 18/84 vs X2 30/84: D -12 [-22, -2] (W 7 / L 19)  INTERVAL EXCLUDES 0: the episode bootstrap under-states run noise  -> MRD 24
+  walk   X2b 26/84 vs X2 33/84: D -7 [-15, +1] (W 6 / L 13)  -> MRD 14
+  oracle X2b 48/84 vs X2 53/84: D -5 [-15, +6] (W 12 / L 17)  -> MRD 11
+  smallest difference beyond the seed gap (episodes of 84): own 24, walk 14, oracle 11
+== earlier one-seed arms against X2 (beyond the seed gap = |D| >= MRD and its own interval excludes 0)
+  step1250: own -12 [-22, -2] within seed gap; walk -15 [-24, -6] BEYOND seed gap; oracle -16 [-26, -6] BEYOND seed gap
+  v5: own -5 [-15, +5] within seed gap; walk -8 [-15, -1] within seed gap; oracle +4 [-5, +13] within seed gap
+  X3: own -15 [-24, -6] within seed gap; walk -6 [-13, +1] within seed gap; oracle -9 [-17, -1] within seed gap
+  X5: own -9 [-17, -1] within seed gap; walk -5 [-12, +2] within seed gap; oracle -8 [-16, +0] within seed gap
+  X6: own -6 [-16, +4] within seed gap; walk -8 [-16, -1] within seed gap; oracle -2 [-12, +8] within seed gap
+  X7: own -10 [-19, -2] within seed gap; walk -10 [-18, -2] within seed gap; oracle -8 [-17, +1] within seed gap
