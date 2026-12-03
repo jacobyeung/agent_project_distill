@@ -30,3 +30,10 @@ ${GCS_LIVE_LOG_URI:-${BUCKET}/orchard_live_logs/${LAUNCHER_KEY}}/job_179202.{out
 2026-12-02 17:04:56 EST R1REF_WATCH_EXIT (ref_reads4) all jobs terminal: 179409=COMPLETED(0:0) 
 2026-12-02 17:05:34 EST R1REF_DONE v11 179409 rows=10446 gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r1dev_20261202/v11_9d0dbf45_r2/ (error_rows=0 identity=9d0dbf45 mode=bundle r1_dev=0d233c9a item_set=62322fdf shards=1 zero_tool=0 health: parse_none=0 truncated=694; scores not read)
 2026-12-02 17:06:34 EST R1REF_FINISH_EXIT (ref_reads4)
+2026-12-02 18:08:13 EST R1REF_SUBMITTED b0_prefill32 179640 HELD general 1 GPU 1 shard limit 8:00 release: timeout 90 ssh -o BatchMode=yes -o ConnectTimeout=45 orchard 'scontrol release 179640' (orchestrator cancels 179203 first; declared prefixes .../eval_r1dev_20261202/b0_prefill32 and live_logs/b0_prefill32 were empty at 18:06; sbatch --test-only on general at 18:08 estimated start 21:31 on orchard-community-4: all 40 GPUs of community-[0-4] were allocated)
+2026-12-02 18:10:43 EST R1REF_NOTE b0: the orchestrator cancelled the never-started 4-GPU job 179203 (PENDING on Priority; declared prefixes empty) and released the 1-GPU, 1-shard job 179640 on general in its place; the gate reads B0 at the same declared prefix (binding analysis: reports/receipt_r1dev_b0_ref_general.md)
+2026-12-02 18:12:45 EST R1REF_WATCH_EXIT (ref_reads2) all jobs terminal: 179202=TIMEOUT(0:0) 179203=CANCELLED(0:0) 
+2026-12-02 18:13:22 EST R1REF_FAILED b0 job 179203 CANCELLED 0:0: no FATAL line in live log (not resubmitted; live log gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r1dev_20261202/live_logs/b0_prefill32
+${GCS_LIVE_LOG_URI:-${BUCKET}/orchard_live_logs/${LAUNCHER_KEY}}/job_179203.{out,err})
+2026-12-02 18:14:22 EST R1REF_FINISH_EXIT (ref_reads2)
+2026-12-02 19:05:09 EST R1REF_STARTED b0_prefill32 job 179640 node=orchard-community-2 start=2026-12-02T19:03:36
