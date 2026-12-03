@@ -1,0 +1,15 @@
+1. **CLOSED — slot screen.** Job 180066 recorded `N3_SLOT PASS` at 14:00:28 EST, with a +1.20 pp drop against the −0.28 pp bar. The proposed ruling cites that result accurately. `logs/qa_n3_eval/status.txt:27`, `PROPOSED_RULINGS_N3.txt:1`.
+
+2. **PARTLY — claim-ruling chronology, blocking.** The verifier requires exactly one claim ruling strictly before attempt 1 and checks binding ruling < confirmation < registration. The submitter only counts claim-ruling lines. A malformed or future-dated claim ruling can therefore authorize registration and submission, with rejection deferred until verdict time. `submit_candidate_held_n3.sh:53–61,88–93`, `gate_verdict_v3s.sh:330–350`.
+
+3. **PARTLY — job and shard attribution, blocking.** The verifier matches the `DONE` job ID to field six of `CANDIDATE_SUBMITTED` for the registered result prefix, and matches the receipt count to the selected ledger note. On `_r2`, it never compares attempt 2’s count with attempt 1’s. A four-shard `INFRA_FAILED` attempt followed by a one-shard retry can pass both checks despite V5.2 rule 2 requiring an unchanged rerun. The supplied wrapper also refuses any existing ledger row. `gate_verdict_v3s.sh:207–209,352–355,398–399`, `gate_readout_v3s.py:228–238`, `submit_candidate_held_n3.sh:66`, `GATE_V3.md:162`.
+
+4. **PARTLY — disclosure, minor remaining.** Both positive claim sentences now carry the known-first-verdict qualification and room-size contribution. On a missing registration, the shell still calls N3 the second candidate *read*, and the no-QA disclosure says it *is registered*. `gate_readout_v3s.py:81–83,891–892,993–996,1506–1521`, `gate_verdict_v3s.sh:320,444–450`.
+
+5. **CLOSED — claim scope.** The 1W wording names the same-row plain QA control and room-level bound. The conditional geometry sentence specifies R1-dev and distinguishes the eight-item diagnostic from D-WS. The constructed tests exercised both positive branches. `gate_readout_v3s.py:1506–1511,1522–1527`, `PROPOSED_RULINGS_N3.txt:2`, `20261203T190609Z_OUTPUT.txt:2,16,72`.
+
+6. **PARTLY — slot attempts, minor.** Item (5) now specifies R1-dev attempts, and the finisher identifies its result as a lane readout. A nonzero submit SSH exit still trips `set -e` before reconciliation. When reconciliation does run, it accepts a recent job by shared name alone, without checking the label or output prefix. `PROPOSED_RULINGS_N3.txt:1`, `finish_slot_n3.sh:95`, `run_slot_n3.sh:9,23–32`.
+
+**Two additional minor defects.** A failed post-submit `squeue` call exits before saving the parsed R1-dev job ID or emitting the newly required `CANDIDATE_SUBMITTED` line. Separately, the slot finisher searches for `drop=` while the landed result says `drop +1.20`, so it prints “not yet written.” `submit_candidate_held_n3.sh:13,94–103`, `finish_slot_n3.sh:76–77`, `logs/qa_n3_eval/status.txt:27`.
+
+VERDICT: ISSUES (2 blocking, 4 minor)

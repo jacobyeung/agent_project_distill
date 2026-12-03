@@ -7,3 +7,6 @@
 2026-12-03 12:54:46 EST FINISHER pid 1848614 writes DD98_N3_VS_B1P, G0_NAT, G0_RAW and CONTEXT lines as each pair of readings exists (read-out readout_devdir98_v3.py bca0e86f, item set 6a9d7dd8, polls every 60 s)
 2026-12-03 12:54:46 EST FEEDER pid 1848612 rule: one submission per poll (>=180 s), only when our general count <= 3 and this lane's jobs on general <= 1, nothing while logs/dd98_read/PAUSE exists; order n3 b1p_primary n2 b1p_phase1 s2par; one re-run per reading on state/rerun_<name> or logs/dd98_read/RERUN_<name>
 2026-12-03 12:54:46 EST WATCH pid 1848613 death watch on every reading of stage/dd98_read/state/jobs.tsv (60 s after a submission, start or alarm, else 300 s; alarm at 1.3 x expected hours)
+2026-12-03 13:22:04 EST FEEDER paused (logs/dd98_read/PAUSE exists); next n3
+2026-12-03 14:21:51 EST NOTE orchestrator: the pause is lifted (the PAUSE file was renamed): the gate's own single-GPU jobs for N3 (geometry 180078, slot 180091) are queued; the feeder resumes under its own count rule
+2026-12-03 14:22:06 EST FEEDER resumed (PAUSE gone); next n3

@@ -1,0 +1,36 @@
+{
+ "attested_by": "lane spatial_v2_v11/n3_to_gate (Claude Code on trinity-2-18), 2026-12-03",
+ "design_file": "reports/design_qa_native_retrain.md",
+ "design_sha256": "7f3a08fc1ccaa70ce456d44ca2871fe95d71c877bb4a2d12f7c701df1ca08319",
+ "part1_what_the_candidate_is": {
+  "design_record": "reports/design_qa_native_retrain.md (last written 2026-12-02 17:00:13 EST, before N2's training started 2026-12-03 03:42:17 and before any reading of N3): recipe, R0-dev screen (CRITERIA 2026-12-02 15:06:12 EST, amendment 15:26:45 EST) and gating proposal; N3_SCREEN_BOUNDARY_RULING 2026-12-03 08:51:12 EST and N3_WEAK_CLAIM_SCREEN_RULING 2026-12-03 12:46:35 EST in logs/gate_v3/rulings.txt",
+  "label": "s3nn_native",
+  "recipe": "Stage 2 (N2, job 179485, weights af281a74ffee88deb10258e9993c7904b01b6812dcfbe436a73866892d2c4bc9) then Stage 3 (N3, job 179968) of v1.2b's recipe, both trained on the backbone's native input layout, code tar f5native_v4qnr 98315bb2a6aaa4d1ba49e2982eea2b9ebb0a9ab8a16753121e62cc573979d9f2; chain rule and completion checks in logs/qa_native_retrain/status.txt (N2_RULE_PASS 08:31:26 EST, N3_COMPLETED N3_CHECK_OK 12:32:53 EST)",
+  "stage2_rows_note": "Stage 2 read gs://cmu-gpucloud-jjyeung/spatial_v2/stage2_data_v1/e05_v3n_r2_s2_nodt.jsonl (sha256 42678fed..., the matched control's rows; submit_s2_v12n_native_v4.sh GCS_E05_URI)",
+  "stage3_rows_note": "Stage 3 read e05_v3n_r2_all_verified.jsonl with EXCLUDE_DEV_TWINS=1, dropping its 702 dev_twins rows and leaving the 7,289 rows of 42678fed... in the same order, as for v1.2b (submit_s3_after_s2n_native_v4.sh; stage/b1prime/MATCHING_TABLE.md)",
+  "second_candidate": "the second candidate read on R1-dev; the first, v12b_native, got outcome 3 on 2026-12-03 (logs/v12b_native/verdict_v3n_v12b_native/20261203T063657Z/verdict.md), and its verdict and per-family R1-dev numbers were known while N3 was trained and when it was screened",
+  "trained_before_read": "Stage-3 job 179968 ran 2026-12-03 08:32:15 to 12:26:13 EST (COMPLETED 0:0, elapsed 03:53:58; logs/qa_native_retrain/chain_watch.txt); R1-dev declared 2026-12-02 04:05 ET; no R1-dev input in either stage",
+  "weights": "N3 bundle gs://cmu-gpucloud-jjyeung/spatial_v2/f5_layout_20261202/s3_v12nn_native/consolidated_bundle; model_config.json declares vis_layout placement user_turn, markers true, mrope native"
+ },
+ "part2_inference_configuration": {
+  "declared_layout_read_by_build": false,
+  "evaluator_build_sha256": "5333ddb64e4799e3d08c2ba82364fc7cda89abf955f8cdf431b605df8ff1c9fa",
+  "evaluator_build_uri": "gs://cmu-gpucloud-jjyeung/spatial_v2/v12b_native_20261202/code/spatial_v2_code_s3_v11_r1dev_f5layout.tar.zst",
+  "protocol": "bundle path, 32 new tokens, greedy, 16 of 32 views at 320 px, r1_dev",
+  "shard_builder_kwargs_expected": {
+   "mrope_mode": "native",
+   "num_views": 16,
+   "vis_markers": "on",
+   "vis_placement": "user_turn"
+  },
+  "switches": {
+   "--bundle-mrope": "native",
+   "--bundle-vis-markers": "on",
+   "--bundle-vis-placement": "user_turn"
+  }
+ },
+ "qa_rows_sha256_stage2": "42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792",
+ "qa_rows_sha256_stage3": "42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792",
+ "training_finished_et": "2026-12-03 12:26:13 EST",
+ "weights_sha256": "e58af63c1efccd3ec880a541c1e109102a2cfb368a2401cbc31406c42b35c428"
+}
