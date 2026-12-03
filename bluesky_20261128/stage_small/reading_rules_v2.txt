@@ -1,0 +1,43 @@
+Reading rules v2 for the noise-floor experiments (lane spatial_v2_v11/nav_noise_floor_replan; 2026-12-03, written after
+the hostile read by Codex gpt-6.2-astra (stage/nav_noise/codex_read/final_noise_v1.md, FIX-FIRST) and before any of these
+experiments has run or produced an output; the only output that exists is the soup merge's own self-test). It replaces
+reading_rules_v1.txt (sha256 f682af09...) in the places below; everything not named here is unchanged. Reader:
+stage/nav_noise/read_noise_series.py (it refuses to read unless this file's sha256 matches reading_rules_v2.txt.sha256).
+
+0. Inputs (all experiments). A new arm is read only if each of its three trace jobs has EVAL_COMPLETE, every parity check
+   in its summary.json passes, its eval_meta.json names the frozen train_cal_dev manifest (sha256 9e7741e7...), and the
+   84 frozen ids are covered exactly once. A new X2-recipe run (s19, s20, s17r) is read only if its run_summary.json
+   passes stage/nav_noise/compare_run_summary_seed.py against X2's (every recipe field equal, only the seed may differ).
+   The soup is read only if its run_summary.json says kind weight_average with X2's and X2b's weight digests as parents.
+   Every count below is also reported for oracle success on the executed path (osr_exec: within 3 m at or before the
+   own-rule STOP, the benchmark's OSR), which v2 makes the reach measure (see the protocol).
+
+E3 (replaces the E3 block). The labels are descriptive. Per run (step 250 vs step 300): own / walk / oracle / osr_exec
+   D with wins and losses separately, the paired interval, and the per-episode correlation r between the two checkpoints'
+   own outcomes (phi). Labels: CHAOTIC if own W+L >= 20 in both runs, STABLE if own W+L <= 10 in both, MIXED otherwise.
+   Consequence (the only one): development read-outs trace every run at steps 250 and 300 and average the two outcomes
+   only if r <= 0.5 in both runs and |D own| <= 6 in both runs (variance factor (1 + r) / 2 <= 0.75, no drift between the
+   checkpoints). The deployed model and every claim stay on the final checkpoint. No E3 outcome removes s17r.
+
+E2 (replaces the E2 bars). Paired differences against both parents are reported with wins, losses and intervals.
+   SOUP_BETTER   own >= 31 and oracle >= 44;
+   SOUP_BROKEN   own <= 17 or oracle <= 43;
+   SOUP_NEUTRAL  anything else (a soup equal to the better parent, 30 / 53, is NEUTRAL by design: one soup trace cannot
+                 separate "keeps the better seed" from chance).
+   The three are disjoint and exhaustive. One soup supports no claim: a SOUP_BETTER is repeated on the soup of s19 + s20
+   before soups enter the protocol; a SOUP_BROKEN drops soups.
+
+E1 (replaces the decision mechanics).
+   - Decision time: the fixed decisions are issued only when four runs are traced (X2, X2b, s19, s20). With three runs the
+     numbers print as PROVISIONAL and no decision is drawn.
+   - Variance split: SD^2 of the run totals = sum of per-episode variances + cross-episode covariance (signed, not floored).
+     The covariance is what a run-level shift would produce, but scene effects can produce it too; it is labelled so.
+   - Seeds per arm k(DELTA) for 80% power against the four-run reference, by the run-level t-test: the smallest k with
+     (t(0.975, df) + t(0.80, df)) x SD x sqrt(1/k + 1/4) <= DELTA, df = k + 2 (the standard approximation to the simulated
+     test of power.py); reported at the SD and at the upper end of its 90% interval, for DELTA = 8 and 12 (own rule).
+   - Panel decision: covariance share >= 50% of SD^2 on the own rule -> no fresh episodes for own-rule power; < 25% ->
+     build the fresh-episode panel; 25% to 50% -> INCONCLUSIVE (no panel decision).
+   - "X2's 30 was a high draw" needs four runs and both s19 and s20 <= 24 own. One new seed is described, never decided.
+   - The re-read of the earlier one-seed arms against the four-run band is descriptive ("inside / outside the band").
+   - s17r: SEED_PINS_RUN / PARTIAL / SEED_IS_A_LABEL describe repeatability within X2's recipe only. Pairing seeds across
+     two recipes is not adopted on that evidence; it needs a matched design of at least six pairs.
