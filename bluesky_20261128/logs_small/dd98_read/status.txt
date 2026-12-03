@@ -10,3 +10,22 @@
 2026-12-03 13:22:04 EST FEEDER paused (logs/dd98_read/PAUSE exists); next n3
 2026-12-03 14:21:51 EST NOTE orchestrator: the pause is lifted (the PAUSE file was renamed): the gate's own single-GPU jobs for N3 (geometry 180078, slot 180091) are queued; the feeder resumes under its own count rule
 2026-12-03 14:22:06 EST FEEDER resumed (PAUSE gone); next n3
+2026-12-03 14:49:30 EST SUBMITTED n3 180094 (a15_dd98_n3, general 1 GPU, no nice, expected 1.81 h at the measured rate; script stage/dd98_read/scripts/n3_submit.sh)
+2026-12-03 14:49:54 EST WATCH n3 180094 PENDING (QOSMaxJobsPerUserLimit)
+2026-12-03 14:58:15 EST BLOCKED watch: squeue failed 3 polls in a row (rc 255); watch stopped; active n3
+2026-12-03 14:59:03 EST WATCH pid 2082051 death watch on every reading of stage/dd98_read/state/jobs.tsv (60 s after a submission, start or alarm, else 300 s; alarm at 1.3 x expected hours)
+2026-12-03 14:59:05 EST WATCH n3 180094 PENDING (QOSMaxJobsPerUserLimit)
+2026-12-03 15:23:43 EST SUBMITTED b1p_primary 180099 (a15_dd98_b1p, general 1 GPU, no nice, expected 3.06 h at the measured rate; script stage/dd98_read/scripts/b1p_primary_submit.sh)
+2026-12-03 15:25:35 EST READ_RUNNING n3 180094 on orchard-community-3, elapsed 4:07, expected 1.81 h, limit 2:30:00
+2026-12-03 15:25:35 EST WATCH n3 180094 RUNNING elapsed 4:07 of expected 1.81 h (4%), limit 2:30:00
+2026-12-03 15:25:35 EST WATCH b1p_primary 180099 PENDING (QOSMaxJobsPerUserLimit)
+2026-12-03 15:31:12 EST WATCH n3 180094 RUNNING elapsed 9:44 of expected 1.81 h (9%), limit 2:30:00
+2026-12-03 15:35:52 EST FEEDER paused (logs/dd98_read/PAUSE exists); next n2
+2026-12-03 15:35:54 EST SUBMITTED n2 180105 (by the orchestrator: body of the held 4-GPU reading pack dd98_g0d on advanced, a15_dd98pk_dd98_g0d, built by stage/dir_causal/read/read_pack.sh from the design lane's script, which equals stage/dd98_read/scripts/n2_submit.sh outside the queue line; same output prefix; the pack runs its bodies side by side for about 2.75 h, so a per-reading ALARM at 1.3 x its own hours is expected for n2 and s2par)
+2026-12-03 15:35:54 EST SUBMITTED b1p_phase1 180105 (by the orchestrator: body of the held 4-GPU reading pack dd98_g0d on advanced, a15_dd98pk_dd98_g0d, built by stage/dir_causal/read/read_pack.sh from the design lane's script, which equals stage/dd98_read/scripts/b1p_phase1_submit.sh outside the queue line; same output prefix; the pack runs its bodies side by side for about 2.75 h, so a per-reading ALARM at 1.3 x its own hours is expected for n2 and s2par)
+2026-12-03 15:35:54 EST SUBMITTED s2par 180105 (by the orchestrator: body of the held 4-GPU reading pack dd98_g0d on advanced, a15_dd98pk_dd98_g0d, built by stage/dir_causal/read/read_pack.sh from the design lane's script, which equals stage/dd98_read/scripts/s2par_submit.sh outside the queue line; same output prefix; the pack runs its bodies side by side for about 2.75 h, so a per-reading ALARM at 1.3 x its own hours is expected for n2 and s2par)
+2026-12-03 15:35:54 EST NOTE orchestrator: the pack 180105 also reads v12b_native on DevDir-98 (gs prefix in stage/dir_causal/read/scripts/dd98_v12b_native_submit.sh); it is outside this lane's plan and is read out by the diagnosis lane
+2026-12-03 15:39:28 EST WATCH n3 180094 RUNNING elapsed 18:00 of expected 1.81 h (17%), limit 2:30:00
+2026-12-03 15:39:28 EST WATCH n2 180105 PENDING (JobHeldUser)
+2026-12-03 15:39:28 EST WATCH b1p_phase1 180105 PENDING (JobHeldUser)
+2026-12-03 15:39:28 EST WATCH s2par 180105 PENDING (JobHeldUser)
