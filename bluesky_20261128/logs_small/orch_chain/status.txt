@@ -23,3 +23,8 @@
 2026-12-03 14:46:51 EST CHAIN_RELEASED 179946 (after 180088 RUNNING)
 2026-12-03 15:30:17 EST CHAIN_RELEASED 180085 (after 179946 RUNNING)
 2026-12-03 15:35:54 EST ORDER_INSERTED by the orchestrator: 180105 (DevDir-98 reading pack, HELD, 4 GPUs) above the 180024 line; order now ends 179946 180085 180105 180024
+2026-12-03 15:55:13 EST CHAIN_RELEASED 180105 (after 180085 RUNNING)
+2026-12-03 16:20:21 EST CHAIN_RELEASED 180024 (after 180105 RUNNING)
+2026-12-03 17:32:25 EST ORDER_INSERTED by the orchestrator: 180144 (DevDir-98 reading pack 2, HELD) between 180105 and 180024; 180024 (LIBERO B0m) put back on hold by the orchestrator so that the chain releases it only once 180144 runs; order now ends 180105 180144 180024
+2026-12-03 17:37:00 EST ORCH_RELEASED 180144 by hand (the chain's position had already passed the pair 180105 -> next when 180144 was inserted; the chain now sits at 180144 and releases 180024 once 180144 runs)
+2026-12-03 17:38:42 EST ORDER_INSERTED by the orchestrator: 180148 (DevDir-98 reading pack 3, HELD) between 180144 and 180024; order now ends 180105 180144 180148 180024; the chain sits at 180144 and releases 180148 once it runs, then 180024 once 180148 runs
