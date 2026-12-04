@@ -39,3 +39,14 @@
 2026-12-03 12:29:48 EST FEEDER_DONE pid 1034678 zero:179889 s2par:179890 band_bgeo:179951 band_bl8:179954 band_bemb:179967 band_bl16:180035 band_bl0:180057
 2026-12-03 13:26:48 EST WATCH_SSH_FAIL finisher: 3 polls in a row failed; backing off to 300 s
 2026-12-03 13:55:09 EST WATCH_SSH_FAIL finisher: 3 polls in a row failed; backing off to 300 s
+2026-12-03 14:58:18 EST WATCH_SSH_FAIL finisher: 3 polls in a row failed; backing off to 300 s
+2026-12-03 17:41:11 EST NOTE orchestrator: the two pending band readings 180035 and 180057 are on hold (scontrol hold, by the orchestrator) so that the merged checkpoint's two readings (180152, 180154) take this campaign's one running slot on general first; they are released again once those two have run
+2026-12-03 19:21:55 EST WATCH_SSH_FAIL finisher: 3 polls in a row failed; backing off to 300 s
+2026-12-03 20:02:08 EST WATCH_SSH_FAIL finisher: 3 polls in a row failed; backing off to 300 s
+2026-12-03 22:25:58 EST NOTE orchestrator: 180035 and 180057 released again (scontrol release); the merged checkpoints' readings have run or are running
+2026-12-03 23:14:54 EST JOB_RUNNING band_bl16 180035 general node orchard-community-3
+2026-12-03 23:19:05 EST WATCH_STALL band_bl16 180035 live log gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r0dev_20261203/live_logs/dirband_bl16_d39a13cc_gen/job_180035.out unchanged (766 B) for 2 checks; debug
+2026-12-04 00:38:59 EST JOB_RUNNING band_bl0 180057 general node orchard-community-3
+2026-12-04 00:43:16 EST WATCH_STALL band_bl0 180057 live log gs://cmu-gpucloud-jjyeung/spatial_v2/eval_r0dev_20261203/live_logs/dirband_bl0_7275dff8_gen/job_180057.out unchanged (765 B) for 2 checks; debug
+2026-12-04 01:14:09 EST BAND_DECISION DISTRIBUTED (whole-LM mechanism favoured: mask-off chain, only if N3 confirms PREDICTION_N3); R vs v1.2b raw (direction mean x100, room 95%): bgeo +4.33 [+1.08, +7.62]; bemb -0.69 [-1.70, +0.18]; bl0 +1.73 [-1.19, +4.71]; bl8 +1.57 [-1.37, +4.45]; bl16 +0.00 [-1.06, +1.06]; S-R_bgeo -1.72 [-5.67, +2.21] (jobs 179951 179967 180057 179954 180035; /scratch/jjyeung/orch_home_distill/bluesky_20261128/logs/diag_tests/readout/band_readout_v2.md)
+2026-12-04 01:15:09 EST FINISHER_DONE pid 1034657 decisions={'zero': 'NO_PRESENCE_EFFECT', 's2par': 'OK', 'band': 'DISTRIBUTED'}
