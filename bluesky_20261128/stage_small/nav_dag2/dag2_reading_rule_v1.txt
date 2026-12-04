@@ -1,0 +1,82 @@
+Reading rule v1 for arm DAG2 under protocol P1 (lane spatial_v2_v11/nav_dag2_build, trinity-2-18; written 2026-12-04 EST
+before any DAG2 training job, run, trace or result exists, while the DAG2 collection is queued and before NOP's
+ARM_READOUT, seed 20's traces or the REFERENCE_4RUNS line exist). Every constant below is P1's (logs/nav_noise/status.txt,
+PROTOCOL 03:58 EST on 12-03; reports/nav_noise_floor_replan.md section 4) or the NOP rule's
+(stage/nav_next/nop_reading_rule_v1.txt sha256 22c0fa85..., amended by nop_reading_rule_v2.txt sha256 7cec4973...), all
+fixed before this arm was chosen. Where this file says "as NOP's", the NOP rule's words apply with NOP replaced by DAG2.
+
+When DAG2 runs at all. Only after an anchored "ARM_READOUT NOP DROP" line whose first case holds (D_osr < 0, the
+on-policy half carries the reach gain) or an "EXPLORATORY_DROP" line of NOP's second read (nop_reading_rule_v2.txt step
+6), and only after "COLLECT_CHECK OK" in logs/nav_dag2/status.txt. Any other NOP word, or COLLECT_CHECK FAIL, means no
+DAG2 job is submitted; the collected set stays unused and nothing is read.
+
+Arm. DAG2 = X2's recipe with its on-policy half split into two quarters: the env.sh of the seed-19 and seed-20 reference
+runs with exactly these changes: code tar nav_e2e_code_v6_histfix (c29f33b9...) -> nav_e2e_code_v6comb2 (7a29fa5e...,
+the tested two-set path; its single-set path equals the reference trainer's); ONPOLICY_BATCH_FRAC 0.5 -> 0.25; added
+ONPOLICY_B_SHARDS_GCS = the three DAG2 collection shards (gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_dag2/onpolicy_collect/
+dag2_collect_s{0,1,2}), ONPOLICY_B_BATCH_FRAC=0.25, and the DONE.json sha256 pins of all six shards (ONPOLICY_DONE_SHA256
+= the v5 set's three, ONPOLICY_B_DONE_SHA256 = the DAG2 set's three, from logs/nav_dag2/dag2_done_pins.txt). Every
+micro-batch of 4 is 2 demonstration samples (the reference's stream, unchanged) + 1 v5 state + 1 DAG2 state. SEED 17 / 18 /
+19, run id nav_e2e_N0_v6dag2_kf4_win60_p1s<seed>_k300, job name a15_navx_bA_v6dag2_p1s<seed>. Init bundle, KEYFRAME_WEIGHT 4,
+HISTORY_WINDOW 60 / 0.5, 300 steps, warmup 15, 4 GPUs, time limit and hold equal the reference runs'. Runs: dag217,
+dag218, dag219 (P1 item 2; not paired with the reference by seed). The DAG2 set was collected once, by X2 seed 17's
+final_bundle on the first round's 150 train_onpolicy_v5 episodes; the three runs vary the training seed on that one set,
+so the test speaks for this collected set, not for collection-to-collection variation. Each run is traced once at its
+final step-300 bundle on the 84 frozen train_cal_dev episodes (positions p0, p1, p2), as the reference runs.
+
+0. Inputs. As NOP's rule 0 (v1 rule 0 with v2 additions a-d), with these arm-specific checks:
+   - each trace's bundle listing names only gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v6dag2_kf4_win60_p1s<seed>_k300/
+     final_bundle/ objects, with the three bundle files present;
+   - each run_summary.json passes stage/nav_dag2/compare_run_summary_dag2.py: status TRAIN_COMPLETE, steps 300,
+     nonfinite_steps exactly 0, a 64-hex bundle digest unlike X2's, the seed as named, every recipe field equal to X2's
+     (job 178970), and balanced_quota equal to X2's except its on-policy block, which must show onpolicy_batch_frac 0.25,
+     the v5 set's 22387 states / 150 episodes, a second set with onpolicy_b_batch_frac 0.25 and exactly the state and
+     episode counts COLLECT_DONE printed, and per_microbatch {demo 2, onpolicy 1, onpolicy_b 1};
+   - the reference: the last REFERENCE_4RUNS line (not NOT_READ) in logs/nav_noise_launch/status.txt and the canonical
+     logs/nav_noise_launch/readout_reference.json; the four totals per measure the reader recomputes for X2, X2b, x2s19 and
+     x2s20 must equal both, exactly as NOP's rule 0 d. Reference runs added later (seeds 21, 22) do not enter the first read.
+   A failed training run is resubmitted once with the same seed under tag p1s<seed>r (arm id dag2<seed>r) only after an
+   anchored "SEED_FAILED p1s<seed> " line in logs/nav_dag2/status.txt; a failed trace once. No run is replaced by another
+   seed. With fewer than three runs passing rule 0, the arm prints "ARM_READOUT DAG2 NOT_READ <reason>" and nothing is
+   decided; a design record must precede any further DAG2 job.
+
+1. Measure (reach role: DAG2 targets the reference's never-reach episodes). Per run, the total over the 84 episodes of
+   oracle success on the executed path (osr_exec: within 3 m of the goal at or before the own-rule STOP, first
+   p_stop >= 0.5), as NOP's step 1.
+
+2. Test. Pooled two-sample Student t on run totals, DAG2 (3) against the reference (4), df 5, two-sided alpha 0.05:
+   t = (mean_DAG2 - mean_ref) / sqrt(sp^2 (1/3 + 1/4)), sp^2 = (SS_DAG2 + SS_ref) / 5; significant iff |t| > 2.571; if
+   sp = 0, significant iff the means differ. D_osr = mean_DAG2 - mean_ref. Read once, after all nine traces pass rule 0.
+
+3. Harm gate. L90_own = D_own - 1.476 x SE_own > -6 (as NOP's step 3).
+
+4. Own-rule test. OWN_TEST PASS iff the step-2 test on own totals is significant with D_own > 0.
+
+5. Decision, in this order (exhaustive; exactly one word):
+   ADOPT       D_osr > 0, significant, and the harm gate holds.
+   DROP        D_osr > 0, significant, and the harm gate fails (harm to stopping not excluded).
+   DROP        D_osr < 0 and significant (the second round lowers reaching).
+   UNRESOLVED  otherwise (|t| <= 2.571, including D_osr = 0).
+
+6. What follows each word.
+   ADOPT: DAG2's recipe becomes the base for later arms after a fourth run (seed 20, tag p1s20); it enters the deployed
+     recipe only with OWN_TEST PASS and P1 item 6's frozen confirmation, whose criterion is fixed in its own rule.
+   DROP (either case): X2's recipe stays the base; a second on-policy round of this form (same 150 episodes, 0.25 + 0.25)
+     is retired. No variant of it is queued without a design record.
+   UNRESOLVED: no claim. Stated now, before any result: the record's power figures (reports/nav_next_arm_p1.md sections 1
+     and 3) give P1 at 3 vs 4 an 80% detectable size of 15.4-18.9 of 84 on osr_exec at the measured spread, and DAG2 a
+     planned effect of +3 to +9 (power 0.15-0.20), so UNRESOLVED is the expected first word (about 0.8). It leads to
+     exactly one further read, EXPLORATORY, at 6 runs against 6: reference seeds 21 and 22 (stage/nav_noise/
+     make_x2_seed_job.sh accepts them; already present if NOP's UNRESOLVED path ran them) and DAG2 seeds 20, 21 and 22
+     (make_dag2_job.sh tags p1s20, p1s21, p1s22); steps 1-5 once more with df 10, |t| > 2.228, harm gate t(0.90, 10) =
+     1.372; words EXPLORATORY_ADOPT, EXPLORATORY_DROP, EXPLORATORY_UNRESOLVED. Its 80% detectable size is about 12.6 of 84
+     at the three-run SD, still above +6. Cost: 5 more 4-GPU runs of about 58 min (2 reference + 3 DAG2) = 4.9 block-hours
+     and 15 traces = 6.0 single-GPU trace-hours (3 DAG2 runs only, if reference seeds 21-22 exist: 2.9 block-hours and
+     3.6 trace-hours). The two reads together carry about 0.08 false positives (simulated for NOP's rule), not 0.05.
+     Nothing is adopted from an exploratory read: EXPLORATORY_ADOPT adopts nothing and can only motivate a new P1 arm on
+     new seeds; EXPLORATORY_DROP and EXPLORATORY_UNRESOLVED retire this form of the second round as DROP does. There is
+     no third read.
+
+7. Reported beside the decision, deciding nothing: D, t and the 95% interval for own, walk and the full-trace oracle;
+   per-run totals; never-reach and blocked-end counts per run; each run's closed-loop AUROC (p_stop vs goal < 1 m) and
+   median distance at STOP. No other measure, subset, episode filter, threshold or test enters the decision.

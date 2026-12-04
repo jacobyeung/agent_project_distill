@@ -1,0 +1,33 @@
+Reading rule v2 for arm DAG2 under protocol P1 (lane spatial_v2_v11/nav_dag2_build, trinity-2-18; written 2026-12-04 EST
+after the read-only cross-check by Gemini 4 Neon (stage/nav_dag2/neon_read/final_v1.md, VERDICT ISSUES) and still before
+any DAG2 training job, run, trace or result exists). It amends dag2_reading_rule_v1.txt (sha256 bccd67e1...) in the places
+below; everything not named here is unchanged. The reader stage/nav_dag2/read_noise_series_dag2.py (sha256 d878355f06e9...)
+pins v1, this file and NOP's rule v2 by sha256 and refuses to read if any changed; it runs the run-summary comparer
+stage/nav_dag2/compare_run_summary_dag2.py (sha256 92dc8bba3c77...). A changed reader or comparer needs a recorded reason in
+logs/nav_dag2/status.txt before any DAG2 result exists, else the read is invalid.
+
+When DAG2 runs (replaces v1's first paragraph). Only after an anchored "ARM_READOUT NOP DROP (worse)" line (NOP's first
+case: D_osr < 0, significant) or an "EXPLORATORY_DROP" line of NOP's second read whose case is "worse" (D_osr < 0); never
+after either read's harm-gate DROP (case better_but_harm), and only after "COLLECT_CHECK OK" in logs/nav_dag2/status.txt.
+
+Failures (rule 0, defined).
+  - A training run has failed when its job leaves the queue without TRAIN_COMPLETE under its run prefix, or when its
+    run_summary.json fails compare_run_summary_dag2.py (for example nonfinite_steps > 0). Its feeder writes
+    "SEED_FAILED p1s<seed> ..."; it is resubmitted once, unchanged except the tag p1s<seed>r (make_dag2_job.sh), and read
+    as dag2<seed>r. A second failure of the same seed leaves that read with too few runs: NOT_READ.
+  - A trace has failed when its job leaves the queue without EVAL_COMPLETE, including a parity-check failure. It is
+    resubmitted once under the same name (go_dag2_trace.sh allows two submissions per name); the finisher is restarted by
+    hand after the resubmitted trace's TRACE_DONE. A second failure fails rule 0 for that run: NOT_READ.
+  - No failure is ever answered by a different seed, a different checkpoint, a different episode set or a trace setting.
+
+Every later read uses the same rule 0 and the same failure rules: the fourth run for ADOPT (tag p1s20, resubmission
+p1s20r; if both fail, DAG2 is NOT_ADOPTED and X2 stays the base) and the exploratory read (DAG2 seeds 20, 21, 22 with
+resubmissions p1s20r-p1s22r; reference seeds 21 and 22 built by stage/nav_noise/make_x2_seed_job.sh, checked by
+stage/nav_noise/compare_run_summary_seed.py against X2 and bound to their own final_bundle listings). The exploratory read
+needs six runs per side passing rule 0, else "ARM_READOUT DAG2 EXPLORATORY NOT_READ" and nothing follows.
+
+UNRESOLVED (step 6, made explicit). The exploratory 6-vs-6 read is mandatory after a first-read UNRESOLVED, whatever the
+sign of D_osr; there is no futility cutoff and no option to skip it. It runs at the next 4-GPU time given to navigation.
+
+State counts (rule 0). "The state count COLLECT_DONE printed" means its usable count (train_mask states, printed as
+"usable N"), which is what the trainer counts as onpolicy_b_states; the episode count is its "episodes N".
