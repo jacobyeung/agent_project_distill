@@ -1,0 +1,366 @@
+--- stage/n3_gate/gate_v3s/gate_readout_v3s.py
++++ stage/n3m05_gate/gate_v3t/gate_readout_v3t.py
+@@ -1,8 +1,11 @@
+-"""Gate read-out v3s: gate_readout_v3.py (frozen, 3c3c9ed1) changed only for S3NN_NATIVE_BINDING_RULING (1), (4), (5)
+-(stage/n3_gate/make_gate_v3s.py). It reads one candidate: label s3nn_native, weights sha e58af63c, given
+---native-ruled by gate_verdict_v3s.sh; its shard receipts must carry the ruled builder_kwargs (else exit 3, which the shell
+-turns into NOT A GATE VERDICT); the v1.2b reference row must not carry layout switches; the freeze check also needs the
+-ruling line and FROZEN_MANIFEST_V3S.sha256; a seal prints the claim qualifier. Everything else is the frozen tool.
++"""Gate read-out v3t: gate_readout_v3s.py (stage/n3_gate/gate_v3s, 6b8a9552; itself gate_readout_v3.py, frozen 3c3c9ed1,
++changed for S3NN_NATIVE_BINDING_RULING) changed only for N3M05_NATIVE_BINDING_RULING (stage/n3m05_gate/make_gate_v3t.py).
++It reads one candidate: label n3m05_native, weights sha 3c1d7039, a merged checkpoint (language model 0.5 x N3 + 0.5 x the
++matched control, every other tensor N3's), given --native-ruled by gate_verdict_v3t.sh; its shard receipts must carry the
++ruled builder_kwargs (else exit 3); the freeze check also needs the user's USER_THIRD_LOOK_RULING line naming this sha,
++before a binding ruling line that names that line's sha256 and FROZEN_MANIFEST_V3T.sha256; claims use MERGE_CLAIM_RULING's
++words and carry the four disclosures (third candidate, merged recipe, selected on development data, development rule).
++Everything else is the frozen tool.
+ 
+ Gate read-out v3 for R1-dev predictions: T3, T4(i), T4(ii), T4(v), the flag and the outcome.
+ 
+@@ -74,14 +77,24 @@
+     "v12b": "c0cb4050368be98e8660fe850b6b7899e53c8f683245c8dd25ddee03ebb2970e",
+     "b1p": "2ecaebaba084aadf6e3cb18f2a4c8db66629a2128d450462e99639de91e8d95b",
+ }
+-# S3NN_NATIVE_BINDING_RULING (1), (4): the one ruled exception to V5.2 rule 6 and its inference configuration
+-NATIVE_LABEL, NATIVE_SHA = "s3nn_native", "e58af63c1efccd3ec880a541c1e109102a2cfb368a2401cbc31406c42b35c428"
++# N3M05_NATIVE_BINDING_RULING (1), (4): the one ruled exception to V5.2 rule 6 and its inference configuration
++NATIVE_LABEL, NATIVE_SHA = "n3m05_native", "3c1d7039b7b026219d8d42d60a3caa86027a5ab5d8211f78186364cc3c0cb129"
+ NATIVE_BKW = {"num_views": 16, "vis_placement": "user_turn", "vis_markers": "on", "mrope_mode": "native"}
+-# S3NN_NATIVE_CLAIM_RULING: the subject every claim sentence of this candidate uses
+-S3NN_SUBJECT = ("a Spatial-V2 checkpoint trained and read on the backbone's native input layout (N3, weights "
+-                f"{NATIVE_SHA[:16]}...; the second candidate read on R1-dev, read after the first candidate's verdict "
+-                f"(v12b_native, outcome 3, do not seal) was known)")
+-NATIVE_SHARDS_WANT = None   # S3NN_NATIVE_BINDING_RULING (4): the shard count the registration note records
++# MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING: the merged candidate's two parents, the merge, and the claim subject
++MERGE_PARENT_N3 = "e58af63c1efccd3ec880a541c1e109102a2cfb368a2401cbc31406c42b35c428"
++MERGE_PARENT_B1P = "1aaaf5c3104640d4567a2f818e4a194202295a9c43d4c475111841dd8c92be89"
++MERGE_TOOL_SHA, MERGE_JOB = "18815588148d92bc5017c8dd29914158c0690006ca47f0967438fee6a94b9c44", "180128"
++N3M05_SUBJECT = ("one Spatial-V2 checkpoint, whose language model averages the Spatial-V2 and the matched-control weights "
++                 f"(n3m05, weights {NATIVE_SHA[:16]}...: 0.5 x Spatial-V2 N3 {MERGE_PARENT_N3[:16]}... + 0.5 x the matched "
++                 f"control B1' LR 2e-6 {MERGE_PARENT_B1P[:16]}...; every other tensor N3's), read with the backbone's native "
++                 "input layout,")
++N3M05_CLAIM_TAIL = ("; it was the third checkpoint read on R1-dev, read after two verdicts were known; half of its language "
++                    "model is the matched control's own weights, so this is a comparison with one of its own two parents, "
++                    "not between independent models; interpolation strength 0.5 was kept among three read on development "
++                    "data; the development rule fixed beforehand was INCONCLUSIVE (one R0-dev habit band, counting answers "
++                    "of 1, 15.32% against a ceiling of 15.00%; the control reads 15.58%); no sentence about the geometry "
++                    "stages or the geometry pathway (MERGE_CLAIM_RULING, V2.5, V2.8)")
++NATIVE_SHARDS_WANT = None   # N3M05_NATIVE_BINDING_RULING (4): the shard count the registration note records
+ NATIVE_SWITCH_KEYS = ("vis_placement", "vis_markers", "mrope_mode")
+ NATIVE_CODE_SHA = "5333ddb64e4799e3d08c2ba82364fc7cda89abf955f8cdf431b605df8ff1c9fa"
+ NATIVE_SWITCHES = "--bundle-vis-placement user_turn --bundle-vis-markers on --bundle-mrope native"
+@@ -228,7 +241,7 @@
+         if not isinstance(listed, list) or not listed or len(set(listed)) != len(listed) or set(listed) != set(members):
+             raise ValueError(f"{uri}: the shard receipts in the tar are not exactly the merged receipt's list (V1.2)")
+         n_sh = len(listed)
+-        if want_bkw is not None and n_sh != NATIVE_SHARDS_WANT:   # S3NN_NATIVE_BINDING_RULING (4)
++        if want_bkw is not None and n_sh != NATIVE_SHARDS_WANT:   # N3M05_NATIVE_BINDING_RULING (4)
+             raise ValueError(f"{uri}: {n_sh} shard receipts, not the {NATIVE_SHARDS_WANT} shard(s) the registration note records")
+         if merged.get("num_shards") != n_sh or set(listed) != {f"receipt_shard{i:02d}of{n_sh:02d}.json" for i in range(n_sh)}:
+             raise ValueError(f"{uri}: the merged receipt's shard count or shard names are not the producer's (V1.2)")
+@@ -245,12 +258,12 @@
+             nv = (sr.get("builder_kwargs") or {}).get("num_views")
+             if nv is not None and nv != 16:
+                 raise ValueError(f"{uri}: a shard showed {nv} views, not 16 (V1.2)")
+-            if want_bkw is not None and sr.get("builder_kwargs") != want_bkw:   # S3NN_NATIVE_BINDING_RULING (4)
++            if want_bkw is not None and sr.get("builder_kwargs") != want_bkw:   # N3M05_NATIVE_BINDING_RULING (4)
+                 raise ValueError(f"{uri}: shard {nm} records builder_kwargs {sr.get('builder_kwargs')}, not the ruled "
+                                  f"native-layout configuration {want_bkw}")
+             if forbid_native and any(k_ in (sr.get("builder_kwargs") or {}) for k_ in NATIVE_SWITCH_KEYS):
+                 raise ValueError(f"{uri}: shard {nm} records layout switches; the v1.2b reference row is its raw-prefix "
+-                                 f"reading (S3NN_NATIVE_BINDING_RULING (1))")
++                                 f"reading (N3M05_NATIVE_BINDING_RULING (1))")
+             want_pf = f"preds_shard{sr.get('shard_idx', -1):02d}of{n_sh:02d}.jsonl" if isinstance(sr.get("shard_idx"), int) else None
+             pf = f"out/{sr.get('preds_file')}"
+             if sr.get("preds_file") != want_pf or pf not in names:
+@@ -869,8 +882,8 @@
+ 
+ def no_qa(a):
+     """V5.1 / A3.2: with the QA checks unavailable, a geometry or slot FAIL still decides outcome 2; otherwise PENDING."""
+-    if a.candidate_sha == NATIVE_SHA and not native_ok(a) and not (a.reference_test or a.constructed_test):   # S3NN_NATIVE_BINDING_RULING
+-        raise SystemExit("s3nn_native (e58af63c) is read only by gate_verdict_v3s.sh: label s3nn_native with --native-ruled")
++    if a.candidate_sha == NATIVE_SHA and not native_ok(a):   # N3M05_NATIVE_BINDING_RULING; no reference or constructed exception (finding 8)
++        raise SystemExit("n3m05_native (3c1d7039) is read only by gate_verdict_v3t.sh: label n3m05_native with --native-ruled")
+     if a.candidate_sha in REF_SHA.values() and not (a.reference_test or a.constructed_test):
+         raise SystemExit("the candidate sha is a reference arm's; it can be read only with --reference-test (V5.2 rule 6)")
+     tag = tag_of(a)
+@@ -888,8 +901,8 @@
+     else:
+         print(f"OUTCOME: {tag}PENDING (QA checks unavailable: {a.no_qa}; T4(iii)={v3[0]} T4(iv)={v4[0]}). Fetch or repair the "
+               f"R1-dev predictions and print the verdict again; a completed R1-dev evaluation is never repeated (V5.2).")
+-    if native_ok(a):   # S3NN_NATIVE_BINDING_RULING: the disclosure on the no-QA path too
+-        print_s3nn_disclosure()
++    if native_ok(a):   # N3M05_NATIVE_BINDING_RULING: the disclosure on the no-QA path too
++        print_n3m05_disclosure()
+ 
+ 
+ def kv(items, what, keys=B1P_NAMES):
+@@ -978,64 +991,115 @@
+         return False, "the manifest omits a verdict file"
+     if any(sha256(WS / "stage/gate_v3" / f) != h for f, h in rows.items()):
+         return False, "a tool file differs from the manifest"
+-    ok_n, why_n = native_freeze_ok()   # S3NN_NATIVE_BINDING_RULING (5)
++    ok_n, why_n = native_freeze_ok()   # N3M05_NATIVE_BINDING_RULING (5)
+     if not ok_n:
+         return False, why_n
+     return True, "frozen"
+ 
+ 
+-V3S_DIR = WS / "stage/n3_gate/gate_v3s"
+-V3S_REQUIRED = ("gate_verdict_v3s.sh", "gate_readout_v3s.py")
+-
+-
+-def print_s3nn_disclosure():
+-    """S3NN_NATIVE_BINDING_RULING; S3NN_NATIVE_CLAIM_RULING: printed beside every outcome of this candidate."""
+-    print("- Second candidate (S3NN_NATIVE_BINDING_RULING): this candidate is the second one registered for R1-dev in this "
+-          "campaign. The first, v12b_native (v1.2b weights read with the native layout), got outcome 3, do not seal, on "
+-          "2026-12-03 (logs/v12b_native/verdict_v3n_v12b_native/20261203T063657Z/verdict.md); its verdict and its "
+-          "per-family R1-dev numbers were known while this checkpoint was trained and when it was screened on R0-dev. Its "
+-          "recipe and its R0-dev screen were fixed before that verdict (reports/design_qa_native_retrain.md section 3); "
+-          "N3_WEAK_CLAIM_SCREEN_RULING was written after it. Every threshold of GATE_V3.md is unchanged. Over two reads, a "
+-          "candidate that truly ties the control shows BEATS on at least one with nominal probability at most about 0.05.")
+-    print(f"- Inference configuration: trained on the backbone's native input layout and read through the bundle reader "
+-          f"with the same layout (evaluator build {NATIVE_CODE_SHA[:16]}..., {NATIVE_SWITCHES}); the bundle's declared "
+-          f"vis_layout is not read by that build, the switches carry the layout")
++V3T_DIR = WS / "stage/n3m05_gate/gate_v3t"
++V3T_REQUIRED = ("gate_verdict_v3t.sh", "gate_readout_v3t.py")
++
++
++def print_n3m05_disclosure():
++    """N3M05_NATIVE_BINDING_RULING; N3M05_NATIVE_CLAIM_RULING; MERGE_CLAIM_RULING; SLOT_REUSE_RULING: beside every outcome."""
++    print("- Third candidate (N3M05_NATIVE_BINDING_RULING; USER_THIRD_LOOK_RULING): this candidate is the third one read on "
++          "R1-dev in this campaign, read after two verdicts were known: v12b_native (outcome 3, do not seal, 2026-12-03 01:36 "
++          "EST; logs/v12b_native/verdict_v3n_v12b_native/20261203T063657Z/verdict.md) and s3nn_native = N3, one of this "
++          "checkpoint's two parents (outcome 3, 2026-12-03 15:31 EST; logs/n3_gate/verdict_v3s_s3nn_native/20261203T203112Z/"
++          "verdict.md). Both failed the direction-medium floor against v1.1 and the matched-control comparison; this "
++          "checkpoint was built after both verdicts (N3M05_DEV_RULING, 2026-12-03 17:13 EST) to repair the family R1-dev "
++          "showed failing; a third read needs the user's decision line (USER_THIRD_LOOK_RULING; the verdict shell stops "
++          "without it). Every threshold of GATE_V3.md is unchanged. Treated as three separate valid tests, a candidate that "
++          "truly ties the control would show BEATS on at least one with nominal probability at most about 0.075; that "
++          "bound does not apply to a candidate designed after seeing which family failed on the holdout, as this one was.")
++    print(f"- Merged recipe (MERGE_CLAIM_RULING): half of this checkpoint's language model is the matched control's own "
++          f"weights: language model = 0.5 x Spatial-V2 N3 (sha256 {MERGE_PARENT_N3}) + 0.5 x the matched control B1' LR "
++          f"2e-6 (sha256 {MERGE_PARENT_B1P}); every other tensor is N3's (merge tool sha256 {MERGE_TOOL_SHA}, job "
++          f"{MERGE_JOB}). A comparison against that control is therefore a comparison with one of its own two parents, not "
++          f"between independent models, and part of any closeness to the control is built in. Every outcome is attributed "
++          f"to the merged recipe, never to the geometry stages; 'the geometry stages, as trained, improve question "
++          f"answering' is not available to this candidate.")
++    print("- Selected on development data: interpolation strength 0.5 was named before any merge existed (N3M05_DEV_RULING); "
++          "strengths 0.25 (n3m025) and 0.75 (n3m075) were read on the same development data as dose points before any "
++          "decision on a holdout reading (DOSE in logs/n3m05_read/status.txt; DOSE_RULE and DOSE_SUMMARY in "
++          "logs/merge_dose/status.txt), so the strength read here was kept after all three strengths' development "
++          "numbers were known.")
++    print("- Development rule fixed beforehand (N3M05_DEV_RULING): INCONCLUSIVE (N3M05_RULE, logs/n3m05_read/status.txt). "
++          "Every clause passed except one R0-dev habit band: answers of 1 on counting, 15.32% against a ceiling of 15.00%; "
++          "the matched control itself reads 15.58% on that band (CONTEXT_HABITS, logs/merge_dose/status.txt).")
++    print(f"- Inference configuration: read through the bundle reader with the backbone's native input layout, N3's own "
++          f"layout (evaluator build {NATIVE_CODE_SHA[:16]}..., {NATIVE_SWITCHES}); the bundle's declared vis_layout is "
++          f"not read by that build, the switches carry the layout")
+     print("- Two readers: the difference against the control is measured between two readers (this bundle reader; the "
+           "control's HF native reader), whose residual on the control's own weights was +0.19 [-0.17, +0.57] macro on "
+           "R0-dev (F5 r1)")
+-    print("- Slot use: the R0-dev screen used the gate's 1,000-item slot subset as a pass filter (N3_SLOT), so the "
+-          "official slot attempt is not independent of this candidate's selection")
+-    print("- Room size on R0-dev: room size alone contributed most of the screen's +1.56 macro difference against the "
+-          "control (+12.24 on its 98 items); the gate counts the less favourable of its results with and without room "
+-          "size (V2.7)")
++    print("- Slot use (SLOT_REUSE_RULING): the development rule used the gate's 1,000-item slot subset as a pass filter "
++          "(N3M05_SLOT, drop +2.28 pp), so the official slot attempt is not independent of this candidate's selection")
++    print("- Room size on R0-dev: room size contributed about +0.85 of the +2.52 macro difference against the control "
++          "(+7.65 on its 98 items); the gate counts the less favourable of its results with and without room size (V2.7)")
+ 
+ 
+ def native_ok(a):
+-    """S3NN_NATIVE_BINDING_RULING (1): the one exception to V5.2 rule 6, set only by gate_verdict_v3s.sh."""
++    """N3M05_NATIVE_BINDING_RULING (1): the one exception to V5.2 rule 6, set only by gate_verdict_v3t.sh."""
+     return bool(getattr(a, "native_ruled", False)) and a.candidate_sha == NATIVE_SHA and a.candidate_label == NATIVE_LABEL
+ 
+ 
++def _et_epoch(line):
++    """'YYYY-MM-DD HH:MM:SS EST|EDT ...' -> UTC epoch seconds, or None."""
++    import calendar, time
++    off = {"EST": 5, "EDT": 4}.get(line[20:23])
++    try:
++        return calendar.timegm(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S")) + 3600 * off if off else None
++    except ValueError:
++        return None
++
++
+ def native_freeze_ok():
+-    """S3NN_NATIVE_BINDING_RULING (5): one ruling line naming FROZEN_MANIFEST_V3S.sha256, whose files verify."""
++    """USER_THIRD_LOOK_RULING; N3M05_NATIVE_BINDING_RULING (5): exactly one user decision line naming this sha, then exactly
++    one binding ruling line, later than it, naming that line's sha256 and FROZEN_MANIFEST_V3T.sha256, whose files verify."""
+     rl = WS / "logs/gate_v3/rulings.txt"
+-    lines = [l for l in rl.read_text().splitlines() if re.match(r"\S+ \S+ E[SD]T S3NN_NATIVE_BINDING_RULING ", l)] \
+-        if rl.is_file() else []
++    txt = rl.read_text().splitlines() if rl.is_file() else []
++    ul = [l for l in txt if re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} E[SD]T USER_THIRD_LOOK_RULING ", l)
++          and l.endswith(f"authorises one third R1-dev reading, of n3m05 weights sha256 {NATIVE_SHA}, under GATE_V3.md unchanged")]
++    ul_all = [l for l in txt if re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} E[SD]T USER_THIRD_LOOK_RULING ", l) and NATIVE_SHA in l]
++    if len(ul) != 1 or len(ul_all) != 1:   # pass-2 finding 2: a later refusal or a second record contradicts
++        return False, (f"{len(ul)} USER_THIRD_LOOK_RULING lines naming {NATIVE_SHA[:16]} in logs/gate_v3/rulings.txt "
++                       "(exactly one, the user's decision, is needed)")
++    lines = [l for l in txt if re.match(r"\S+ \S+ E[SD]T N3M05_NATIVE_BINDING_RULING ", l)]
+     if len(lines) != 1:
+-        return False, f"{len(lines)} S3NN_NATIVE_BINDING_RULING lines in logs/gate_v3/rulings.txt (exactly one needed)"
++        return False, f"{len(lines)} N3M05_NATIVE_BINDING_RULING lines in logs/gate_v3/rulings.txt (exactly one needed)"
++    if f"user decision line sha256 {hashlib.sha256(ul[0].encode()).hexdigest()})" not in lines[0]:
++        return False, "the N3M05_NATIVE_BINDING_RULING line does not name the USER_THIRD_LOOK_RULING line's sha256"
++    if _et_epoch(ul[0]) is None or _et_epoch(lines[0]) is None or not _et_epoch(ul[0]) < _et_epoch(lines[0]):
++        return False, "the USER_THIRD_LOOK_RULING line does not predate the N3M05_NATIVE_BINDING_RULING line"
+     named = re.findall(r"manifest sha256 ([0-9a-f]{64})", lines[0])
+-    mf = V3S_DIR / "FROZEN_MANIFEST_V3S.sha256"
++    mf = V3T_DIR / "FROZEN_MANIFEST_V3T.sha256"
+     if len(named) != 1 or not mf.is_file() or sha256(mf) != named[0]:
+-        return False, "FROZEN_MANIFEST_V3S.sha256 is not the one the ruling names"
++        return False, "FROZEN_MANIFEST_V3T.sha256 is not the one the ruling names"
+     rows = {}
+     for l in mf.read_text().splitlines():
+         m = re.fullmatch(r"([0-9a-f]{64})  (\S+)", l)
+         if not m or m.group(2) in rows:
+-            return False, "a malformed or duplicated v3s manifest line"
++            return False, "a malformed or duplicated v3t manifest line"
+         rows[m.group(2)] = m.group(1)
+-    if any(f not in rows for f in V3S_REQUIRED):
+-        return False, "the v3s manifest omits a verdict file"
+-    if any(sha256(V3S_DIR / f) != h for f, h in rows.items()):
+-        return False, "a v3s tool file differs from its manifest"
++    if any(f not in rows for f in V3T_REQUIRED):
++        return False, "the v3t manifest omits a verdict file"
++    if any(sha256(V3T_DIR / f) != h for f, h in rows.items()):
++        return False, "a v3t tool file differs from its manifest"
++    # cross-check finding 1: the read-out, run directly, also needs the claim ruling, the confirmation and the registration
++    cl = [l for l in txt if re.match(r"\S+ \S+ E[SD]T N3M05_NATIVE_CLAIM_RULING ", l)]
++    stf = WS / "logs/n3m05_gate/status.txt"
++    cf = [l for l in (stf.read_text().splitlines() if stf.is_file() else [])
++          if re.match(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} E[SD]T CANDIDATE_CONFIRMED n3m05_native( |$)", l)]
++    atf = WS / "logs/gate_v3/r1dev_attempts.tsv"
++    reg = [r.split("\t") for r in (atf.read_text().splitlines() if atf.is_file() else []) if r.startswith(f"candidate:{NATIVE_SHA[:16]}\t1\t")]
++    tb = _et_epoch(lines[0])
++    if len(cl) != 1 or not cf or not reg or len(reg[0]) < 7:
++        return False, "no single claim ruling, confirmation and attempt-1 registration of this candidate yet"
++    tc, tr = _et_epoch(cf[0]), _et_epoch(reg[0][6])
++    if None in (tb, tc, tr, _et_epoch(cl[0])) or not (_et_epoch(cl[0]) < tr and tb < tc < tr):
++        return False, "the binding ruling, claim ruling, confirmation and registration are not in order"
+     return True, "frozen"
+ 
+ 
+@@ -1084,16 +1148,18 @@
+     ap.add_argument("--candidate-livelog", default=None, help="the candidate's own job log from its registered live-log prefix")
+     ap.add_argument("--attestation-registered-sha", default=None, help="the attestation sha256 registered with the read")
+     ap.add_argument("--native-shards", type=int, default=None,
+-                    help="set only by gate_verdict_v3s.sh: the shard count the counted attempt's registration note records")
++                    help="set only by gate_verdict_v3t.sh: the shard count the counted attempt's registration note records")
+     ap.add_argument("--native-ruled", action="store_true",
+-                    help="set only by gate_verdict_v3s.sh: read label s3nn_native / sha e58af63c under S3NN_NATIVE_BINDING_RULING")
++                    help="set only by gate_verdict_v3t.sh: read label n3m05_native / sha 3c1d7039 under N3M05_NATIVE_BINDING_RULING")
+     a = ap.parse_args()
+     global NATIVE_SHARDS_WANT
+-    NATIVE_SHARDS_WANT = a.native_shards   # S3NN_NATIVE_BINDING_RULING (4)
++    NATIVE_SHARDS_WANT = a.native_shards   # N3M05_NATIVE_BINDING_RULING (4)
++    if a.candidate_label == NATIVE_LABEL and a.candidate_sha != NATIVE_SHA and a.candidate_sha not in REF_SHA.values():   # finding 5 (reference shas: V5.2 rule 6 refuses them below)
++        raise SystemExit("label n3m05_native is read only with weights sha 3c1d7039... (N3M05_NATIVE_BINDING_RULING (1))")
+     if a.no_qa is not None:
+         return no_qa(a)
+-    if a.candidate_sha == NATIVE_SHA and not native_ok(a) and not (a.reference_test or a.constructed_test):   # S3NN_NATIVE_BINDING_RULING
+-        raise SystemExit("s3nn_native (e58af63c) is read only by gate_verdict_v3s.sh: label s3nn_native with --native-ruled")
++    if a.candidate_sha == NATIVE_SHA and not native_ok(a):   # N3M05_NATIVE_BINDING_RULING; no reference or constructed exception (finding 8)
++        raise SystemExit("n3m05_native (3c1d7039) is read only by gate_verdict_v3t.sh: label n3m05_native with --native-ruled")
+     if a.candidate_sha in REF_SHA.values() and not (a.reference_test or a.constructed_test):
+         raise SystemExit("the candidate sha is a reference arm's (v1.1, B0, v1.2b or B1'); it can be read only with "
+                          "--reference-test, which never produces a gate verdict (V5.2 rule 6)")
+@@ -1102,13 +1168,13 @@
+         try:
+             a.candidate, a.candidate_receipt, th, ph, rcb = load_tar(a.candidate_tar, "tar:candidate",
+                                                                     NATIVE_BKW if native_ok(a) else None)
+-        except ValueError as e:   # S3NN_NATIVE_BINDING_RULING (4): not the ruled configuration -> exit 3, never a verdict
++        except ValueError as e:   # N3M05_NATIVE_BINDING_RULING (4): not the ruled configuration -> exit 3, never a verdict
+             if native_ok(a) and "not the ruled native-layout configuration" in str(e):
+                 print(f"NATIVE_CONFIGURATION_MISMATCH: {e}")
+                 sys.exit(3)
+             raise
+         prov["candidate"] = f"{a.candidate_tar} tar sha256 {th} predictions sha256 {ph}"
+-        if native_ok(a):   # S3NN_NATIVE_BINDING_RULING (4); a reprint compares this line too (V5.2 rule 4)
++        if native_ok(a):   # N3M05_NATIVE_BINDING_RULING (4); a reprint compares this line too (V5.2 rule 4)
+             prov["candidate configuration"] = (f"every shard receipt records builder_kwargs {json.dumps(NATIVE_BKW, sort_keys=True)}; "
+                                                f"code build {NATIVE_CODE_SHA[:16]}... bound by the verdict shell")
+         if not a.constructed_test or a.candidate_uri:   # the verdict shell always passes the registered prefix
+@@ -1122,7 +1188,7 @@
+     if not a.candidate:
+         raise SystemExit("--candidate (or --candidate-tar) is required unless --no-qa is given")
+     if native_ok(a) and not a.candidate_tar:
+-        raise SystemExit("the native-layout candidate is read only from its receipts tar (S3NN_NATIVE_BINDING_RULING (4))")
++        raise SystemExit("the native-layout candidate is read only from its receipts tar (N3M05_NATIVE_BINDING_RULING (4))")
+     if a.candidate_source != "bundle" and not (a.reference_test or a.constructed_test):
+         raise SystemExit("--candidate-source other than bundle is allowed only with --reference-test")
+     cons = a.constructed_test
+@@ -1478,10 +1544,9 @@
+     if ver["iv"][0] in ("PASS", "FAIL"):  # V2.8 diagnostic only: an absolute slot-shuffle drop of at least 1.0 pp
+         try:
+             dc = float(json.loads(Path(a.slot_verdict).read_text())["candidate_drop_pp"])
+-            if native_ok(a):   # S3NN_NATIVE_CLAIM_RULING
+-                print(f"  - slot-shuffle drop {dc:+.2f} pp: {'at least' if round(dc, 9) >= 1.0 else 'below'} 1.0 pp (reported, not "
+-                      f"gated; a geometry sentence also needs its item and scene-clustered intervals to exclude 0 and N3's "
+-                      f"wrong-scene loss >= 1.0 macro with intervals excluding 0, S3NN_NATIVE_CLAIM_RULING; this tool decides neither)")
++            if native_ok(a):   # MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING
++                print(f"  - slot-shuffle drop {dc:+.2f} pp (reported, not gated; under MERGE_CLAIM_RULING no sentence about the "
++                      f"geometry stages or the geometry pathway follows from this candidate's verdict)")
+             else:
+                 print(f"  - slot-shuffle drop {dc:+.2f} pp: {'at least' if round(dc, 9) >= 1.0 else 'below'} 1.0 pp (reported, not "
+                       f"gated; with the wrong-scene diagnostic D-WS it is what a sentence that the answers use the geometry pathway needs)")
+@@ -1497,39 +1562,31 @@
+     else:
+         name, cond, act = OUTCOMES[row]
+         print(f"OUTCOME: {tag}{row} {name}: {cond} ({why})\n{act_label}: {act}")
+-        if native_ok(a) and row in ("1S", "1W"):   # S3NN_NATIVE_CLAIM_RULING
+-            print("- Scope (S3NN_NATIVE_CLAIM_RULING): the claim words in the action above are replaced by the wording "
+-                  "below, which names this checkpoint and its layout; any sentence citing this verdict states that it is "
+-                  "the second candidate read on R1-dev, after the first one's verdict was known")
++        if native_ok(a) and row in ("1S", "1W"):   # MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING
++            print("- Merged-recipe scope (MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING): the claim words in the action above "
++                  "are replaced by the merged-recipe wording below, which names both parents; no sentence about the geometry "
++                  "stages or the geometry pathway is available to this candidate; every sentence citing this verdict carries "
++                  "the four disclosures printed after it (third candidate, merged recipe, selected on development data, the "
++                  "development rule's result)")
+         if row == "1W":
+-            if native_ok(a):   # S3NN_NATIVE_CLAIM_RULING
+-                print(f"- Claim wording (V2.5, S3NN_NATIVE_CLAIM_RULING), on R1-dev: {S3NN_SUBJECT} is "
+-                      f"{t4v_wording('MATCHES', [x for v in lows.values() for x in v])}, the matched control being a plain QA "
+-                      f"fine-tune of its backbone on the same rows (room-level bounds), on R1-dev; on R0-dev room size alone "
+-                      f"contributed most of its screen difference against the control (+12.24 on 98 items), and the gate counted "
+-                      f"the less favourable of its results with and without room size (V2.7); no sentence that the geometry "
+-                      f"improves question answering or that the answers use the geometry pathway (V2.5, V2.8)")
++            if native_ok(a):   # MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING
++                print(f"- Claim wording (V2.5, MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING), on R1-dev: {N3M05_SUBJECT} is "
++                      f"{t4v_wording('MATCHES', [x for v in lows.values() for x in v])} on R1-dev (room-level bounds, the less "
++                      f"favourable of its results with and without room size, V2.7){N3M05_CLAIM_TAIL}")
+             else:
+                 print(f"- Claim wording (V2.5): {t4v_wording('MATCHES', [x for v in lows.values() for x in v])}")
+         elif row == "1S":
+             parts = [f"B1' trained on the same QA rows at LR {d[0][2:]}, read in the {d[1]} protocol: +{d[2]:.2f} macro points, "
+                      f"room-level 95% interval [{d[3]:+.2f}, {d[4]:+.2f}]" for d in desc.values()]
+-            if native_ok(a):   # S3NN_NATIVE_CLAIM_RULING: no geometry sentence from this tool
+-                print(f"- Claim wording (V2.5, S3NN_NATIVE_CLAIM_RULING), on R1-dev: {S3NN_SUBJECT}, trained on the same QA "
+-                      "rows as the matched control, is above that plain fine-tune of its backbone on R1-dev ("
+-                      + "; ".join(parts) + "); on R0-dev room size alone contributed most of its screen difference "
+-                      "against the control (+12.24 on 98 items), and this outcome holds with and without room size (V2.7)")
+-                print("- Geometry sentence (S3NN_NATIVE_CLAIM_RULING): 'the geometry stages, as trained, improve question "
+-                      "answering on R1-dev' is NOT printed by this tool. It is available only if, besides this BEATS, N3's native "
+-                      "slot-shuffle drop is >= 1.0 pp and its wrong-scene loss is >= 1.0 macro on R0-dev, each with item and "
+-                      "scene-clustered 95% intervals excluding 0 (reports/design_qa_native_retrain.md section 3; that wrong-scene "
+-                      "protocol is the design's, not GATE_V3.md V2.8's D-WS, so neither supports a sentence that the answers "
+-                      "use the geometry pathway); the orchestrator decides it from those two diagnostics, which change no outcome")
++            if native_ok(a):   # MERGE_CLAIM_RULING: the merged recipe, never the geometry stages
++                print(f"- Claim wording (V2.5, MERGE_CLAIM_RULING; N3M05_NATIVE_CLAIM_RULING), on R1-dev: {N3M05_SUBJECT} is "
++                      "above the matched control on R1-dev (" + "; ".join(parts) + "), with and without room size (V2.7)"
++                      + N3M05_CLAIM_TAIL)
+             else:
+                 print("- Claim wording (V2.5): Spatial-V2 beats a plain fine-tune of its backbone on the same QA rows on R1-dev ("
+                       + "; ".join(parts) + "); the geometry stages, as trained, improve question answering on R1-dev")
+-    if native_ok(a):   # S3NN_NATIVE_BINDING_RULING; S3NN_NATIVE_CLAIM_RULING (every outcome)
+-        print_s3nn_disclosure()
++    if native_ok(a):   # N3M05_NATIVE_BINDING_RULING; N3M05_NATIVE_CLAIM_RULING (every outcome)
++        print_n3m05_disclosure()
+     if t4v not in T4V_RANK:
+         print(f"- T4(v) detail: {t4v_why}")
+ 

@@ -1,0 +1,53 @@
+{
+ "attested_by": "lane spatial_v2_v11/n3m05_gate_prep (Claude Code on trinity-2-18), 2026-12-03",
+ "design_file": "reports/receipt_n3m05_merge_build.md",
+ "design_sha256": "514832e596b006b21fbf084f5caefbff4a9a1d92c2d61e801a7da196537a6b99",
+ "merge": {
+  "claim_ruling": "MERGE_CLAIM_RULING: every outcome is attributed to the merged recipe, never to the geometry stages",
+  "development_ruling": "N3M05_DEV_RULING (logs/gate_v3/rulings.txt, 2026-12-03 17:13:04 EST): built and read on development data only; not a gate candidate under that ruling; a third R1-dev reading is the user's decision",
+  "merge_created_et": "2026-12-03 17:26:13 EST",
+  "merge_job": "180128",
+  "merge_receipt": "logs/n3m05/merge_check/n3m05/merge_receipt.json",
+  "merge_receipt_sha256": "8a1670953ae1c5e53870baa591a5e05c97a8cd027b3cb2fa6368f67bcf841a57",
+  "merge_tool_sha256": "18815588148d92bc5017c8dd29914158c0690006ca47f0967438fee6a94b9c44",
+  "non_language_model_tensors": "1,835 tensors (7,466,115,248 bytes) byte-identical to N3's; header and model_config.json identical to N3's (MERGE_CHECK OK, 25 checks, logs/n3m05/status.txt 2026-12-03 17:26:49 EST)",
+  "parents_sha256": {
+   "matched_control_b1prime_lr2e-6_export": "1aaaf5c3104640d4567a2f818e4a194202295a9c43d4c475111841dd8c92be89",
+   "spatial_v2_n3_s3nn_native": "e58af63c1efccd3ec880a541c1e109102a2cfb368a2401cbc31406c42b35c428"
+  },
+  "parents_training_finished_et": {
+   "matched_control_b1prime_lr2e-6_export": "2026-12-01 23:41:14 EST",
+   "spatial_v2_n3_s3nn_native": "2026-12-03 12:26:13 EST"
+  },
+  "spec": "interp:0.5 (theta = theta_N3 + 0.5 * (theta_control - theta_N3) on the 427 language-model tensors; every other tensor N3's)",
+  "strength_selection": "0.5 was named in N3M05_DEV_RULING before any merge existed; 0.25 (n3m025 f8abf0e9) and 0.75 (n3m075 b7c31daa) were built by the same job as declared dose points (MERGE_PLAN 17:14:55 EST) and read on the same development data (DOSE, DOSE_RULE, DOSE_SUMMARY)"
+ },
+ "part1_what_the_candidate_is": {
+  "design_record": "N3M05_DEV_RULING (2026-12-03 17:13:04 EST) and the diagnosis lane's FIX_RANK final (logs/diag_dir_medium/status.txt, 2026-12-03 16:57:38 EST); build receipt reports/receipt_n3m05_merge_build.md (design_file)",
+  "label": "n3m05_native",
+  "third_candidate": "the third checkpoint proposed for R1-dev; the first two, v12b_native and s3nn_native (N3), got outcome 3 on 2026-12-03, and both verdicts and their per-family R1-dev numbers were known when n3m05 was conceived to repair direction medium, the family both failed",
+  "trained_before_read": "no training: the merge job 180128 ran 2026-12-03 17:15-17:32 EST with no R1-dev input; both parents finished training before it (N3 2026-12-03 12:26:13 EST, the control 2026-12-01 23:41:14 EST)",
+  "weights": "merged bundle gs://cmu-gpucloud-jjyeung/spatial_v2/diag_dir_medium_20261203/merge_n3/n3m05/consolidated_bundle; model_config.json byte-identical to N3's (declares vis_layout placement user_turn, markers true, mrope native)"
+ },
+ "part2_inference_configuration": {
+  "declared_layout_read_by_build": false,
+  "evaluator_build_sha256": "5333ddb64e4799e3d08c2ba82364fc7cda89abf955f8cdf431b605df8ff1c9fa",
+  "evaluator_build_uri": "gs://cmu-gpucloud-jjyeung/spatial_v2/v12b_native_20261202/code/spatial_v2_code_s3_v11_r1dev_f5layout.tar.zst",
+  "protocol": "bundle path, 32 new tokens, greedy, 16 of 32 views at 320 px, r1_dev",
+  "shard_builder_kwargs_expected": {
+   "mrope_mode": "native",
+   "num_views": 16,
+   "vis_markers": "on",
+   "vis_placement": "user_turn"
+  },
+  "switches": {
+   "--bundle-mrope": "native",
+   "--bundle-vis-markers": "on",
+   "--bundle-vis-placement": "user_turn"
+  }
+ },
+ "qa_rows_sha256_stage2": "42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792",
+ "qa_rows_sha256_stage3": "42678fed74853d5b40322536ffad2c766fbd49349efe88c32d56ae6805cd4792",
+ "training_finished_et": "2026-12-03 17:26:13 EST",
+ "weights_sha256": "3c1d7039b7b026219d8d42d60a3caa86027a5ab5d8211f78186364cc3c0cb129"
+}

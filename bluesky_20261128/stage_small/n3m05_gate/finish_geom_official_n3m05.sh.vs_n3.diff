@@ -1,0 +1,38 @@
+--- stage/n3_gate/finish_geom_official.sh
++++ stage/n3m05_gate/finish_geom_official_n3m05.sh
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env bash
+-# Detached finisher for N3's official T4(iii) geometry attempt (lane spatial_v2_v11/n3_to_gate).
+-#   setsid nohup bash finish_geom_official.sh <jobid> <label> >> logs/n3_gate/finish_geom_<jobid>.log 2>&1 < /dev/null &
++# Detached finisher for N3's official T4(iii) geometry attempt (lane spatial_v2_v11/n3m05_gate_prep).
++#   setsid nohup bash finish_geom_official_n3m05.sh <jobid> <label> >> logs/n3m05_gate/finish_geom_<jobid>.log 2>&1 < /dev/null &
+ # Waits for the gate's own watchdog (stage/gate_v2/watchdog_v2_1.sh) to end logs/gate_v2/watch_<jobid>_status.txt with
+ # WATCH_EXIT; if that watchdog is dead it polls sacct itself (one ssh per 2 min). Then downloads the three small geometry
+ # JSONs of the candidate and of v1.1 (pinned digests), checks the launcher-record binding the derived verdict tool applies
+@@ -10,16 +10,16 @@
+ set -uo pipefail
+ JOB="${1:?jobid}"; LABEL="${2:?label}"
+ WS=/scratch/jjyeung/orch_home_distill/bluesky_20261128
+-ST="${WS}/logs/n3_gate/status.txt"
++ST="${WS}/logs/n3m05_gate/status.txt"
+ WST="${WS}/logs/gate_v2/watch_${JOB}_status.txt"
+ WPID="${WS}/logs/gate_v2/watchdog_v2_1.pid"
+ GWATCH="${WS}/logs/gate_v2/watch_jobs_v2_1.txt"
+ G=/scratch/jjyeung/gcloud_local/gcloud_orchard.sh
+ PY=/scratch/jjyeung/envs/sam3_capretry_native_v1/bin/python
+-CSHA=e58af63c1efccd3ec880a541c1e109102a2cfb368a2401cbc31406c42b35c428
++CSHA=3c1d7039b7b026219d8d42d60a3caa86027a5ab5d8211f78186364cc3c0cb129
+ V11SHA=9d0dbf456b7ee47ead5dab1410967b0ae8f9a26283ef7ba61e5f45c8f00c77ad
+-D="${WS}/logs/n3_gate/geom_${JOB}"; mkdir -p "${D}/cand" "${D}/v11"
+-echo $$ > "${WS}/logs/n3_gate/finish_geom_${JOB}.pid"
++D="${WS}/logs/n3m05_gate/geom_${JOB}"; mkdir -p "${D}/cand" "${D}/v11"
++echo $$ > "${WS}/logs/n3m05_gate/finish_geom_${JOB}.pid"
+ now() { TZ=America/New_York date '+%Y-%m-%d %H:%M:%S'; }
+ say() { echo "$(now) EST $*" >> "${ST}"; echo "$(now) EST $*"; }
+ STATE=""; t0=$(date +%s); last_own=0
+@@ -65,4 +65,4 @@
+ rc=$?
+ V=$("${PY}" -B -I -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get("verdict"); print(v if d.get("candidate_bundle_sha256")==sys.argv[2] and str(d.get("v11_bundle_sha256","")).startswith(sys.argv[3]) else "INVALID(sha)")' "${D}/geom_verdict.json" "${CSHA}" "${V11SHA}" 2>/dev/null || echo UNREADABLE)
+ [ "${BIND}" = BOUND ] || V="INVALID(${BIND}: summary label/body/job not the launcher-recorded job)"
+-say "GEOM_OFFICIAL_RESULT ${V} job ${JOB} label ${LABEL} (T4(iii) attempt1 for sha e58af63c1efccd3e; stage/gate_v3/geom_compare_v3.py rc=${rc} against v1.1's pinned job-178441 files; binding ${BIND}; verdict ${D}/geom_verdict.json; compare output ${D}/geom_compare.out)"
++say "GEOM_OFFICIAL_RESULT ${V} job ${JOB} label ${LABEL} (T4(iii) attempt1 for sha 3c1d7039b7b02621; stage/gate_v3/geom_compare_v3.py rc=${rc} against v1.1's pinned job-178441 files; binding ${BIND}; verdict ${D}/geom_verdict.json; compare output ${D}/geom_compare.out)"
