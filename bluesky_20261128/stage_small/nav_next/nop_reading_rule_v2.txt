@@ -1,0 +1,36 @@
+Reading rule v2 for arm NOP under protocol P1 (lane spatial_v2_v11/nav_next_arm_p1, trinity-2-18; written 2026-12-03 EST
+after the cross-check by Astra 6.2 on the NV gateway (stage/nav_next/codex_read/final_nop_astra_v1.md, FIX-FIRST; the
+Codex CLI was at its usage limit) and still before any NOP job, run, trace or result exists). It amends
+nop_reading_rule_v1.txt (sha256 22c0fa85...) in the places below; everything not named here is unchanged. The reader
+stage/nav_next/read_noise_series_nop.py pins both files by sha256 and refuses to read if either changed.
+
+Rule 0 (additions).
+  a. Trace-to-run binding: each NOP trace directory must hold the trace job's own bundle listing (logs/bundle_ls.txt
+     under its GCS output prefix, fetched as bundle_ls.txt), and every object it names must lie under that run's
+     final_bundle/ (gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_e2e_N0_v6nd_kf4_win60_p1s<seed>_k300/final_bundle/), with
+     the three bundle files present. The run_summary.json read beside the traces is fetched from the same run prefix.
+  b. The run summary needs nonfinite_steps exactly 0 (absent or null refuses) and a bundle_sha256 of 64 lowercase hex
+     digits that differs from X2's.
+  c. A resubmitted run (nop<seed>r) is read only if logs/nav_next/status.txt holds an anchored "SEED_FAILED p1s<seed> "
+     line for the original run; otherwise the read refuses.
+  d. The reference is bound to the published line: in a production read the reader uses only the canonical
+     logs/nav_noise_launch/readout_reference.json and logs/nav_noise_launch/status.txt (other paths are accepted only in a
+     dry test); the last REFERENCE_4RUNS line (not NOT_READ) must print, for own, osr_exec, walk and oracle, exactly the
+     four totals the reader recomputes for X2, X2b, x2s19 and x2s20 in that order, and the JSON must hold the same totals.
+     Any disagreement refuses the read.
+
+Step 5 wording. The second DROP (D_osr > 0, significant, harm gate fails) means that harm to stopping was not excluded,
+not that stopping got worse.
+
+Step 6, UNRESOLVED (replaces the second read's status). The first read is P1 exactly as fixed (one read, alpha 0.05). The
+follow-up read at 6 vs 6 (reference seeds 21 and 22, NOP seeds 20, 21 and 22; df 10, |t| > 2.228; harm gate t(0.90, 10)
+= 1.372; reader option --second-read) is EXPLORATORY: its words print as EXPLORATORY_DROP, EXPLORATORY_ADOPT or
+EXPLORATORY_UNRESOLVED, and the two reads together carry about 0.08 false positives (simulated), not 0.05.
+  EXPLORATORY_DROP: the lever claim is reported with that error rate; the next arm is DAG2, as after a first-read DROP.
+  EXPLORATORY_ADOPT: adopts nothing; NOP could enter the recipe only through a new P1 arm on new seeds.
+  EXPLORATORY_DROP after a failed harm gate: as the second DROP of step 5.
+  EXPLORATORY_UNRESOLVED: no third read; P1 on these 84 episodes is retired for every arm whose expected reach effect is
+  smaller than NOP's observed |D_osr|.
+
+Confirmation. Any ADOPT reaches the deployed recipe only through P1 item 6, whose pass criterion is fixed in its own rule
+before that confirmation runs; it is not part of this arm's decision.

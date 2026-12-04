@@ -1,0 +1,71 @@
+Reading rule v1 for arm NOP under protocol P1 (lane spatial_v2_v11/nav_next_arm_p1, trinity-2-18; written 2026-12-03 EST
+before any NOP job exists, before any NOP run, trace or result exists, and before seed 20's traces or the REFERENCE_4RUNS
+line exist). Reader: stage/nav_next/read_noise_series_nop.py, which refuses to read unless this file's sha256 equals the
+one pinned in nop_reading_rule_v1.txt.sha256. Every constant below comes from P1 (logs/nav_noise/status.txt, PROTOCOL
+03:58 EST on 12-03; reports/nav_noise_floor_replan.md section 4), fixed before this arm was chosen.
+
+Arm. NOP = X2's recipe without its on-policy half: the env.sh of the seed-19 and seed-20 reference runs with exactly
+these substitutions: the words " ONPOLICY_SHARDS_GCS=<the three v5 shards> ONPOLICY_BATCH_FRAC=0.5" removed (so all 64
+samples of every step come from the demonstration stream: demonstrations with wall-recovery frames at 0.18, quota
+1:9:3:3), SEED 17 / 18 / 19, run id nav_e2e_N0_v6nd_kf4_win60_p1s<seed>_k300, job name a15_navx_bA_v6nd_p1s<seed>.
+Code tar, init bundle, KEYFRAME_WEIGHT 4, HISTORY_WINDOW 60 / 0.5, 300 steps, warmup 15, 4 GPUs, time limit and hold equal
+the reference runs'. Runs: nop17, nop18, nop19 (P1 item 2: seeds 17, 18, 19; not paired with the reference by seed).
+Each run is traced once at its final step-300 bundle on the 84 frozen train_cal_dev episodes (positions p0, p1, p2).
+
+0. Inputs. NOP is read only when all three runs pass every check:
+   - each of the nine trace jobs has EVAL_COMPLETE, every parity check in its summary.json passes, its eval_meta.json
+     names the frozen train_cal_dev manifest (sha256 9e7741e7...), and each run covers the 84 frozen ids exactly once;
+   - each run's run_summary.json passes stage/nav_next/compare_run_summary_nop.py: status TRAIN_COMPLETE, steps 300,
+     0 non-finite steps, a 64-hex bundle digest, the seed as named, every recipe field equal to X2's (job 178970), and
+     balanced_quota equal to X2's except that it holds no on-policy block;
+   - the reference: a REFERENCE_4RUNS line (not NOT_READ) exists in logs/nav_noise_launch/status.txt, and the four run
+     totals the reader computes for X2, X2b, x2s19 and x2s20 from the same trace files equal, measure by measure, the
+     totals in logs/nav_noise_launch/readout_reference.json (the read-out that line prints). Any mismatch refuses the
+     read. The reference value is used only here, never to choose or change the arm.
+   A training run that fails is resubmitted once with the same seed under the tag p1s<seed>r (arm id nop<seed>r, built
+   by make_nop_job.sh); the reader then reads nop<seed>r in place of nop<seed> (option --resubmitted nop<seed>, recorded
+   in logs/nav_next/status.txt before any trace of it exists). A trace that fails is resubmitted once (go_nop_trace.sh
+   allows one per name). No run is replaced by another seed, and NOP is never read with fewer than three runs.
+
+1. Measure (P1 item 3, reach role: on-policy coverage). Per run, the total over the 84 episodes of oracle success on the
+   executed path (osr_exec: within 3 m of the goal at or before the own-rule STOP, first p_stop >= 0.5).
+
+2. Test (P1 item 3). Pooled two-sample Student t-test on run totals, NOP (3) against the reference (4), df 5, two-sided
+   alpha 0.05: t = (mean_NOP - mean_ref) / sqrt(sp^2 (1/3 + 1/4)), sp^2 = (SS_NOP + SS_ref) / 5; significant iff
+   |t| > 2.571; if sp = 0, significant iff the two means differ (distinct constant groups reject). D_osr = mean_NOP -
+   mean_ref in episodes of 84. Read once, after all nine traces pass rule 0.
+
+3. Harm gate (P1 item 4). On the own rule (first p_stop >= 0.5 within 3 m): L90 = D_own - 1.476 x SE_own, the one-sided
+   90% lower bound of the own-rule difference (t(0.90, 5) = 1.476; SE as in step 2; if SE_own = 0, L90 = D_own). The gate
+   holds iff L90 > -6.
+
+4. Own-rule test (P1 item 5). The step-2 test on own totals. OWN_TEST PASS iff D_own > 0 and it is significant.
+
+5. Decision, checked in this order (exhaustive; exactly one word):
+   DROP        D_osr < 0 and significant.
+   ADOPT       D_osr > 0 and significant and the harm gate holds.
+   DROP        D_osr > 0 and significant and the harm gate fails (not carried forward, P1 item 4).
+   UNRESOLVED  otherwise (|t| <= 2.571, including D_osr = 0).
+
+6. What follows each word.
+   DROP (first case): the on-policy half carries the reach gain at P1's resolution; the "300 extra updates" explanation
+     is retired, and P1 has resolved a lever-sized reach effect at 3 vs 4 runs. NOP is never a base. The next navigation
+     arm is the runner-up DAG2 (a second on-policy round collected by the X2-recipe policy); its collection jobs are
+     built next.
+   ADOPT: on-policy states are not needed for reaching at 300 steps. NOP becomes the base for later arms (P1 item 4),
+     after a fourth NOP run (seed 20) makes it a four-run base; it enters the deployed recipe only with OWN_TEST PASS
+     (P1 item 5), and only after the frozen confirmation on the 592 route-disjoint episodes (P1 item 6). DAG2 is dropped
+     from the queue (its premise fails).
+   DROP (second case): X2's recipe stays the base. No P1 arm is queued until a design record explains how removing the
+     on-policy half can raise reaching while lowering stopping; DAG2 waits for it.
+   UNRESOLVED: no claim about the lever. P1 at 3 vs 4 runs did not resolve the removal of the only lever with a measured
+     gain, so DAG2 (expected +6 of 84, smaller) is not run at 3 vs 4. The next navigation 4-GPU time buys power, not a
+     new arm: reference seeds 21 and 22 (stage/nav_noise/make_x2_seed_job.sh already accepts them) and NOP seeds 20, 21
+     and 22, then steps 1-5 are read once more at 6 runs against 6 runs (df 10, |t| > 2.228; harm gate t(0.90, 10) =
+     1.372). That second read is the last; the two reads together have a false-positive rate of about 0.08 (estimate),
+     not 0.05. UNRESOLVED at 6 vs 6 retires P1 on these 84 episodes for every arm whose expected reach effect is smaller
+     than NOP's observed |D_osr|.
+
+7. Reported beside the decision, deciding nothing: D, t and the 95% interval for own, walk and the full-trace oracle;
+   per-run totals; each run's closed-loop AUROC (p_stop vs goal < 1 m) and median distance at STOP. No other measure,
+   subset, episode filter, threshold or test enters the decision.
