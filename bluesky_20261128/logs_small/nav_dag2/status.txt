@@ -27,3 +27,7 @@
 2026-12-04 00:30:20 EST READY 7/7 result: one line "ARM_READOUT DAG2 <ADOPT|DROP|UNRESOLVED>" here (rules stage/nav_dag2/dag2_reading_rule_v1.txt bccd67e1... + v2 05295b56...); total about 3.7 block-hours + 0.4 single-GPU hours (or 2.9 block-hours + 3.6 single-GPU hours); on SEED_FAILED p1s<seed>: bash stage/nav_dag2/make_dag2_job.sh <seed> p1s<seed>r, its dry run, one resubmission, echo dag2<seed> >> logs/nav_dag2/resubmitted.txt, traces with make_trace_job_dag2.sh dag2<seed>r <pos> general
 2026-12-04 00:38:47 EST COLLECT_SUBMITTED 180252 part s0 slice NAV_EPISODE_SLICE=0:50 general 1 GPU --time=00:49:00 --nice=50 (general count before: 2)
 2026-12-04 01:14:04 EST COLLECT_SUBMITTED 180260 part s1 slice NAV_EPISODE_SLICE=50:100 general 1 GPU --time=00:49:00 --nice=50 (general count before: 2)
+2026-12-04 02:52:29 EST COLLECT_RUNNING 180252 part s0
+2026-12-04 02:52:32 EST COLLECT_SUBMITTED 180284 part s2 slice NAV_EPISODE_SLICE=100:150 general 1 GPU --time=00:49:00 --nice=50 (general count before: 2)
+2026-12-04 03:00:54 EST COLLECT_PROGRESS 180252 part s0: episodes done 4 of 50, advancing; polls every 5 min
+2026-12-04 03:23:53 EST PART_DONE 180252 part s0 (gs://cmu-gpucloud-jjyeung/nav_e2e_vla/nav_dag2/onpolicy_collect/dag2_collect_s0/COLLECT_COMPLETE)
